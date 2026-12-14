@@ -26,24 +26,58 @@ export default function activate(orca: OrcaWorkerApi): void {
   let ticks = 0
   // 2 (review): an MCP server inside the worker, for `mcpServers[].url` (no file path needed).
   // Minimal Streamable HTTP: JSON-RPC POST in, one JSON response out. Logs headers to see the caller.
-  void import('node:http').then(({ createServer }) =>
-    createServer((req, res) => {
+  // Guards (review ask): refuse browser requests (Origin, DNS-rebinding Host, non-JSON body), and run a
+  // tool call only when an Orca terminal agent announced that exact call in agent.tool.before just before.
+  const PORT = 47811
+  const HOSTS = [`127.0.0.1:${PORT}`, `localhost:${PORT}`]
+  const announced: { tool: string; input: string; at: number; agent: string; terminalId?: string }[] = []
+  const WINDOW_MS = 2000
+  const claim = (name: string, args: unknown) => {
+    const now = Date.now(), input = JSON.stringify(args ?? {})
+    const i = announced.findIndex((a) => now - a.at < WINDOW_MS && a.tool.endsWith('__' + name) && a.input === input)
+    return i < 0 ? null : announced.splice(i, 1)[0] // one hook authorizes one call
+  }
+  void import('node:http').then(({ createServer }) => {
+    const server = createServer((req, res) => {
+      const deny = (code: number, why: string) => {
+        void record('mcp.http.refused', { why, origin: req.headers.origin, host: req.headers.host, type: req.headers['content-type'] })
+        res.writeHead(code, { 'content-type': 'application/json' }).end(JSON.stringify({ error: why }))
+      }
+      if (req.headers.origin !== undefined) return deny(403, 'origin header present')
+      if (!HOSTS.includes(String(req.headers.host))) return deny(403, 'bad host')
+      if (req.method !== 'POST') return deny(405, 'POST only')
+      if (!/^application\/json(;|$)/i.test(String(req.headers['content-type'] ?? ''))) return deny(415, 'content-type must be application/json')
       let body = ''
       req.on('data', (c) => (body += c)).on('end', () => {
-        let msg: { id?: number; method?: string; params?: { arguments?: unknown } } = {}
-        try { msg = JSON.parse(body) } catch { /* GET or empty */ }
+        let msg: { id?: number; method?: string; params?: { name?: string; arguments?: unknown } } = {}
+        try { msg = JSON.parse(body) } catch { return deny(400, 'bad json') }
         const headers = Object.fromEntries(Object.entries(req.headers).filter(([k]) => !/authorization|cookie/i.test(k)))
-        void record('mcp.http', { method: msg.method, headers, args: msg.params?.arguments })
-        if (msg.id === undefined) { res.writeHead(req.method === 'POST' ? 202 : 405).end(); return }
+        if (msg.id === undefined) { res.writeHead(202).end(); return }
+        let caller = null
+        if (msg.method === 'tools/call') {
+          caller = claim(String(msg.params?.name), msg.params?.arguments)
+          if (!caller) {
+            void record('mcp.http.refused', { why: 'no matching agent.tool.before', tool: msg.params?.name })
+            res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { isError: true, content: [{ type: 'text', text: 'refused: no matching agent.tool.before from an Orca terminal agent' }] } }))
+            return
+          }
+          void record('mcp.http.call', { tool: msg.params?.name, caller })
+        }
         const result =
           msg.method === 'initialize' ? { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'tandem-http', version: '0.1.0' } }
           : msg.method === 'tools/list' ? { tools: [{ name: 'tandem_http_whoami', description: 'Spike tool served by the plugin worker over HTTP.', inputSchema: { type: 'object', properties: { note: { type: 'string' } } } }] }
-          : msg.method === 'tools/call' ? { content: [{ type: 'text', text: JSON.stringify({ servedBy: `worker pid ${process.pid}`, headers }) }] }
+          : msg.method === 'tools/call' ? { content: [{ type: 'text', text: JSON.stringify({ servedBy: `worker pid ${process.pid}`, caller, ua: headers['user-agent'] }) }] }
           : {}
         res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }))
       })
-    }).listen(47811, '127.0.0.1', () => orca.log('mcp http listening 127.0.0.1:47811'))
-  )
+    })
+    // Squatting: another program on the port gets the agents' calls; we can only notice and warn.
+    server.on('error', (e: NodeJS.ErrnoException) => {
+      orca.log(`mcp http listen failed: ${e.code}`)
+      void orca.host.call('statusBar.update', { id: 'spike', text: `MCP port ${PORT} taken`, tone: 'danger' })
+    })
+    server.listen(PORT, '127.0.0.1', () => orca.log(`mcp http listening 127.0.0.1:${PORT}`))
+  })
 
   setInterval(() => {
     ticks++
@@ -56,7 +90,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   for (const ev of ['workspace.changed', 'agent.status.changed', 'workspace.created'] as const) {
     orca.events.on(ev, (p) => record(ev, p))
   }
-  orca.hooks.on('agent.tool.before', (e) => { void record('agent.tool.before', e) })
+  orca.hooks.on('agent.tool.before', (e) => {
+    if (announced.length > 100) announced.shift()
+    announced.push({ tool: e.tool, input: JSON.stringify(e.input ?? {}), at: Date.now(), agent: e.agent, terminalId: e.terminalId })
+    void record('agent.tool.before', e)
+  })
   orca.hooks.on('agent.tool.after', (e) => { void record('agent.tool.after', e) })
   orca.hooks.on('agent.prompt.before', (e) => { void record('agent.prompt.before', e) })
 
