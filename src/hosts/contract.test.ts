@@ -78,7 +78,9 @@ for (const kind of ['github', 'gitlab', 'bitbucket'] as HostKind[]) {
     })
 
     await t.test('threads: line threads, then pull-request-level comments', async () => {
-      assert.deepEqual(neutral(await adapter.threads(ref)), expected.threads)
+      const { threads, more } = await adapter.threads(ref)
+      assert.deepEqual(neutral(threads), expected.threads)
+      assert.equal(more, 0)
     })
 
     await t.test('comment on a line, and on the whole pull request', async () => {

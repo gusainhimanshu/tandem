@@ -12,7 +12,10 @@ export interface HostAdapter {
   awaitingMyReview(repos: Repo[]): Promise<PullRequestRef[]> // GitHub and GitLab: one call for every repository; `repos` is used by Bitbucket only
   pullRequest(ref: PullRequestRef): Promise<PullRequest>
   files(ref: PullRequestRef): Promise<{ files: ChangedFile[]; complete: boolean }>
-  threads(ref: PullRequestRef): Promise<Thread[]> // line threads and pull-request-level comments, all pages
+  // Line threads and pull-request-level comments, read within a bound the adapter sets (a request must
+  // answer in time). more: 0 = all read; n = exactly n comments not read; null = more exist, count unknown
+  // (a host that cannot count what it did not read without more requests says null, never spends them).
+  threads(ref: PullRequestRef): Promise<{ threads: Thread[]; more: number | null }>
   comment(ref: PullRequestRef, anchor: Anchor | null, body: string): Promise<Comment>
   editComment(ref: PullRequestRef, id: string, body: string): Promise<void>
   approve(ref: PullRequestRef, headSha: string, note?: string): Promise<void> // called only by actions.approve, right after it re-read the head

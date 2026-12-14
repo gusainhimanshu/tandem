@@ -102,7 +102,8 @@ export function createAuth(deps: Deps) {
   // Hosts a remote of an open local workspace points at (`git remote get-url origin`).
   async function inUse(list: Entry[]): Promise<Set<string>> {
     const gitlabHosts = list.filter((e) => !BUILT_IN.includes(e)).map((e) => e.host)
-    const local = (await deps.workspaces().catch(() => [])).filter((w) => w.hostId === null)
+    // On this machine: Orca's workspace.list names a worktree's host 'local' and a project-group folder's null.
+    const local = (await deps.workspaces().catch(() => [])).filter((w) => w.hostId === 'local' || w.hostId === null)
     const remotes = await Promise.all(local.map((w) => deps.run('git', ['remote', 'get-url', 'origin'], { cwd: w.path, timeoutMs: 10_000 })))
     return new Set(remotes.flatMap((r) => (r.code === 0 ? [repoFromRemote(r.stdout.trim(), gitlabHosts)?.host ?? ''] : [])))
   }

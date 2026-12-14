@@ -8,6 +8,11 @@ import { HostError, type Request, type Transport } from './transport.ts'
 const API = 'https://api.github.com'
 const MAX_PAGES = 100
 const MAX_FILES = 3000 // GET …/files stops here
+// threads() answers inside one pr.get, which Orca stops after 30 s, beside pullRequest, files and me().
+// Its pages are sequential calls of at most 100 items each, about 0.9 s each through gh (4 pages of
+// octocat/Hello-World#1 comments: 3.5 s), so 8 pages (up to ~800 comments) take ~7 s and leave room for
+// slower links and the reads beside it. Eight calls per open is nothing against GitHub's 5,000 an hour.
+export const THREAD_PAGES = 8
 
 // Ids from the caller are checked before they become part of a path.
 const OWNER_REPO = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/
@@ -34,10 +39,13 @@ const STATUSES: Record<string, ChangedFile['status']> = { added: 'added', copied
 
 const COMMENT_FIELDS = 'databaseId author{login} body createdAt url commit{oid} originalCommit{oid}'
 const THREADS_QUERY = `query($owner:String!,$name:String!,$number:Int!,$cursor:String){
-  repository(owner:$owner,name:$name){pullRequest(number:$number){baseRefOid
+  repository(owner:$owner,name:$name){pullRequest(number:$number){baseRefOid comments{totalCount}
     reviewThreads(first:100,after:$cursor){pageInfo{hasNextPage endCursor}
       nodes{id isResolved isOutdated path line originalLine diffSide
         comments(first:100){pageInfo{hasNextPage endCursor}nodes{${COMMENT_FIELDS}}}}}}}}`
+// shortcut: the first 100 reviewers only; a pull request with more is not known to exist on GitHub, page it if one does.
+const VERDICTS_QUERY = `query($owner:String!,$name:String!,$number:Int!){
+  repository(owner:$owner,name:$name){pullRequest(number:$number){latestOpinionatedReviews(first:100){nodes{author{login} state}}}}}`
 const MORE_COMMENTS_QUERY = `query($id:ID!,$cursor:String){node(id:$id){...on PullRequestReviewThread{
   comments(first:100,after:$cursor){pageInfo{hasNextPage endCursor}nodes{${COMMENT_FIELDS}}}}}}`
 
@@ -120,11 +128,14 @@ export const github: MakeAdapter = (transport: Transport): HostAdapter => {
     async pullRequest(ref): Promise<PullRequest> {
       const path = prPath(ref)
       const pr = await get(path)
-      const reviews = await all(`${path}/reviews?per_page=100`)
+      // Each reviewer's latest APPROVED or CHANGES_REQUESTED review, in one call: no review pages to cut.
+      const [owner, name] = ref.path.split('/')
+      const latest = (await graphql(VERDICTS_QUERY, { owner: owner!, name: name!, number: ref.number })).repository?.pullRequest?.latestOpinionatedReviews
+      if (!Array.isArray(latest?.nodes)) throw new HostError('GitHub GraphQL: no such pull request', 404)
       const verdicts = new Map<string, Verdict>()
-      for (const r of reviews) {
+      for (const r of latest.nodes) {
         const verdict = VERDICTS[str(r?.state)]
-        if (verdict) verdicts.set(login(r.user), verdict)
+        if (verdict) verdicts.set(login(r.author), verdict)
       }
       for (const u of Array.isArray(pr.requested_reviewers) ? pr.requested_reviewers : []) {
         if (!verdicts.has(login(u))) verdicts.set(login(u), 'none')
@@ -163,19 +174,30 @@ export const github: MakeAdapter = (transport: Transport): HostAdapter => {
       return { files, complete: files.length < MAX_FILES }
     },
 
+    // Read within THREAD_PAGES pages: line threads first, then reviews, then pull-request-level comments.
+    // `more` counts the comments left unread when that count is known (only the pull-request-level ones
+    // have a total GitHub gives in the first call); null when line threads or reviews were cut.
     async threads(ref) {
       const path = prPath(ref)
       const [owner, name] = ref.path.split('/')
       const threads: Thread[] = []
+      let left = THREAD_PAGES
+      let unknown = false // something unread whose size is not known
+      let issueTotal = 0
       let cursor: string | null = null
-      for (let page = 0; ; page++) {
-        if (page >= MAX_PAGES) throw new HostError('GitHub: too many pages')
-        const pr = (await graphql(THREADS_QUERY, { owner: owner!, name: name!, number: ref.number, cursor })).repository?.pullRequest
+      do {
+        left--
+        const pr: any = (await graphql(THREADS_QUERY, { owner: owner!, name: name!, number: ref.number, cursor })).repository?.pullRequest
         if (!pr) throw new HostError('GitHub GraphQL: no such pull request', 404)
+        if (cursor === null) issueTotal = num(pr.comments?.totalCount)
         for (const t of pr.reviewThreads.nodes) {
           const comments = [...t.comments.nodes]
-          for (let info = t.comments.pageInfo, page = 1; info?.hasNextPage; page++) {
-            if (page >= MAX_PAGES) throw new HostError('GitHub: too many pages')
+          for (let info = t.comments.pageInfo; info?.hasNextPage; ) {
+            if (left <= 0) {
+              unknown = true
+              break
+            }
+            left--
             const more = await graphql(MORE_COMMENTS_QUERY, { id: str(t.id), cursor: str(info.endCursor) })
             comments.push(...more.node.comments.nodes)
             info = more.node.comments.pageInfo
@@ -202,18 +224,35 @@ export const github: MakeAdapter = (transport: Transport): HostAdapter => {
             comments: comments.map((c: any) => toComment(c, c.databaseId))
           })
         }
-        if (!pr.reviewThreads.pageInfo.hasNextPage) break
-        cursor = str(pr.reviewThreads.pageInfo.endCursor)
+        cursor = pr.reviewThreads.pageInfo.hasNextPage ? str(pr.reviewThreads.pageInfo.endCursor) : null
+        if (cursor !== null && left <= 0) unknown = true
+      } while (cursor !== null && left > 0)
+
+      // REST pages within what is left of the budget.
+      async function some(first: string): Promise<{ items: any[]; done: boolean }> {
+        const items: any[] = []
+        for (let next: string | null = first; next !== null; ) {
+          if (left <= 0) return { items, done: false }
+          left--
+          const { json, link } = await send({ method: 'GET', path: next })
+          if (!Array.isArray(json)) throw new HostError('GitHub: a list that is not a list')
+          items.push(...json)
+          next = nextPath(link)
+        }
+        return { items, done: true }
       }
+      const reviews = await some(`${path}/reviews?per_page=100`)
+      const issues = await some(`${repoPath(ref)}/issues/${ref.number}/comments?per_page=100`)
       // Pull-request-level comments and review bodies: one thread each, with no anchor.
-      for (const c of await all(`${repoPath(ref)}/issues/${ref.number}/comments?per_page=100`)) {
+      for (const c of issues.items) {
         threads.push({ id: `issuecomment-${c.id}`, outdated: false, resolved: false, comments: [toComment(c, c.id)] })
       }
-      for (const r of await all(`${path}/reviews?per_page=100`)) {
+      for (const r of reviews.items) {
         // Your own PENDING review is a draft, not something posted.
         if (str(r.body) !== '' && r.state !== 'PENDING') threads.push({ id: `review-${r.id}`, outdated: false, resolved: false, comments: [toComment(r, r.id)] })
       }
-      return threads
+      if (unknown || !reviews.done) return { threads, more: null }
+      return { threads, more: issues.done ? 0 : Math.max(1, issueTotal - issues.items.length) }
     },
 
     async comment(ref, anchor, body) {
