@@ -1,0 +1,23 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+body{font:13px var(--orca-font-mono);background:var(--orca-background);color:var(--orca-foreground);margin:0;padding:12px}
+table{border-collapse:collapse;width:100%}td{padding:1px 8px;white-space:pre}
+.add{background:color-mix(in srgb,green 20%,transparent)}.del{background:color-mix(in srgb,red 20%,transparent)}
+tr:hover{outline:1px solid var(--orca-ring);cursor:pointer}#out{color:var(--orca-muted-foreground);margin-top:8px}
+</style></head><body>
+<h3 style="font-family:var(--orca-font-sans)">Main-area view (custom editor) – click a line to "comment"</h3>
+<table id="t"></table><div id="out"></div>
+<script type="module">
+// Spike: a custom editor as a full-width review tab. The file holds a unified diff.
+const doc = await orca.document.get()
+const lines = (doc.content.kind === 'text' ? doc.content.text : '').split('\n')
+const t = document.getElementById('t')
+lines.forEach((l, i) => {
+  const tr = t.insertRow(); tr.className = l.startsWith('+') ? 'add' : l.startsWith('-') ? 'del' : ''
+  tr.insertCell().textContent = i + 1; tr.insertCell().textContent = l
+  tr.onclick = async () => {
+    const r = await orca.plugin.request('probe.env').catch((e) => ({ error: e.code }))
+    document.getElementById('out').textContent = `line ${i + 1} clicked; worker answered node ${r.node ?? r.error}`
+  }
+})
+</script></body></html>
