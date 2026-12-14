@@ -1,0 +1,7 @@
+@@ -12,7 +12,9 @@ export function review(pr: PullRequest) {
+-  const files = pr.files
++  const files = pr.files.filter((f) => !f.generated)
++  // skip lockfiles: they drown the summary
++  if (files.length === 0) return emptySummary(pr)
+   return summarize(files, { maxBullets: 7 })
+ }

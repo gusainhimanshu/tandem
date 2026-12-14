@@ -1,0 +1,104 @@
+// Throwaway spike worker: each handler probes one platform claim for docs/platform.md.
+// Every event and hook it hears is appended to storage key 'log' (last 200) and to orca.log.
+import type { OrcaWorkerApi } from 'orca/worker'
+import { execFile } from 'node:child_process'
+
+type Run = { code: number | string | null; stdout: string; stderr: string }
+const run = (cmd: string, args: string[], cwd?: string): Promise<Run> =>
+  new Promise((resolve) =>
+    execFile(cmd, args, { cwd, timeout: 20000, windowsHide: true }, (err, stdout, stderr) =>
+      resolve({ code: err ? ((err as NodeJS.ErrnoException).code ?? 1) : 0, stdout: String(stdout).slice(0, 2000), stderr: String(stderr).slice(0, 2000) })
+    )
+  )
+
+export default function activate(orca: OrcaWorkerApi): void {
+  const started = Date.now()
+  const record = async (kind: string, payload: unknown) => {
+    const line = { at: Date.now(), kind, payload }
+    orca.log(JSON.stringify(line).slice(0, 4000))
+    const prev = ((await orca.storage.get('log')) as unknown[] | null) ?? []
+    await orca.storage.set('log', [...prev, line].slice(-200) as never)
+  }
+
+  orca.log(`activate node=${process.version} pid=${process.pid} cwd=${process.cwd()}`)
+
+  // 7. Timer: does a setInterval survive while the plugin is enabled (status bar item keeps it alive)?
+  let ticks = 0
+  setInterval(() => {
+    ticks++
+    orca.log(`tick ${ticks} pid=${process.pid}`)
+    void orca.storage.set('ticks', { ticks, started, last: Date.now() })
+    void orca.host.call('statusBar.update', { id: 'spike', text: `spike ${ticks}` })
+  }, 60_000)
+
+  // 5. Events and hooks.
+  for (const ev of ['workspace.changed', 'agent.status.changed', 'workspace.created'] as const) {
+    orca.events.on(ev, (p) => record(ev, p))
+  }
+  orca.hooks.on('agent.tool.before', (e) => { void record('agent.tool.before', e) })
+  orca.hooks.on('agent.tool.after', (e) => { void record('agent.tool.after', e) })
+  orca.hooks.on('agent.prompt.before', (e) => { void record('agent.prompt.before', e) })
+
+  orca.panels.handle('probe.env', async () => ({ node: process.version, pid: process.pid, cwd: process.cwd(), platform: process.platform, uptimeS: Math.round((Date.now() - started) / 1000), granted: orca.grantedCapabilities }))
+
+  // 2a. HTTPS, unauthenticated.
+  orca.panels.handle('probe.https', async () => {
+    try {
+      const r = await fetch('https://api.github.com/repos/gusainhimanshu/tandem', { headers: { 'user-agent': 'tandem-spike' } })
+      const j = (await r.json()) as { full_name?: string; default_branch?: string }
+      return { status: r.status, full_name: j.full_name, default_branch: j.default_branch, rateRemaining: r.headers.get('x-ratelimit-remaining') }
+    } catch (e) {
+      return { error: String(e) }
+    }
+  })
+
+  // 2b. gh / glab.
+  orca.panels.handle('probe.cli', async () => ({
+    ghVersion: await run('gh', ['--version']),
+    ghAuth: await run('gh', ['auth', 'status']),
+    ghUser: await run('gh', ['api', 'user', '--jq', '.login']),
+    glab: await run('glab', ['--version'])
+  }))
+
+  // 2c. Workspace files and git. Path comes from workspace.list (host API), not a guess.
+  orca.panels.handle('probe.git', async (input) => {
+    const ctx = await orca.host.call('workspace.readContext')
+    const list = await orca.host.call('workspace.list')
+    const wanted = (input as { path?: string } | undefined)?.path
+    const ws = list.workspaces.find((w) => (wanted ? w.path === wanted : w.id === ctx?.workspaceId)) ?? list.workspaces[0]
+    if (!ws) return { error: 'no workspace' }
+    const { readdir } = await import('node:fs/promises')
+    return {
+      focused: ctx,
+      workspace: { id: ws.id, path: ws.path, branch: ws.branch, hostId: ws.hostId },
+      files: (await readdir(ws.path)).slice(0, 20),
+      gitLog: await run('git', ['log', '--oneline', '-3'], ws.path),
+      gitRemote: await run('git', ['remote', '-v'], ws.path)
+    }
+  })
+
+  // 3. Secrets: dummy value only.
+  orca.panels.handle('probe.secrets', async () => {
+    const protection = await orca.host.call('secrets.protection')
+    await orca.secrets.set('spike-dummy', 'not-a-real-token-123')
+    const readBack = await orca.secrets.get('spike-dummy')
+    await orca.secrets.delete('spike-dummy')
+    const afterDelete = await orca.secrets.get('spike-dummy')
+    return { protection, readBack, afterDelete }
+  })
+
+  // 6. Running AI.
+  orca.panels.handle('probe.agents', async () => ({
+    agents: await orca.host.call('agents.list').catch((e: Error) => String(e)),
+    settings: await orca.settings.get()
+  }))
+  orca.panels.handle('probe.launch', async (input) => {
+    const { workspaceId, agent, prompt } = input as { workspaceId: string; agent: string; prompt: string }
+    const { terminalId } = await orca.host.call('agent.launch', { workspaceId, agent, prompt })
+    return { terminalId }
+  })
+  orca.panels.handle('probe.read', async (input) => orca.host.call('terminal.read', { terminalId: (input as { terminalId: string }).terminalId, maxLines: 60 }))
+  orca.panels.handle('probe.close', async (input) => orca.host.call('terminal.close', { terminalId: (input as { terminalId: string }).terminalId }))
+
+  orca.panels.handle('probe.log', async () => ({ log: await orca.storage.get('log'), ticks: await orca.storage.get('ticks') }))
+}
