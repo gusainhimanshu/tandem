@@ -71,7 +71,9 @@ Workspaces on SSH or WSL hosts, and Orca chat sessions, are outside all of this:
 
 ### Hooks and the event: one handler each, in a fixed order
 
-Orca gives a plugin one handler per hook, and that handler returns one decision. Three parts of Tandem care about the same hooks, so one file, `src/hooks.ts` (task 1), registers every hook and the event, and calls plain functions that later tasks fill in their own files. No other file registers a hook. `src/worker.ts` awaits `guard.load()` (a stub in task 1, filled by task 9), which reads the stored list of review terminals, **before** it calls `hooks.register()`, so a restart never answers a hook without knowing which terminals are review terminals.
+Orca gives a plugin one handler per hook, and that handler returns one decision. Three parts of Tandem care about the same hooks, so one file, `src/hooks.ts` (task 1), registers every hook and the event, and calls plain functions that later tasks fill in their own files. No other file registers a hook. `src/worker.ts` awaits `guard.load()` (a stub in task 1, filled by task 9), which reads the stored list of review terminals, **before** it calls `hooks.register()`, so a restart never answers a hook without knowing which terminals are review terminals. Orca waits for an async `activate` before it delivers the hook that started the worker (task 1 probe: a hook fired at a stopped worker was answered by handlers registered 3006 ms into `activate`).
+
+**When the guard cannot answer.** If `guard.load()` rejects or takes over 2 seconds, the hooks register anyway. Until the load ends, and whenever `guard.decide` or `tickets.record` throws, `agent.tool.before` denies every tool whose name starts `mcp__tandem__` and passes every other tool (`failSafe` in `src/hooks.ts`). A Tandem bug can then never post or approve, and never blocks the user's own agents. `hooks.ts` cannot tell review terminals apart once the guard has failed, so a review terminal's other tools are then held by its launch flags alone (T5). A late load arms the guard; a rejected one also turns the status bar item red. In `agent.tool.after` and the event, one step that throws does not skip the next.
 
 | Hook or event | Order inside the one handler |
 |---|---|
@@ -362,12 +364,11 @@ Only one is left, and it is closed too: the look. The CEO chose Risk first on 14
 
 ## Unproven facts and their fallbacks
 
-Settled by the re-probe and no longer here: Codex fires the tool hooks; a stdio MCP server cannot ship; `editor.open` takes a relative path inside the worktree and `info/exclude` hides the file; the port's `Host`, `Origin` and `Content-Type` checks and the ticket rule work with real Claude Code and Codex calls; the manifest cannot carry a secret, a variable or a per-user port.
+Settled by the re-probe and no longer here: Codex fires the tool hooks; a stdio MCP server cannot ship; `editor.open` takes a relative path inside the worktree and `info/exclude` hides the file; the port's `Host`, `Origin` and `Content-Type` checks and the ticket rule work with real Claude Code and Codex calls; the manifest cannot carry a secret, a variable or a per-user port. Settled by task 1: Orca's CLI runs on a GitHub-hosted runner (`types`, `validate`, `check` and `test` from the pinned 1.4.310 `.deb` on `ubuntu-latest`).
 
 | Fact | Grade | Proved in | If it fails |
 |---|---|---|---|
-| Orca's CLI runs on a GitHub-hosted runner | confirmed (task 1: `types`, `validate`, `check` and `test` from the 1.4.310 `.deb` on `ubuntu-latest`) | task 1 | Builder runs `validate`, `check`, `test` in Orca and pastes the output; CI still covers the pure modules. |
-| `.ts`-extension imports load in the worker and in an editor frame; `orca/testing` exports `mountWorker` and `mockEditorHost` | worker: confirmed (task 1, dev-loaded); editor frame and `orca/testing`: docs | tasks 1, 5 | Plain `.js` with JSDoc types for the file that fails; handler tests fall back to calling the handler functions directly. |
+| `.ts`-extension imports load in the worker and in an editor frame; `orca/testing` exports `mountWorker` and `mockEditorHost` | worker: confirmed (task 1, dev-loaded by hand, not covered by CI); editor frame and `orca/testing`: docs | tasks 1, 5 | Plain `.js` with JSDoc types for the file that fails; handler tests fall back to calling the handler functions directly. |
 | Codex fires `agent.tool.before` before its own approval prompt, and `agent.tool.after` fires when the person refuses a call (platform.md open question 5) | unproven | task 6, **first** | A refused call's ticket stays open its full 10 minutes (T2 is wider); if Codex announces only after its prompt, nothing changes for it. |
 | `next` in `agent.tool.before` can add `_ticket` to an MCP tool's input and Claude Code sends the changed input | docs | task 6 | Plain matching on tool and input; T2 stays as written for all agents. |
 | Agents other than Claude Code and Codex get `url` MCP servers and fire tool hooks | unproven | task 6, for any agent the manager names | They get no Tandem tools; a difference on brief line 3 for the manager. |

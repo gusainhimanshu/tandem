@@ -60,10 +60,30 @@ export function makeDeps(orca: OrcaWorkerApi): Deps {
 
 const areas = [auth, pulls, comments, tools, verdicts, review]
 
-export async function start(orca: OrcaWorkerApi, parts: hooks.Parts = hooks.parts): Promise<void> {
+// Orca waits for activate before it delivers the hook that started the worker (probed, 3 s and more),
+// so the hooks below see the loaded review terminals. A load that fails or hangs must not leave Tandem
+// with no hooks at all: they register anyway and run in hooks.failSafe until the load ends.
+export const LOAD_TIMEOUT_MS = 2000
+
+export async function start(orca: OrcaWorkerApi, parts: hooks.Parts = hooks.parts, loadTimeoutMs = LOAD_TIMEOUT_MS): Promise<void> {
   const deps = makeDeps(orca)
-  await parts.guard.load(deps) // before any hook: a restart never answers a hook without the review terminals
-  hooks.register(orca, deps, parts)
+  let ready = false
+  const loading = Promise.resolve()
+    .then(() => parts.guard.load(deps))
+    .then(
+      () => {
+        ready = true // a late load still arms the guard
+      },
+      (error) => {
+        deps.log(`guard.load failed: ${String(error)}`)
+        deps.setStatus({ text: 'Tandem: guard failed', tone: 'danger', tooltip: "Tandem's tools are off until Orca restarts it" }).catch(() => {})
+      }
+    )
+  let timer: ReturnType<typeof setTimeout> | undefined
+  await Promise.race([loading, new Promise((resolve) => (timer = setTimeout(resolve, loadTimeoutMs)))])
+  clearTimeout(timer)
+  if (!ready) deps.log('guard.load did not finish: hooks run fail-safe until it does')
+  hooks.register(orca, deps, parts, () => ready)
   for (const area of areas) area.register(orca, deps)
   parts.triggers.start(deps)
 }
