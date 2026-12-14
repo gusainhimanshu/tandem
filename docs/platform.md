@@ -14,7 +14,7 @@ Each probe is a worker handler run with `orca plugin dev request spike <name> --
 | 4 | `mcpServers` tool for agents, caller known | Confirmed (Claude Code); caller identified by the server's env |
 | 5 | Detect agent `git push` / `gh pr create` | Confirmed for **terminal** Claude Code; **not** for pushes outside a terminal agent |
 | 6 | Start a review on the default agent, get result | Start + read: confirmed. **No API for the default agent** |
-| 7 | Hourly timer; per-repo settings | Timer: see below. **No per-repo setting store** |
+| 7 | Hourly timer; per-repo settings | Timer confirmed for 5 min (not a full hour). **No per-repo setting store** |
 | 8 | `orca plugin shot` | Confirmed |
 | 9 | Publish by tag + topic | Confirmed from docs |
 
@@ -46,7 +46,7 @@ Each probe is a worker handler run with `orca plugin dev request spike <name> --
 `agent.launch({workspaceId, agent:"claude", prompt})` → `{"terminalId":"term_23ef…"}`; `terminal.read` returned the agent's screen (TUI text, ≤2000 lines, wrapped). A structured result needs the agent to call a plugin MCP tool (§4). `agent.status.changed` → `done` says when it finished. There is **no plugin API for the user's default agent**: Orca keeps it as `"defaultTuiAgent":"claude"` in its private `profiles/local-default/orca-data.json`. `agents.list` only lists running agents. `terminal.close` refused the agent terminal after a plugin reload ("closes only terminals of the focused workspace or ones this plugin opened").
 
 ## 7. Timers and settings
-- Timer: a `setInterval(60 s)` in the worker, kept alive by a `statusBarItems` entry (docs: "the worker runs for as long as the plugin is enabled"): TIMER_RESULT. Also docs: `automation.create` runs an agent on a cron schedule even when the plugin is not running.
+- Timer: a `setInterval(60 s)` in the worker, kept alive by a `statusBarItems` entry (docs: "the worker runs for as long as the plugin is enabled"): **confirmed for 5 minutes**, same process, nothing else calling it (`orca plugin logs local.tandem-spike` → `15:05:42 tick 1 pid=55956` … `15:09:42 tick 5 pid=55956`). A full hour was not run; any edit in the plugin folder restarts the worker and the count. Also docs: `automation.create` runs an agent on a cron schedule even when the plugin is not running.
 - Settings: `contributes.settings` is one flat list per plugin (`probe.agents` → `"settings":{"allowAgentApprove":false}`); **no per-repository scope**. Per-repo values must go in `storage:own` keyed by repo, edited in the plugin's own panel (atoms also have `persist: "workspace"`, panel-only).
 
 ## 8. Screenshots
