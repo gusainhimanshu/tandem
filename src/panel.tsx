@@ -231,14 +231,14 @@ function Approvals({ repos }: { repos: { repo: Repo; agentsMayApprove: boolean }
       <Heading level={2}>Agent approvals</Heading>
       <Text muted size="xs">
         On, it lets any agent in an Orca terminal approve this repository's pull requests through Tandem, including
-        automations and agents started by other agents. An automatic AI review never approves. Text in a pull request, its
+        automations and agents started by other agents. An AI review Tandem runs never approves. Text in a pull request, its
         comments or its issues can sway an agent. Pull requests from forks are excluded.
       </Text>
       {repos.map((e) => (
         <Stack key={repoKey(e.repo)} gap="xs">
           <Text size="xs" weight="semibold">{`${e.repo.host}/${e.repo.path}`}</Text>
           <Switch
-            label={`Let agents approve in this repository (${e.repo.path})`}
+            label={`Let agents approve in this repository (${e.repo.host}/${e.repo.path})`}
             checked={e.agentsMayApprove}
             disabled={!!busy}
             onChange={(v) => void setSwitch(e.repo, v)}

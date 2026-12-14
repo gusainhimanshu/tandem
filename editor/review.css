@@ -20,6 +20,7 @@ html.dark { color-scheme: dark; }
 
 * { box-sizing: border-box; }
 html, body { margin: 0; }
+html { scroll-padding-bottom: 120px; } /* a row moved to by keyboard is never hidden behind the decision bar */
 body {
   font: 13px/1.5 var(--orca-font-sans, system-ui);
   background: var(--orca-background);
@@ -61,6 +62,9 @@ button { cursor: pointer; }
 .desc p { margin-top: 6px; font-size: 14px; max-height: 24em; overflow: auto; }
 
 .does { font-size: 16px; margin-top: 10px; max-width: 70ch; }
+.does .by { display: inline-flex; gap: 4px; align-items: center; margin-right: 6px; font-size: 12px; font-weight: 600; color: var(--agent); vertical-align: 2px; }
+.does .by .ico { width: 14px; height: 14px; }
+.more { margin-top: 12px; color: var(--risk-ink); border-color: color-mix(in oklch, var(--risk) 50%, transparent); }
 
 /* The AI summary: risks are the biggest thing on screen; everything else is small. */
 .brief { margin-top: 18px; display: grid; gap: 12px; }
@@ -106,7 +110,8 @@ button.where { text-decoration: underline; text-underline-offset: 3px; }
 .decide > .acts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-left: auto; }
 .once { display: inline-flex; align-items: center; }
 .once .muted { display: inline-flex; gap: 6px; align-items: center; font-size: 12px; }
-.own { max-width: 60ch; }
+.own { max-width: 40ch; font-size: 12px; }
+.at { font-size: 12px; font-family: var(--orca-font-mono, ui-monospace, monospace); }
 .result { flex-basis: 100%; text-align: right; overflow-wrap: anywhere; }
 .result:empty { display: none; }
 
@@ -187,5 +192,6 @@ button.where { text-decoration: underline; text-underline-offset: 3px; }
   .where { text-align: left; }
   .decide { margin: auto -12px -24px; padding: 10px 12px; }
   .decide > .acts { margin-left: 0; }
+  html { scroll-padding-bottom: 200px; } /* the bar wraps to more lines here */
   .result { text-align: left; }
 }

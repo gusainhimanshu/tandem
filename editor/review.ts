@@ -166,18 +166,57 @@ function ago(iso: string, now: number) {
 
 export const short = (sha: string) => sha.slice(0, 7)
 const REC = { approve: 'approve', request_changes: 'ask for changes', comment: 'comment only' } as const
+const TOPICS = ['product', 'recent', 'change', 'risk', 'check', 'size']
+
+// The summary as the tab reads it. Every field may be missing or of the wrong type: what is valid is kept,
+// what is not is named in problems. Risks and checks are never cut; the 7-bullet cap is for the other bullets.
+export type Brief = {
+  headSha: string | null
+  agent: string | null
+  recommendation: Summary['recommendation'] | null
+  notRead: string[]
+  risks: Bullet[]
+  checks: Bullet[]
+  others: Bullet[]
+  problems: string[]
+}
+export function readSummary(raw: unknown): Brief | undefined {
+  if (raw === undefined || raw === null) return undefined
+  const isObj = typeof raw === 'object' && !Array.isArray(raw)
+  const o = (isObj ? raw : {}) as Record<string, unknown>
+  const problems: string[] = isObj ? [] : ['the summary itself']
+  const str = (k: string) => (typeof o[k] === 'string' && o[k] !== '' ? (o[k] as string) : (problems.push(k), null))
+  const headSha = str('headSha')
+  const agent = str('agent')
+  const recommendation = typeof o.recommendation === 'string' && Object.hasOwn(REC, o.recommendation) ? (o.recommendation as Summary['recommendation']) : (problems.push('recommendation'), null)
+  const notRead = Array.isArray(o.notRead) ? o.notRead.filter((x): x is string => typeof x === 'string') : (problems.push('notRead'), [])
+  const list: unknown[] = Array.isArray(o.bullets) ? o.bullets : (problems.push('bullets'), [])
+  const bullets: Bullet[] = []
+  for (const x of list) {
+    const b = x as Record<string, unknown> | null
+    if (!b || typeof b !== 'object' || !TOPICS.includes(b.topic as string) || typeof b.text !== 'string') continue
+    const w = b.where as Record<string, unknown> | null | undefined
+    const where = w && typeof w === 'object' && typeof w.path === 'string' && Number.isSafeInteger(w.line) && (w.line as number) > 0 ? { path: w.path, line: w.line as number } : undefined
+    bullets.push({ topic: b.topic as Bullet['topic'], text: b.text, ...(where ? { where } : {}) })
+  }
+  if (bullets.length < list.length) problems.push(`${list.length - bullets.length} of its bullets`)
+  const risks = bullets.filter((b) => b.topic === 'risk')
+  const checks = bullets.filter((b) => b.topic === 'check')
+  const others = bullets.filter((b) => b.topic !== 'risk' && b.topic !== 'check').slice(0, Math.max(0, 7 - checks.length))
+  return { headSha, agent, recommendation, notRead, risks, checks, others, problems }
+}
+const RISKS_SHOWN = 5 // more open behind "N more risky parts"
 
 // The AI summary: the risk block (or the green line), the checks, the context box, and the review run's state.
 function briefBlock(
   ref: PullRequestRef,
-  summary: Summary | undefined,
-  bullets: Bullet[],
+  summary: Brief | undefined,
   fresh: boolean,
   head: string,
   review: ReviewState | undefined,
   io: { goTo: (path: string, line: number) => void; ticked: Set<number>; countLeft: () => void; request: Env['request'] },
 ): HTMLElement {
-  const of = (t: Bullet['topic']) => bullets.filter((b) => b.topic === t)
+  const of = (t: Bullet['topic']) => summary!.others.filter((b) => b.topic === t)
   const out = h('section', { class: 'brief', 'aria-label': 'AI summary' })
 
   // The run: queued, running, failed (with why), or the button.
@@ -213,10 +252,10 @@ function briefBlock(
   drawRun(review)
   if (!summary) return (append(out, [run]), out)
 
-  if (!fresh) append(out, [h('p', { class: 'notice', role: 'note' }, `This summary is for ${short(summary.headSha)}, not this head (${short(head)}). Its line links are off.`)])
+  if (summary.problems.length) append(out, [h('p', { class: 'notice', role: 'note' }, `Part of the AI summary could not be read: ${summary.problems.join(', ')}. The rest is shown.`)])
+  if (!fresh) append(out, [h('p', { class: 'notice', role: 'note' }, summary.headSha ? `This summary is for ${short(summary.headSha)}, not this head (${short(head)}). Its line links are off.` : 'This summary does not say which head it is for. Its line links are off.')])
 
-  const risks = of('risk')
-  const checks = of('check')
+  const { risks, checks } = summary
   const checkList = checks.length
     ? h('fieldset', { class: 'checks' },
         h('legend', {}, 'Check before you approve'),
@@ -228,12 +267,19 @@ function briefBlock(
     : null
   const where = (b: Bullet) =>
     b.where ? (fresh ? h('button', { class: 'where mono', type: 'button', onclick: () => io.goTo(b.where!.path, b.where!.line) }, `${b.where.path}:${b.where.line}`) : h('span', { class: 'where mono' }, `${b.where.path}:${b.where.line}`)) : null
+  const item = (b: Bullet) => h('li', {}, h('span', { class: 'text' }, b.text), where(b))
+  const list = h('ul', { class: 'risks' }, ...risks.slice(0, RISKS_SHOWN).map(item))
+  const rest = risks.length - RISKS_SHOWN
+  const more: HTMLElement | null = rest > 0
+    ? h('button', { class: 'btn btn-ghost more', type: 'button', onclick: () => (append(list, risks.slice(RISKS_SHOWN).map(item)), more!.parentNode?.removeChild(more!)) }, `${rest} more risky ${rest === 1 ? 'part' : 'parts'}`)
+    : null
+  // The green line only for a summary of this head with no risks at all; never for another head's.
   const field = risks.length
     ? h('section', { class: 'field', 'aria-labelledby': 'risk-h' },
-        h('h2', { id: 'risk-h' }, icon('risk'), `${risks.length} risky ${risks.length === 1 ? 'part' : 'parts'}`),
-        h('ul', { class: 'risks' }, ...risks.map((b) => h('li', {}, h('span', { class: 'text' }, b.text), where(b)))),
-        checkList)
-    : h('section', { class: 'clear-box', 'aria-label': 'Risks' }, h('p', { class: 'clear' }, icon('check'), 'Nothing risky found'), checkList)
+        h('h2', { id: 'risk-h' }, icon('risk'), `${risks.length} risky ${risks.length === 1 ? 'part' : 'parts'}`), list, more, checkList)
+    : fresh
+      ? h('section', { class: 'clear-box', 'aria-label': 'Risks' }, h('p', { class: 'clear' }, icon('check'), 'Nothing risky found'), checkList)
+      : h('section', { class: 'clear-box', 'aria-label': 'Risks' }, h('p', {}, 'No AI summary for this head: the summary is for another head, so it says nothing about the risks of this one.'), checkList)
   const facts = ([['product', 'Product'], ['recent', 'Lately'], ['size', 'Size']] as const).flatMap(([t, label]) =>
     of(t).map((b) => h('div', {}, h('dt', {}, label), h('dd', { class: 'text' }, b.text))))
   const notRead = summary.notRead.length ? h('div', {}, h('dt', {}, 'Not read by the agent'), h('dd', { class: 'mono text' }, summary.notRead.join('\n'))) : null
@@ -244,12 +290,12 @@ function briefBlock(
 
 // The bar that stays on screen: the agent's recommendation (never a verdict), checks left, the one-off allowance,
 // Ask for changes and Approve. Approve is pressed only by a person: nothing here calls it on its own.
-function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Summary | undefined, fresh: boolean, left: HTMLElement, now: () => number): HTMLElement {
+function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Brief | undefined, fresh: boolean, left: HTMLElement, now: () => number): HTMLElement {
   const { pr, me } = data
   const head = pr.head.sha
   const rec = !summary ? null
-    : !fresh ? h('p', { class: 'rec' }, icon('agent'), h('span', {}, `Agent's recommendation is for ${short(summary.headSha)}, not this head.`, h('span', { class: 'sub' }, 'Run the AI review again for this head.')))
-    : h('p', { class: 'rec' }, icon('agent'), h('span', {}, 'Agent recommends: ', h('b', {}, REC[summary.recommendation] ?? 'comment only'), h('span', { class: 'sub' }, `${summary.agent}. It has not approved; a person decides.`)))
+    : !fresh ? h('p', { class: 'rec' }, icon('agent'), h('span', {}, `Agent's recommendation is for ${summary.headSha ? short(summary.headSha) : 'an unknown head'}, not this head.`, h('span', { class: 'sub' }, 'Run the AI review again for this head.')))
+    : h('p', { class: 'rec' }, icon('agent'), h('span', {}, 'Agent recommends: ', h('b', {}, summary.recommendation ? REC[summary.recommendation] : 'comment only'), h('span', { class: 'sub' }, `${summary.agent ?? 'The agent'}. It has not approved; a person decides.`)))
   const bar = h('section', { class: 'decide', 'aria-label': 'Decision' })
   const result = h('p', { class: 'result', role: 'status' })
   const say = (text: string, failed = false) => {
@@ -264,10 +310,8 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Sum
     append(acts, [h('p', { class: 'muted' }, `This pull request is ${pr.state}: there is nothing to decide.`)])
     return bar
   }
-  if (pr.author === me) {
-    append(acts, [h('p', { class: 'own' }, `You opened this pull request, so ${ref.host} does not let you approve it or ask for changes. You can still comment on any line.`)])
-    return bar
-  }
+  // Your own pull request: the host decides whether you may, and its answer is shown as it comes.
+  const own = pr.author === me ? h('p', { class: 'own muted' }, 'You opened this pull request; the host may refuse your verdict.') : null
 
   // The one-off allowance: an agent may approve this head once, for its time left.
   const once = h('span', { class: 'once' })
@@ -299,14 +343,17 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Sum
   }
   drawOnce()
 
+  let approved = false // Approve stays off once the host took it at this head
   const busy = (on: boolean) => {
-    for (const b of [ask, approve, sendBtn]) if (b) (b as HTMLButtonElement).disabled = on
+    for (const b of [ask, sendBtn]) if (b) (b as HTMLButtonElement).disabled = on
+    ;(approve as HTMLButtonElement).disabled = on || approved
   }
   const post = async (verdict: 'approve' | 'request_changes', body?: string) => {
     busy(true)
     say(verdict === 'approve' ? 'Approving…' : 'Asking for changes…')
     try {
       await env.request('verdict.post', { ref, verdict, headSha: head, ...(body !== undefined ? { body } : {}) })
+      if (verdict === 'approve') approved = true
       say(verdict === 'approve' ? `Approved at ${short(head)}.` : `Asked for changes at ${short(head)}.`)
       if (form) (form.parentNode?.removeChild(form), (form = sendBtn = null), ask.setAttribute('aria-expanded', 'false'))
     } catch (x) {
@@ -329,6 +376,7 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Sum
       const err = h('p', { class: 'err', role: 'alert' })
       const send = async (e?: Event) => {
         e?.preventDefault()
+        if ((sendBtn as HTMLButtonElement | null)?.disabled) return // one request at a time, from the button or Ctrl+Enter
         if (!area.value.trim()) return setText(err, 'Say what needs to change first.')
         err.replaceChildren()
         await post('request_changes', area.value)
@@ -352,7 +400,7 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Sum
     },
   }, 'Ask for changes')
   const approve = h('button', { class: 'btn btn-primary', type: 'button', onclick: () => void post('approve') }, icon('check'), 'Approve')
-  append(acts, [once, ask, approve])
+  append(acts, [own, once, h('span', { class: 'at muted' }, `On ${short(head)}`), ask, approve])
   return bar
 }
 
@@ -421,10 +469,9 @@ export async function start(env: Env): Promise<void> {
   const onHost = `Open on ${ref.host}`
 
   // The summary is the agent's: untrusted text, at most 7 bullets. Its line marks hold only at the head it was written for.
-  const summary = data.summary
-  const bullets = (summary?.bullets ?? []).slice(0, 7)
+  const summary = readSummary(data.summary)
   const fresh = !!summary && summary.headSha === pr.head.sha
-  const risks = fresh ? bullets.filter((b) => b.topic === 'risk' && b.where) : []
+  const risks = fresh ? summary.risks.filter((b) => b.where) : []
   const riskyLine = (path: string, line?: number) => line !== undefined && risks.some((b) => b.where!.path === path && b.where!.line === line)
   const riskyFile = (path: string) => risks.some((b) => b.where!.path === path)
   const ordered = [...files].sort((a, b) => Number(riskyFile(b.path)) - Number(riskyFile(a.path)))
@@ -463,7 +510,7 @@ export async function start(env: Env): Promise<void> {
     { class: 'head' },
     h('h1', {}, pr.title, ' ', h('span', { class: 'num' }, `#${ref.number}`)),
     h('p', { class: 'meta' }, `${ref.path} · ${pr.head.branch} into ${pr.base.branch} · by ${pr.author} · ${size}${state}`, ' ', toHost(onHost)),
-    ...bullets.filter((b) => b.topic === 'change').map((b) => h('p', { class: 'does text' }, b.text)),
+    ...(fresh ? summary.others.filter((b) => b.topic === 'change') : []).map((b) => h('p', { class: 'does' }, h('span', { class: 'by' }, icon('agent'), "Agent's summary: "), h('span', { class: 'text' }, b.text))),
     h('details', { class: 'desc' }, h('summary', {}, 'Description'), h('p', { class: 'text' }, pr.body.trim() || 'No description.')),
   )
   const riskRows = new Map<string, HTMLElement>() // 'path:line' → its diff row, filled as each file loads
@@ -472,7 +519,7 @@ export async function start(env: Env): Promise<void> {
     tr?.scrollIntoView?.({ block: 'center' })
     tr?.focus()
   }
-  const checks = bullets.filter((b) => b.topic === 'check')
+  const checks = summary?.checks ?? []
   const ticked = new Set<number>() // ticks live in this tab only: never stored, never posted, never block Approve
   const left = h('p', { class: 'left', 'aria-live': 'polite' })
   const countLeft = () => {
@@ -480,7 +527,7 @@ export async function start(env: Env): Promise<void> {
     setText(left, checks.length ? (n ? `${n} ${n === 1 ? 'check' : 'checks'} left` : 'All checks done') : '')
   }
   countLeft()
-  const brief = briefBlock(ref, summary, bullets, fresh, pr.head.sha, data.review, { goTo, ticked, countLeft, request: env.request })
+  const brief = briefBlock(ref, summary, fresh, pr.head.sha, data.review, { goTo, ticked, countLeft, request: env.request })
   const bar = decisionBar(env, ref, data, summary, fresh, left, now)
   const loose = h('section', { class: 'loose', 'aria-labelledby': 'loose-h', hidden: true }, h('h2', { id: 'loose-h' }, 'Comments not on a shown line'))
   const more = data.moreComments

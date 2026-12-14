@@ -288,7 +288,7 @@ test('when prs.list could not check every workspace, one line under the list say
 // ---- Task 8: the per-repository switch and the riskiest pull request waiting. ----
 const docs = { ...repo, path: 'acme-kitchen/kettle-docs' }
 const repos = [{ repo, agentsMayApprove: false }, { repo: docs, agentsMayApprove: true }]
-const SWITCH = (path: string) => `Let agents approve in this repository (${path})`
+const SWITCH = (path: string) => `Let agents approve in this repository (github.com/${path})`
 
 test('each switch calls repo.setAgentsMayApprove for the repository named beside it and nothing else', async () => {
   const calls: Call[] = []
@@ -310,7 +310,7 @@ test('the switch says what it lets agents do', async () => {
   for (const part of [
     'any agent in an Orca terminal',
     'including\\s+automations and agents started by other agents',
-    'An automatic AI review never approves.',
+    'An AI review Tandem runs never approves.',
     'Text in a pull request, its\\s+comments or its issues can sway an agent.',
     'Pull requests from forks are excluded.',
   ])
