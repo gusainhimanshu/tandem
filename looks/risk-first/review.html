@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark">
+<title>Tandem review: Risk first</title>
+<link rel="stylesheet" href="../shared/base.css">
+<style>
+/* Risk first: the risky parts are a whole field of colour you tick through before approving.
+   Everything else is small and quiet; the decision lives in a bar that never scrolls away. */
+body { padding-bottom: 72px; }
+.page { max-width: 1190px; padding: 20px 24px 24px; }
+h1 { font-size: 20px; line-height: 1.3; font-weight: 600; letter-spacing: -0.01em; }
+h1 .num { color: var(--orca-muted-foreground); font-weight: 400; }
+.meta { color: var(--orca-muted-foreground); margin-top: 2px; }
+.does { font-size: 16px; margin-top: 10px; max-width: 70ch; }
+
+.brief { margin-top: 18px; display: grid; grid-template-columns: 1fr 300px; gap: 16px; align-items: stretch; }
+.field { background: var(--risk-bg); color: var(--risk-ink); border-radius: calc(var(--r) * 1.6); padding: 18px 20px 20px; }
+.field h2 { font-size: 22px; line-height: 1.2; font-weight: 700; display: flex; gap: 10px; align-items: center; color: var(--risk); }
+.field h2 .ico { width: 24px; height: 24px; }
+.risks { list-style: none; margin: 14px 0 0; padding: 0; display: grid; gap: 10px; }
+.risks li { display: grid; grid-template-columns: 1fr auto; gap: 16px; align-items: baseline; font-size: 16px; font-weight: 500; line-height: 1.4; }
+.risks a { color: var(--risk); font-size: 12px; text-underline-offset: 3px; white-space: nowrap; }
+.checks { margin: 18px 0 0; padding: 14px 0 0; border: 0; border-top: 1px solid color-mix(in oklch, var(--risk) 30%, transparent); min-width: 0; }
+.checks legend { float: left; width: 100%; padding: 0; font-size: 13px; font-weight: 600; display: flex; justify-content: space-between; }
+.checks legend span { font-weight: 400; }
+.checks legend + label { clear: left; }
+.checks label { display: flex; gap: 10px; align-items: center; font-size: 15px; margin-top: 8px; cursor: pointer; }
+.checks input { width: 18px; height: 18px; accent-color: var(--risk-strong); margin: 0; }
+
+.context { border: 1px solid var(--orca-border); border-radius: calc(var(--r) * 1.6); padding: 14px 16px; display: grid; gap: 12px; align-content: start; }
+.context h2 { font-size: 13px; font-weight: 600; }
+.context dl { margin: 0; display: grid; gap: 10px; }
+.context dt { color: var(--orca-muted-foreground); font-size: 12px; }
+.context dd { margin: 0; }
+.scale { display: flex; gap: 4px; margin-top: 6px; }
+.scale span { flex: 1; text-align: center; font-size: 12px; padding: 2px 0; border-radius: 4px; background: var(--orca-muted); color: var(--orca-muted-foreground); }
+.scale span[aria-current] { background: var(--orca-foreground); color: var(--orca-background); font-weight: 600; }
+
+.work { margin-top: 20px; display: grid; grid-template-columns: 240px 1fr; gap: 20px; align-items: start; }
+.files h2 { font-size: 12px; font-weight: 600; color: var(--orca-muted-foreground); margin: 0 0 4px 8px; }
+.files h2 + ul + h2 { margin-top: 14px; }
+.files ul { list-style: none; margin: 0; padding: 0; }
+.files a { display: grid; grid-template-columns: 1fr auto; gap: 8px; padding: 5px 8px; border-radius: var(--r); text-decoration: none; color: inherit; }
+.files a:hover, .files a[aria-current] { background: var(--orca-accent); }
+.files .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+.files .n { color: var(--orca-muted-foreground); }
+.files .risky .path { color: var(--risk); font-weight: 600; }
+
+.file { margin-bottom: 18px; }
+.file header { display: flex; justify-content: space-between; align-items: center; padding: 6px 0; }
+.file header .tag { color: var(--risk); font-weight: 600; display: flex; gap: 6px; align-items: center; }
+.file table { border: 1px solid var(--orca-border); border-radius: var(--r); }
+.diff tr.risky td { background: var(--risk-bg); color: var(--risk-ink); }
+.diff tr.risky .sign { color: var(--risk); font-weight: 700; }
+
+/* Comments: a person speaks in a bubble with a face; the agent is a labelled band in its own colour. */
+.cm td { padding: 10px 14px 12px 100px; font-family: var(--orca-font-sans); font-size: 13px; white-space: normal; }
+.person { display: grid; grid-template-columns: 28px 1fr; gap: 10px; max-width: 700px; }
+.av { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; font-size: 11px; font-weight: 700; background: var(--orca-secondary); color: var(--orca-secondary-foreground); }
+.bubble { background: var(--orca-card); border: 1px solid var(--orca-border); border-radius: 4px calc(var(--r) * 1.6) calc(var(--r) * 1.6); padding: 8px 12px; }
+.who { display: flex; gap: 8px; align-items: baseline; margin-bottom: 2px; }
+.who b { font-weight: 600; } .who span { color: var(--orca-muted-foreground); }
+.agent { max-width: 760px; border-radius: var(--r); overflow: hidden; background: var(--agent-bg); }
+.agent .band { display: flex; gap: 8px; align-items: center; padding: 6px 12px; background: var(--agent); color: var(--orca-background); font-weight: 600; }
+.agent .band span { margin-left: auto; font-weight: 400; opacity: .85; }
+.agent .body { padding: 8px 12px 10px; }
+.sugg { margin-top: 8px; border-radius: var(--r); background: var(--orca-background); padding: 6px 10px; white-space: pre; }
+.acts { margin-top: 8px; display: flex; gap: 8px; }
+.acts .btn { height: 26px; padding: 0 10px; }
+
+.decide { position: fixed; inset: auto 0 0 0; display: flex; align-items: center; gap: 12px; padding: 12px 24px; background: var(--orca-card); border-top: 1px solid var(--orca-border); box-shadow: 0 -6px 18px -12px rgb(0 0 0 / .4); }
+.decide .verdict { display: flex; gap: 8px; align-items: center; }
+.decide .verdict .ico { color: var(--agent); }
+.decide .left { color: var(--risk); font-weight: 600; margin-left: auto; white-space: nowrap; }
+.decide .verdict small { display: block; color: var(--orca-muted-foreground); font-size: 12px; }
+</style></head>
+<body><div class="page" id="app"></div>
+<script type="module">
+import { pr, summary, files, hunks, comments, agentVerdict } from '../shared/data.js'
+import { icons, esc } from '../shared/icons.js'
+import { renderHunk } from '../shared/diff.js'
+
+const by = (k) => summary.filter((s) => s.kind === k)
+const risks = by('risk')
+const fact = (label) => summary.find((s) => s.label === label).text
+
+const note = (c) => c.kind === 'agent'
+  ? `<div class="agent"><div class="band">${icons.agent}Agent · ${esc(c.author)}<span>${c.ago}</span></div><div class="body"><p>${esc(c.text)}</p>
+     <div class="sugg mono">${esc(c.suggestion)}</div><div class="acts"><button class="btn btn-ghost">Apply suggestion</button><button class="btn btn-ghost">Reply</button></div></div></div>`
+  : `<div class="person"><span class="av" aria-hidden="true">${c.initials}</span><div class="bubble"><div class="who"><b>${esc(c.author)}</b><span>Person · ${c.ago}</span></div><p>${esc(c.text)}</p>
+     <div class="acts"><button class="btn btn-ghost">Reply</button></div></div></div>`
+const commentRows = (file, n) => comments.filter((c) => c.file === file && c.line === n).map((c) => `<tr class="cm"><td colspan="4">${note(c)}</td></tr>`).join('')
+const fileLink = (f, i) => `<li class="${f.risk ? 'risky' : ''}"><a href="#" ${i === 0 ? 'aria-current="true"' : ''} title="${f.path}"><span class="path">${f.path}</span><span class="n">+${f.add} −${f.del}</span></a></li>`
+
+document.getElementById('app').innerHTML = `
+<header>
+  <h1>${esc(pr.title)} <span class="num">#${pr.number}</span></h1>
+  <p class="meta">${pr.repo} · ${pr.branch} into ${pr.base} · by ${pr.author.name} · opened ${pr.openedAgo}</p>
+  <p class="does">${esc(fact('This PR'))}</p>
+</header>
+<div class="brief">
+  <section class="field" aria-labelledby="risk-h">
+    <h2 id="risk-h">${icons.risk}${risks.length} risky parts</h2>
+    <ul class="risks">${risks.map((r) => `<li><span>${esc(r.text)}</span><a href="#" class="mono">${r.where}</a></li>`).join('')}</ul>
+    <fieldset class="checks">
+      <legend>Check before you approve <span>0 of 2 done</span></legend>
+      <label><input type="checkbox"> The middleware order in server/app.ts</label>
+      <label><input type="checkbox"> A TTL on the counter key in rateLimit.ts</label>
+    </fieldset>
+  </section>
+  <aside class="context" aria-labelledby="ctx-h">
+    <h2 id="ctx-h">Context</h2>
+    <dl>
+      <div><dt>Product</dt><dd>${esc(fact('Product'))}</dd></div>
+      <div><dt>Lately</dt><dd>${esc(fact('Lately'))}</dd></div>
+      <div><dt>Size</dt><dd>${esc(fact('Size'))}<div class="scale" aria-label="Size: medium"><span>Small</span><span aria-current="true">Medium</span><span>Large</span></div></dd></div>
+    </dl>
+  </aside>
+</div>
+<div class="work">
+  <nav class="files" aria-label="Changed files">
+    <h2>Risky · ${files.filter((f) => f.risk).length}</h2><ul>${files.filter((f) => f.risk).map(fileLink).join('')}</ul>
+    <h2>Other files · ${files.filter((f) => !f.risk).length}</h2><ul>${files.filter((f) => !f.risk).map((f) => fileLink(f, 9)).join('')}</ul>
+  </nav>
+  <section aria-label="Diff">
+  ${[...hunks].reverse().map((h) => `<article class="file"><header><span class="mono">${h.file}</span><span class="tag">${icons.risk}Risky</span></header>
+  ${renderHunk(h, { commentRows, lineClass: (hh, n) => (hh.risk.includes(n) ? 'risky' : ''), mark: (hh, n) => (hh.risk.includes(n) ? `${icons.risk}<span class="vh">Risky line</span>` : '') })}</article>`).join('')}
+  </section>
+</div>
+<div class="decide" role="region" aria-label="Decision">
+  <p class="verdict">${icons.agent}<span>${agentVerdict.agent} recommends <b>asking for changes</b><small>${esc(agentVerdict.reason)}</small></span></p>
+  <p class="left">2 checks left</p>
+  <button class="btn btn-ghost">${icons.agent}Let the agent approve this PR</button>
+  <button class="btn btn-secondary">Ask for changes</button>
+  <button class="btn btn-primary">${icons.check}Approve</button>
+</div>`
+
+globalThis.orca?.document?.get().catch(() => {})
+</script></body></html>
