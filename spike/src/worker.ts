@@ -30,8 +30,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   // tool call only when an Orca terminal agent announced that exact call in agent.tool.before just before.
   const PORT = 47811
   const HOSTS = [`127.0.0.1:${PORT}`, `localhost:${PORT}`]
-  const announced: { tool: string; input: string; at: number; agent: string; terminalId?: string }[] = []
-  const WINDOW_MS = 2000
+  const announced: { tool: string; input: string; at: number; agent: string; terminalId?: string; callId?: string }[] = []
+  // Valid until the matching agent.tool.after (the call ended, ran or not) or 10 min: agent.tool.before
+  // fires before the person's permission prompt, and a call approved by hand comes later (16.7 s seen).
+  const WINDOW_MS = 10 * 60_000
   const claim = (name: string, args: unknown) => {
     const now = Date.now(), input = JSON.stringify(args ?? {})
     const i = announced.findIndex((a) => now - a.at < WINDOW_MS && a.tool.endsWith('__' + name) && a.input === input)
@@ -92,10 +94,14 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
   orca.hooks.on('agent.tool.before', (e) => {
     if (announced.length > 100) announced.shift()
-    announced.push({ tool: e.tool, input: JSON.stringify(e.input ?? {}), at: Date.now(), agent: e.agent, terminalId: e.terminalId })
+    announced.push({ tool: e.tool, input: JSON.stringify(e.input ?? {}), at: Date.now(), agent: e.agent, terminalId: e.terminalId, callId: e.callId })
     void record('agent.tool.before', e)
   })
-  orca.hooks.on('agent.tool.after', (e) => { void record('agent.tool.after', e) })
+  orca.hooks.on('agent.tool.after', (e) => {
+    const i = announced.findIndex((a) => a.callId !== undefined && a.callId === e.callId)
+    if (i >= 0) announced.splice(i, 1)
+    void record('agent.tool.after', e)
+  })
   orca.hooks.on('agent.prompt.before', (e) => { void record('agent.prompt.before', e) })
 
   orca.panels.handle('probe.env', async () => ({ node: process.version, main: import.meta.url, pid: process.pid, cwd: process.cwd(), platform: process.platform, uptimeS: Math.round((Date.now() - started) / 1000), granted: orca.grantedCapabilities }))
