@@ -274,3 +274,12 @@ test('no Forget token when none is stored, even signed in with a token source', 
   panel = await mount(panelModule, { host: host({ 'auth.status': hosts({ source: 'cli', login: 'sample-reviewer' }) }, []) })
   assert.equal(panel.find({ role: 'button', text: 'Forget token' }), null)
 })
+
+test('when prs.list could not check every workspace, one line under the list says how many, and Check now asks again', async () => {
+  const calls: Call[] = []
+  panel = await mount(panelModule, { host: host({ 'auth.status': signedIn, 'prs.list': (n: number) => (n === 1 ? { ...list, unchecked: 41 } : list) }, calls) })
+  assert.ok(panel.find({ text: '41 workspaces were not checked in time, so the list may be incomplete. Check now tries again.' }))
+  await panel.press({ role: 'button', text: 'Check now' })
+  assert.equal(sent(calls, 'prs.list').length, 2)
+  assert.equal(panel.find({ text: /not checked in time/ }), null)
+})

@@ -60,6 +60,7 @@ export default defineCheck({
       'prs.list': list,
     },
   },
+  'some workspaces not checked': { requests: { 'auth.status': signedIn, 'prs.list': { ...list, unchecked: 41 } } },
   'tools off (port)': { requests: { 'auth.status': signedIn, 'prs.list': { ...list, toolsOff: 'port' as const } } },
   'tools off (tripwire)': { requests: { 'auth.status': signedIn, 'prs.list': { ...list, toolsOff: 'tripwire' as const } } },
   // Signed in with a token, so the row has "Forget token".

@@ -231,7 +231,7 @@ function Pulls({ anySignedIn }: { anySignedIn: boolean }) {
   const p = read(prs)
   if (p.state === 'loading') return <Skeleton lines={4} label="Loading pull requests" />
   if (p.state === 'error') return <Failed what="Could not load pull requests" why={p.message} />
-  const { mine, waiting, nextCheckAt } = p.value
+  const { mine, waiting, nextCheckAt, unchecked } = p.value
   const sorted = [...waiting].sort((a, b) => rank(b) - rank(a))
   return (
     <Stack gap="md">
@@ -247,6 +247,9 @@ function Pulls({ anySignedIn }: { anySignedIn: boolean }) {
           <PrList title="Your pull requests" rows={mine} />
         </Stack>
       )}
+      {unchecked ? (
+        <Text size="xs">{`${unchecked} ${unchecked === 1 ? 'workspace was' : 'workspaces were'} not checked in time, so the list may be incomplete. Check now tries again.`}</Text>
+      ) : null}
       <Row justify="between" align="center">
         <Text muted size="xs">Next hourly check <RelativeTime at={nextCheckAt} /></Text>
         <Button size="xs" variant="ghost" icon="refresh" onPress={loadPrs}>Check now</Button>
