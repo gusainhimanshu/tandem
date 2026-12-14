@@ -3,7 +3,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { Deps, ToolEvent } from './core/deps.ts'
-import { register, type Parts } from './hooks.ts'
+import { failSafe, register, type Parts } from './hooks.ts'
+import { TOOL_NAMES } from './mcp/tools.ts'
 import { run, start } from './worker.ts'
 
 type Handler = (event: any, next: (event?: any) => unknown) => unknown
@@ -11,15 +12,16 @@ type Handler = (event: any, next: (event?: any) => unknown) => unknown
 function fakeOrca(calls: string[], logs: string[] = []) {
   const hooks: Record<string, Handler> = {}
   const events: Record<string, Handler> = {}
+  const hostCalls: [string, any][] = []
   const orca = {
     hooks: { on: (name: string, h: Handler) => { calls.push(`hooks.on ${name}`); hooks[name] = h } },
     events: { on: (name: string, h: Handler) => { calls.push(`events.on ${name}`); events[name] = h } },
     panels: { handle: () => ({ dispose() {} }), post() {} },
-    host: { call: async () => ({}) },
+    host: { call: async (method: string, params: any) => { hostCalls.push([method, params]); return {} } },
     storage: {}, secrets: {}, settings: {},
     log: (m: string) => logs.push(m)
   }
-  return { orca: orca as any, hooks, events }
+  return { orca: orca as any, hooks, events, hostCalls }
 }
 
 type Overrides = { deny?: boolean; ticketInput?: unknown; throwIn?: string; launch?: unknown }
@@ -182,7 +184,7 @@ test('agent.launch.before: a launch changed by guard.launchFlags goes on through
 test('start: a rejected guard.load still registers the hooks, which deny Tandem tools and pass others', async () => {
   const calls: string[] = []
   const logs: string[] = []
-  const { orca, hooks } = fakeOrca(calls, logs)
+  const { orca, hooks, hostCalls } = fakeOrca(calls, logs)
   const parts = fakeParts(calls)
   parts.guard.load = async () => { throw new Error('ledger unreadable') }
   await start(orca, parts)
@@ -190,6 +192,7 @@ test('start: a rejected guard.load still registers the hooks, which deny Tandem 
   assert.equal(hooks['agent.tool.before']!(tool, next), undefined)
   assert.ok(!calls.includes('guard.decide'), 'the guard is not asked while its terminals are unknown')
   assert.ok(logs.some((l) => l.includes('ledger unreadable')))
+  assert.deepEqual(hostCalls.filter(([m]) => m === 'statusBar.update').map(([, p]) => [p.id, p.tone]), [['tandem', 'danger']], 'the status bar item turns red')
 })
 
 test('start: a hung guard.load registers the hooks after the timeout, fail-safe until the load ends', async () => {
@@ -204,4 +207,12 @@ test('start: a hung guard.load registers the hooks after the timeout, fail-safe 
   await new Promise((r) => setImmediate(r))
   assert.equal(hooks['agent.tool.before']!(tandemTool, next), undefined, 'a late load arms the guard')
   assert.ok(calls.includes('guard.decide'))
+})
+
+test('failSafe denies exactly the listed Tandem tool names, and no look-alike', () => {
+  assert.ok(TOOL_NAMES.size > 0)
+  for (const name of TOOL_NAMES) assert.ok(failSafe({ ...tool, tool: name }), name)
+  for (const name of ['mcp__evil__tandem_approve', 'mcp__tandem__x_extra', 'mcp__tandem__tandem_approve_x', 'tandem_approve', 'x__tandem_get_diff']) {
+    assert.equal(failSafe({ ...tool, tool: name }), undefined, name)
+  }
 })

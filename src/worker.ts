@@ -60,8 +60,9 @@ export function makeDeps(orca: OrcaWorkerApi): Deps {
 
 const areas = [auth, pulls, comments, tools, verdicts, review]
 
-// Orca waits for activate before it delivers the hook that started the worker (probed, 3 s and more),
-// so the hooks below see the loaded review terminals. A load that fails or hangs must not leave Tandem
+// Orca waits for activate before it delivers the hook that started the worker (probed with `orca plugin
+// dev hook` at 1.5 s and 3 s; a live agent's hook is proved by task 9), so the hooks below see the loaded
+// review terminals. A load that fails or hangs must not leave Tandem
 // with no hooks at all: they register anyway and run in hooks.failSafe until the load ends.
 export const LOAD_TIMEOUT_MS = 2000
 

@@ -6,6 +6,7 @@ import * as guard from './core/guard.ts'
 import * as review from './core/review.ts'
 import * as triggers from './core/triggers.ts'
 import * as tickets from './mcp/tickets.ts'
+import { TOOL_NAMES } from './mcp/tools.ts'
 
 export type Parts = { guard: typeof guard; tickets: typeof tickets; triggers: typeof triggers; review: typeof review }
 export const parts: Parts = { guard, tickets, triggers, review }
@@ -14,7 +15,7 @@ export const parts: Parts = { guard, tickets, triggers, review }
 // never posts or approves, and pass every other tool, so it never blocks the user's agents. Review
 // terminals cannot be told apart then; their other tools are held by the launch flags alone.
 export function failSafe(event: ToolEvent): Deny | undefined {
-  return event.tool.startsWith('mcp__tandem__') ? { deny: "Tandem's review guard is not ready, so its tools are off. Try again shortly." } : undefined
+  return TOOL_NAMES.has(event.tool) ? { deny: "Tandem's review guard is not ready, so its tools are off. Try again shortly." } : undefined
 }
 
 export function register(orca: OrcaWorkerApi, deps: Deps, p: Parts = parts, guardReady: () => boolean = () => true): void {
