@@ -1034,3 +1034,37 @@ test("an agent's summary is untrusted text: hostile bullets stay text, and no ri
   assert.equal(byClass(t.root, 'check').length, 5)
   assert.equal(verdicts(t).length, 0)
 })
+
+// ---- Task 8, second fix round. ----
+test('a summary of this head that could not be read in full never draws the green line: it warns that risks may be missing', async () => {
+  const cases: Record<string, unknown> = {
+    'bullets not an array': summary({ bullets: 'Share routes run before the session.' }),
+    'a topic spelled "Risk"': summary({ bullets: [{ topic: 'Risk', text: 'Share routes run before the session.' }, B('size', '1 file.')] }),
+    'a risk whose text is not a string': summary({ bullets: [{ topic: 'risk', text: 42 }, B('size', '1 file.')] }),
+    'an unknown topic': summary({ bullets: [{ topic: 'danger', text: 'Share routes run before the session.' }, B('size', '1 file.')] }),
+    'an empty object': {},
+  }
+  for (const [name, s] of Object.entries(cases)) {
+    const t = await open({ 'pr.get': get({ summary: s }) })
+    await settle()
+    assert.ok(!texts(t.root).includes('Nothing risky found'), name)
+    assert.equal(byClass(t.root, 'clear').length, 0, name)
+    const warn = byClass(t.root, 'unread')[0]
+    assert.ok(warn, name)
+    assert.equal(warn!.textContent, 'The AI summary could not be read in full, so risks may be missing. Review the diff yourself.', name)
+    assert.equal(byClass(t.root, 'line').length, 3, `${name}: the diff is drawn`)
+  }
+})
+
+test('"N more risky parts" moves focus to the first risk it opens', async () => {
+  const bullets = Array.from({ length: 7 }, (_, i) => B('risk', `Risk ${i + 1}`))
+  const t = await open({ 'pr.get': get({ summary: summary({ bullets }) }) })
+  await settle()
+  const field = byClass(t.root, 'field')[0]!
+  const more = button(field, '2 more risky parts')
+  more.focus()
+  await more.fire('click')
+  const lis = byTag(byClass(field, 'risks')[0]!, 'li')
+  assert.equal(t.doc.activeElement, lis[5])
+  assert.equal(lis[5]!.getAttribute('tabindex'), '-1')
+})

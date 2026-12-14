@@ -271,12 +271,21 @@ function briefBlock(
   const list = h('ul', { class: 'risks' }, ...risks.slice(0, RISKS_SHOWN).map(item))
   const rest = risks.length - RISKS_SHOWN
   const more: HTMLElement | null = rest > 0
-    ? h('button', { class: 'btn btn-ghost more', type: 'button', onclick: () => (append(list, risks.slice(RISKS_SHOWN).map(item)), more!.parentNode?.removeChild(more!)) }, `${rest} more risky ${rest === 1 ? 'part' : 'parts'}`)
+    ? h('button', { class: 'btn btn-ghost more', type: 'button', onclick: () => {
+        const shown = risks.slice(RISKS_SHOWN).map(item)
+        append(list, shown)
+        more!.parentNode?.removeChild(more!)
+        shown[0]!.setAttribute('tabindex', '-1') // focus goes to the first risk it opened, not to the page
+        shown[0]!.focus()
+      } }, `${rest} more risky ${rest === 1 ? 'part' : 'parts'}`)
     : null
-  // The green line only for a summary of this head with no risks at all; never for another head's.
+  // The green line claims the agent looked and found nothing: only for a summary of this head, read in full, with
+  // zero risks. One that could not be read in full may have lost its risks, so it says so in the risk tone.
   const field = risks.length
     ? h('section', { class: 'field', 'aria-labelledby': 'risk-h' },
         h('h2', { id: 'risk-h' }, icon('risk'), `${risks.length} risky ${risks.length === 1 ? 'part' : 'parts'}`), list, more, checkList)
+    : summary.problems.length
+      ? h('section', { class: 'clear-box', 'aria-label': 'Risks' }, h('p', { class: 'unread' }, icon('risk'), 'The AI summary could not be read in full, so risks may be missing. Review the diff yourself.'), checkList)
     : fresh
       ? h('section', { class: 'clear-box', 'aria-label': 'Risks' }, h('p', { class: 'clear' }, icon('check'), 'Nothing risky found'), checkList)
       : h('section', { class: 'clear-box', 'aria-label': 'Risks' }, h('p', {}, 'No AI summary for this head: the summary is for another head, so it says nothing about the risks of this one.'), checkList)
