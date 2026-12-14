@@ -413,7 +413,8 @@ Requests between screens and worker. Task 1 declares each one, with these types,
 'auth.setToken':   (i: { host: string; kind: HostKind; token: string; email?: string }) => { ok: true }   // never returns the token
 'auth.clearToken': (i: { host: string }) => { ok: true }
 'hosts.add':       (i: { webUrl: string }) => { host: string }
-'prs.list':        () => { mine: Row[]; waiting: Row[]; nextCheckAt: number; toolsOff?: 'port' | 'tripwire' }
+'prs.list':        () => { mine: Row[]; waiting: Row[]; nextCheckAt: number; toolsOff?: 'port' | 'tripwire'
+                     repos?: { repo: Repo; agentsMayApprove: boolean }[] }   // one per distinct repository among the rows; absent = no switch
                    // Row = { ref; title; updatedAt; review?: { state: 'queued' | 'running' | 'done' | 'failed'; risks?: number; why?: string } }
 'tools.resume':    () => { ok: true }                                  // after the tripwire
 'review.open':     (i: { ref: PullRequestRef }) => { opened: true }

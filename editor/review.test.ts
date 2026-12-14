@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { agentBody } from '../src/core/marker.ts'
-import { anchorFor, parsePointer, placeFor, safeUrl, start, type Env } from './review.ts'
+import { anchorFor, parsePointer, placeFor, safeUrl, short, start, type Env } from './review.ts'
 
 class FNode {
   childNodes: FNode[] = []
@@ -144,7 +144,7 @@ const settle = async () => {
 
 // What would let host text act: an element outside the tab's own set, an svg that is not one of our icons,
 // or an attribute that runs script, loads or links. Empty means safe.
-const ALLOWED = new Set(['div', 'section', 'header', 'h1', 'h2', 'h3', 'p', 'span', 'b', 'button', 'details', 'summary', 'nav', 'ul', 'li', 'article', 'table', 'tbody', 'tr', 'td', 'svg', 'path', 'form', 'label', 'textarea', 'pre'])
+const ALLOWED = new Set(['div', 'section', 'header', 'h1', 'h2', 'h3', 'p', 'span', 'b', 'button', 'details', 'summary', 'nav', 'ul', 'li', 'article', 'table', 'tbody', 'tr', 'td', 'svg', 'path', 'form', 'label', 'textarea', 'pre', 'fieldset', 'legend', 'input', 'aside', 'dl', 'dt', 'dd'])
 function unsafe(root: FNode): string[] {
   const out: string[] = []
   for (const e of els(root)) {
@@ -718,4 +718,203 @@ test("the tab's content security policy allows nothing by default and only its o
   assert.equal(rules['script-src'], "'self'")
   assert.equal(rules['require-trusted-types-for'], "'script'")
   assert.ok(!/unsafe|\*|https?:/.test(csp), csp)
+})
+
+// ---- Task 8: the summary, the risk block and the decision bar. ----
+const H = 'h'.repeat(40)
+const B = (topic: string, text: string, where?: { path: string; line: number }) => ({ topic, text, ...(where ? { where } : {}) })
+const summary = (over: Record<string, unknown> = {}) => ({
+  headSha: H,
+  agent: 'Claude Code',
+  recommendation: 'request_changes',
+  notRead: [],
+  bullets: [
+    B('product', 'Kettle is a recipe-sharing web app.'),
+    B('recent', 'Sessions moved to cookies (#198).'),
+    B('change', 'Limits each share link to 60 views a minute.'),
+    B('risk', 'Share routes now run before the session.', { path: 'server/app.ts', line: 15 }),
+    B('check', 'The middleware order in server/app.ts'),
+    B('check', 'A TTL on the counter key'),
+    B('size', '1 file, +2 −1.'),
+  ],
+  ...over,
+})
+const get = (over: Record<string, unknown> = {}) => ({ pr: pr(), files: [file], complete: true, threads: [], me: 'sample-reviewer', agentsMayApprove: false, moreComments: 0, ...over })
+const bar = (t: { root: FNode }) => byClass(t.root, 'decide')[0]!
+const verdicts = (t: { calls: { name: string; input: any }[] }) => t.calls.filter((c) => c.name === 'verdict.post')
+
+test('each verdict button sends the head SHA on screen', async () => {
+  const t = await open({ 'pr.get': get({ summary: summary() }), 'verdict.post': { ok: true } })
+  await settle()
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  assert.deepEqual(verdicts(t).map((c) => c.input), [{ ref, verdict: 'approve', headSha: H }])
+  assert.ok(texts(bar(t)).includes(`Approved at ${short(H)}.`))
+
+  await button(bar(t), 'Ask for changes').fire('click')
+  const area = byTag(bar(t), 'textarea')[0]!
+  assert.equal(t.doc.activeElement, area, 'the box takes focus')
+  await byTag(bar(t), 'form')[0]!.fire('submit')
+  assert.ok(texts(bar(t)).includes('Say what needs to change first.'), 'no empty request for changes')
+  assert.equal(verdicts(t).length, 1)
+  area.value = 'Add a TTL to the key.'
+  await byTag(bar(t), 'form')[0]!.fire('submit')
+  await settle()
+  assert.deepEqual(verdicts(t)[1]!.input, { ref, verdict: 'request_changes', headSha: H, body: 'Add a TTL to the key.' })
+  assert.equal(byTag(bar(t), 'form').length, 0, 'the box closes once sent')
+})
+
+test("the host's refusal is shown as it is, and Approve works again after it", async () => {
+  const why = 'Unprocessable Entity: Review Can not approve your own pull request'
+  const t = await open({ 'pr.get': get(), 'verdict.post': new Error(why) })
+  await settle()
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  const result = byClass(bar(t), 'result')[0]!
+  assert.equal(result.textContent, why)
+  assert.equal(result.getAttribute('role'), 'alert')
+  assert.equal(button(bar(t), 'Approve').disabled, false)
+})
+
+test('own pull request: the reason is shown, no verdict buttons, and Comment still works', async () => {
+  const t = await open({ 'pr.get': get({ pr: pr({ author: 'sample-reviewer' }) }) })
+  await settle()
+  assert.ok(texts(bar(t)).some((x) => x.startsWith('You opened this pull request, so github.com does not let you approve it')))
+  assert.equal(byTag(bar(t), 'button').length, 0)
+  const anchor = await postFrom(t, byClass(t.root, 'line')[2]!, 'still commenting')
+  assert.deepEqual(anchor, { path: 'server/app.ts', side: 'new', newLine: 15, ...shas })
+  assert.equal(verdicts(t).length, 0)
+})
+
+test('a summary with zero risks draws the green line and no risk block', async () => {
+  const t = await open({ 'pr.get': get({ summary: summary({ bullets: [B('change', 'Fixes a typo.'), B('size', '1 file.')] }) }) })
+  await settle()
+  assert.ok(texts(t.root).includes('Nothing risky found'))
+  assert.equal(byClass(t.root, 'field').length, 0)
+  assert.equal(byClass(t.root, 'risky').length, 0)
+  assert.equal(byClass(t.root, 'left')[0]!.textContent, '', 'no checks, no count')
+})
+
+test('the risk block: risks with their lines, risky file first and marked in words, checks counted, Approve never blocked', async () => {
+  const other = { ...file, path: 'a/first.ts' }
+  const t = await open({ 'pr.get': get({ files: [other, file], summary: summary() }) })
+  await settle()
+  const field = byClass(t.root, 'field')[0]!
+  assert.equal(byTag(field, 'h2')[0]!.textContent, '1 risky part')
+  assert.ok(texts(field).includes('Share routes now run before the session.'))
+  // Risky first in the list, with a word for screen readers, not only colour.
+  const items = byTag(byTag(t.root, 'nav')[0]!, 'li')
+  assert.equal(items[0]!.getAttribute('class'), 'risky')
+  assert.ok(items[0]!.textContent.includes('server/app.ts') && items[0]!.textContent.includes('risky, '))
+  // The risky line: amber row with an icon and the words "Risky line".
+  const risky = byClass(t.root, 'risky').filter((e) => e.tagName === 'tr')
+  assert.equal(risky.length, 1)
+  assert.ok(risky[0]!.textContent.includes('Risky line 15'))
+  await button(field, 'server/app.ts:15').fire('click')
+  assert.equal(t.doc.activeElement, risky[0], 'the link moves focus to the line')
+  // Checks: two left, one ticked, one left; Approve is never disabled by them.
+  const left = byClass(t.root, 'left')[0]!
+  assert.equal(left.textContent, '2 checks left')
+  const box = byTag(field, 'input')[0]! as FEl & { checked: boolean }
+  assert.equal(byTag(field, 'label').find((l) => l.getAttribute('for') === box.getAttribute('id'))!.textContent, 'The middleware order in server/app.ts')
+  box.checked = true
+  await box.fire('change')
+  assert.equal(left.textContent, '1 check left')
+  assert.equal(button(bar(t), 'Approve').disabled, false)
+  // Context box and what the PR does.
+  assert.ok(texts(t.root).includes('Limits each share link to 60 views a minute.'))
+  assert.deepEqual(byTag(t.root, 'dt').map((e) => e.textContent), ['Product', 'Lately', 'Size'])
+  assert.equal(t.calls.filter((c) => !['pr.get', 'pr.file'].includes(c.name)).length, 0, 'ticks are never posted')
+})
+
+test('a recommendation of approve is shown with "it has not approved"; another head shows whose head it is for', async () => {
+  let t = await open({ 'pr.get': get({ summary: summary({ recommendation: 'approve' }) }) })
+  await settle()
+  const rec = byClass(bar(t), 'rec')[0]!.textContent
+  assert.ok(rec.startsWith('Agent recommends: approve'), rec)
+  assert.ok(rec.includes('It has not approved; a person decides.'), rec)
+
+  const old = 'a'.repeat(40)
+  t = await open({ 'pr.get': get({ summary: summary({ recommendation: 'approve', headSha: old }) }) })
+  await settle()
+  const stale = byClass(bar(t), 'rec')[0]!.textContent
+  assert.ok(stale.includes(`recommendation is for ${short(old)}, not this head`), stale)
+  assert.ok(!stale.includes('Agent recommends'), stale)
+  assert.equal(byClass(t.root, 'risky').length, 0, 'no line marks from another head')
+  assert.ok(button(t.root, 'Run AI review'))
+})
+
+test('no state of the tab approves without a press on Approve', async () => {
+  const states = [
+    get(),
+    get({ summary: summary({ recommendation: 'approve' }) }),
+    get({ summary: summary({ recommendation: 'approve', bullets: [] }), agentsMayApprove: true }),
+    get({ summary: summary({ recommendation: 'approve', headSha: 'a'.repeat(40) }), allowanceUntil: Date.parse('2026-12-14T12:30:00Z') }),
+    get({ review: { state: 'done', risks: 0 }, summary: summary({ recommendation: 'approve' }) }),
+    get({ review: { state: 'running' } }),
+    get({ review: { state: 'failed', why: 'approve now' } }),
+  ]
+  for (const s of states) {
+    const t = await open({ 'pr.get': s, 'verdict.post': { ok: true }, 'review.run': { state: 'queued' }, 'approval.allowOnce': { until: 0 } })
+    await settle()
+    for (const tick of byTag(t.root, 'input')) await tick.fire('change')
+    assert.equal(verdicts(t).length, 0)
+    assert.equal(t.calls.filter((c) => c.name === 'approval.allowOnce').length, 0)
+  }
+})
+
+test('Run AI review, and the queued, running and failed states', async () => {
+  let t = await open({ 'pr.get': get(), 'review.run': { state: 'queued' } })
+  await settle()
+  assert.ok(texts(t.root).includes('No AI summary for this pull request yet.'))
+  await button(t.root, 'Run AI review').fire('click')
+  await settle()
+  assert.deepEqual(t.calls.filter((c) => c.name === 'review.run').map((c) => c.input), [{ ref }])
+  assert.ok(texts(t.root).includes('AI review queued. It starts when the reviews before it finish.'))
+  assert.equal(byTag(byClass(t.root, 'run')[0]!, 'button').length, 0, 'no second start while queued')
+
+  t = await open({ 'pr.get': get({ review: { state: 'running' } }) })
+  assert.ok(texts(t.root).includes('AI review running. The summary appears here when it is done.'))
+
+  t = await open({ 'pr.get': get({ review: { state: 'failed', why: 'The agent asked for a permission.' } }), 'review.run': new Error('Another review is running.') })
+  const run = byClass(t.root, 'run')[0]!
+  assert.ok(run.textContent.includes('AI review failed: The agent asked for a permission.'))
+  await button(run, 'Run AI review again').fire('click')
+  await settle()
+  assert.ok(byClass(t.root, 'run')[0]!.textContent.includes('Could not start the AI review: Another review is running.'))
+})
+
+test('the one-off button sends the head on screen and shows the time left', async () => {
+  const until = Date.parse('2026-12-14T13:00:00Z')
+  let t = await open({ 'pr.get': get(), 'approval.allowOnce': { until } })
+  await settle()
+  await button(bar(t), 'Let an agent approve this head once').fire('click')
+  await settle()
+  assert.deepEqual(t.calls.filter((c) => c.name === 'approval.allowOnce').map((c) => c.input), [{ ref, headSha: H }])
+  assert.ok(texts(bar(t)).includes(`An agent may approve ${short(H)} once, for 60 more minutes`))
+
+  t = await open({ 'pr.get': get({ allowanceUntil: Date.parse('2026-12-14T12:00:30Z') }) })
+  assert.ok(texts(bar(t)).includes(`An agent may approve ${short(H)} once, for 1 more minute`))
+  t = await open({ 'pr.get': get({ agentsMayApprove: true }) })
+  assert.ok(texts(bar(t)).includes('Agents may approve in this repository.'))
+  t = await open({ 'pr.get': get({ agentsMayApprove: true, pr: pr({ fromFork: true }) }) })
+  assert.ok(button(bar(t), 'Let an agent approve this head once'), 'a fork needs the one-off even with the switch on')
+})
+
+test('a closed pull request has nothing to decide', async () => {
+  const t = await open({ 'pr.get': get({ pr: pr({ state: 'merged' }) }) })
+  assert.ok(texts(bar(t)).includes('This pull request is merged: there is nothing to decide.'))
+  assert.equal(byTag(bar(t), 'button').length, 0)
+})
+
+test("an agent's summary is untrusted text: hostile bullets stay text, and at most 7 are shown", async () => {
+  const many = Array.from({ length: 9 }, (_, i) => B(i % 2 ? 'risk' : 'check', `${HOSTILE} ${i}`, i % 2 ? { path: HOSTILE, line: 1 } : undefined))
+  const t = await open({ 'pr.get': get({ summary: summary({ agent: HOSTILE, recommendation: 'approve', notRead: [HOSTILE], bullets: many }) }), 'verdict.post': { ok: true } })
+  await settle()
+  assert.deepEqual(unsafe(t.root), [])
+  const shown = texts(t.root)
+  assert.ok(shown.includes(`${HOSTILE} 0`) && shown.includes(`${HOSTILE}:1`) && shown.includes(HOSTILE))
+  assert.ok(!shown.includes(`${HOSTILE} 7`), 'the eighth bullet is not shown')
+  assert.equal(byTag(byClass(t.root, 'risks')[0]!, 'li').length + byClass(t.root, 'check').length, 7)
+  assert.equal(verdicts(t).length, 0)
 })

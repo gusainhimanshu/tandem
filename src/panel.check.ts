@@ -21,6 +21,11 @@ const waiting = [
 ]
 const mine = [row(216, 'Show cooking time on recipe cards', 1)]
 const list = { mine, waiting, nextCheckAt: T + 3_600_000 }
+// The switch, one per repository among the rows (task 7 fills it in the worker).
+const repos = [
+  { repo, agentsMayApprove: false },
+  { repo: { ...repo, path: 'acme-kitchen/kettle-docs' }, agentsMayApprove: true },
+]
 
 // As the real auth.status answers (src/hosts/auth.ts): the three built-in hosts always, plus any GitLab host the person added.
 type Host = { host: string; kind: 'github' | 'gitlab' | 'bitbucket'; source: 'cli' | 'token' | 'none'; needed: boolean; tokenStored: boolean; login?: string; problem?: string }
@@ -43,6 +48,10 @@ export default defineCheck({
     },
   },
   'signed in with a list': { requests: { 'auth.status': signedIn, 'prs.list': list } },
+  'agent approvals switch': { requests: { 'auth.status': signedIn, 'prs.list': { ...list, repos } } },
+  'waiting, nothing risky': {
+    requests: { 'auth.status': signedIn, 'prs.list': { ...none, waiting: [row(209, 'Upgrade the image resizer', 24, { state: 'done', risks: 0 }), row(221, 'Rename a helper', 5)], repos: [repos[0]] } },
+  },
   'empty list': { requests: { 'auth.status': signedIn, 'prs.list': none } },
   error: {
     requests: {

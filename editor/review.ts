@@ -3,7 +3,7 @@
 // page only as text nodes or ordinary attributes through h() below: never parsed as HTML, never an href,
 // never an event attribute (Threats, T8). Links open only https URLs on the pull request's own host.
 import type { PluginRequestOutput } from 'orca'
-import type { Anchor, ChangedFile, Comment, HostKind, PullRequestRef, Thread } from '../src/core/model.ts'
+import type { Anchor, Bullet, ChangedFile, Comment, HostKind, PullRequestRef, ReviewState, Summary, Thread } from '../src/core/model.ts'
 
 type PrAnswer = PluginRequestOutput<'pr.get'>
 type Row = PluginRequestOutput<'pr.file'>['rows'][number]
@@ -40,6 +40,7 @@ const ICONS = {
   agent: ['M12 8V4H8', 'M6 8h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2z', 'M2 14h2m16 0h2m-7-1v2m-6-2v2'],
   risk: ['m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3', 'M12 9v4m0 4h.01'],
   external: ['M15 3h6v6', 'M10 14 21 3', 'M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6'],
+  check: ['M20 6 9 17l-5-5'],
 }
 function icon(name: keyof typeof ICONS): Node {
   const NS = 'http://www.w3.org/2000/svg'
@@ -53,6 +54,7 @@ function icon(name: keyof typeof ICONS): Node {
   }
   return svg
 }
+const setText = (el: Node & ParentNode, text: string) => (el.replaceChildren(), append(el, [text]))
 const vh = (text: string) => h('span', { class: 'vh' }, text)
 
 // ---- Pure helpers, exported for the tests. ----
@@ -162,6 +164,198 @@ function ago(iso: string, now: number) {
   return 'just now'
 }
 
+export const short = (sha: string) => sha.slice(0, 7)
+const REC = { approve: 'approve', request_changes: 'ask for changes', comment: 'comment only' } as const
+
+// The AI summary: the risk block (or the green line), the checks, the context box, and the review run's state.
+function briefBlock(
+  ref: PullRequestRef,
+  summary: Summary | undefined,
+  bullets: Bullet[],
+  fresh: boolean,
+  head: string,
+  review: ReviewState | undefined,
+  io: { goTo: (path: string, line: number) => void; ticked: Set<number>; countLeft: () => void; request: Env['request'] },
+): HTMLElement {
+  const of = (t: Bullet['topic']) => bullets.filter((b) => b.topic === t)
+  const out = h('section', { class: 'brief', 'aria-label': 'AI summary' })
+
+  // The run: queued, running, failed (with why), or the button.
+  const run = h('div', { class: 'run', role: 'status' })
+  const drawRun = (r: ReviewState | undefined, err?: string) => {
+    const button = (label: string): HTMLElement => {
+      const b = h('button', {
+        class: 'btn btn-secondary', type: 'button',
+        onclick: async () => {
+          ;(b as HTMLButtonElement).disabled = true
+          try {
+            drawRun((await io.request('review.run', { ref })) as ReviewState)
+          } catch (x) {
+            drawRun(r, message(x))
+          }
+        },
+      }, label)
+      return b
+    }
+    const line =
+      r?.state === 'queued' ? h('p', {}, 'AI review queued. It starts when the reviews before it finish.')
+      : r?.state === 'running' ? h('p', {}, 'AI review running. The summary appears here when it is done.')
+      : r?.state === 'failed' ? h('p', { class: 'failed' }, h('b', {}, 'AI review failed: '), r.why || 'no reason was given.')
+      : !summary ? h('p', {}, 'No AI summary for this pull request yet.')
+      : null
+    const again = r?.state === 'queued' || r?.state === 'running' ? null
+      : r?.state === 'failed' ? button('Run AI review again')
+      : !summary || !fresh ? button('Run AI review')
+      : null
+    run.replaceChildren()
+    append(run, [line, err ? h('p', { class: 'failed' }, `Could not start the AI review: ${err}`) : null, again])
+  }
+  drawRun(review)
+  if (!summary) return (append(out, [run]), out)
+
+  if (!fresh) append(out, [h('p', { class: 'notice', role: 'note' }, `This summary is for ${short(summary.headSha)}, not this head (${short(head)}). Its line links are off.`)])
+
+  const risks = of('risk')
+  const checks = of('check')
+  const checkList = checks.length
+    ? h('fieldset', { class: 'checks' },
+        h('legend', {}, 'Check before you approve'),
+        ...checks.map((c, i) => {
+          const id = `k${++uid}`
+          const box = h('input', { type: 'checkbox', id, onchange: () => (box.checked ? io.ticked.add(i) : io.ticked.delete(i), io.countLeft()) }) as HTMLInputElement
+          return h('div', { class: 'check' }, box, h('label', { for: id }, c.text))
+        }))
+    : null
+  const where = (b: Bullet) =>
+    b.where ? (fresh ? h('button', { class: 'where mono', type: 'button', onclick: () => io.goTo(b.where!.path, b.where!.line) }, `${b.where.path}:${b.where.line}`) : h('span', { class: 'where mono' }, `${b.where.path}:${b.where.line}`)) : null
+  const field = risks.length
+    ? h('section', { class: 'field', 'aria-labelledby': 'risk-h' },
+        h('h2', { id: 'risk-h' }, icon('risk'), `${risks.length} risky ${risks.length === 1 ? 'part' : 'parts'}`),
+        h('ul', { class: 'risks' }, ...risks.map((b) => h('li', {}, h('span', { class: 'text' }, b.text), where(b)))),
+        checkList)
+    : h('section', { class: 'clear-box', 'aria-label': 'Risks' }, h('p', { class: 'clear' }, icon('check'), 'Nothing risky found'), checkList)
+  const facts = ([['product', 'Product'], ['recent', 'Lately'], ['size', 'Size']] as const).flatMap(([t, label]) =>
+    of(t).map((b) => h('div', {}, h('dt', {}, label), h('dd', { class: 'text' }, b.text))))
+  const notRead = summary.notRead.length ? h('div', {}, h('dt', {}, 'Not read by the agent'), h('dd', { class: 'mono text' }, summary.notRead.join('\n'))) : null
+  const context = facts.length || notRead ? h('aside', { class: 'context', 'aria-labelledby': 'ctx-h' }, h('h2', { id: 'ctx-h' }, 'Context'), h('dl', {}, ...facts, notRead)) : null
+  append(out, [h('div', { class: risks.length ? 'grid' : 'grid quiet' }, field, context), run])
+  return out
+}
+
+// The bar that stays on screen: the agent's recommendation (never a verdict), checks left, the one-off allowance,
+// Ask for changes and Approve. Approve is pressed only by a person: nothing here calls it on its own.
+function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Summary | undefined, fresh: boolean, left: HTMLElement, now: () => number): HTMLElement {
+  const { pr, me } = data
+  const head = pr.head.sha
+  const rec = !summary ? null
+    : !fresh ? h('p', { class: 'rec' }, icon('agent'), h('span', {}, `Agent's recommendation is for ${short(summary.headSha)}, not this head.`, h('span', { class: 'sub' }, 'Run the AI review again for this head.')))
+    : h('p', { class: 'rec' }, icon('agent'), h('span', {}, 'Agent recommends: ', h('b', {}, REC[summary.recommendation] ?? 'comment only'), h('span', { class: 'sub' }, `${summary.agent}. It has not approved; a person decides.`)))
+  const bar = h('section', { class: 'decide', 'aria-label': 'Decision' })
+  const result = h('p', { class: 'result', role: 'status' })
+  const say = (text: string, failed = false) => {
+    result.setAttribute('role', failed ? 'alert' : 'status')
+    result.setAttribute('class', failed ? 'result failed' : 'result')
+    setText(result, text)
+  }
+  const acts = h('div', { class: 'acts' })
+  append(bar, [rec, left, acts, result])
+
+  if (pr.state !== 'open') {
+    append(acts, [h('p', { class: 'muted' }, `This pull request is ${pr.state}: there is nothing to decide.`)])
+    return bar
+  }
+  if (pr.author === me) {
+    append(acts, [h('p', { class: 'own' }, `You opened this pull request, so ${ref.host} does not let you approve it or ask for changes. You can still comment on any line.`)])
+    return bar
+  }
+
+  // The one-off allowance: an agent may approve this head once, for its time left.
+  const once = h('span', { class: 'once' })
+  let until = data.allowanceUntil ?? 0
+  const drawOnce = () => {
+    once.replaceChildren()
+    const mins = Math.ceil((until - now()) / 60_000)
+    if (mins > 0) {
+      append(once, [h('span', { class: 'muted' }, icon('agent'), `An agent may approve ${short(head)} once, for ${mins} more ${mins === 1 ? 'minute' : 'minutes'}`)])
+      const t = setTimeout(() => once.isConnected !== false && drawOnce(), 30_000) as { unref?: () => void }
+      t.unref?.() // never keeps a test process alive
+      return
+    }
+    if (data.agentsMayApprove && !pr.fromFork) return append(once, [h('span', { class: 'muted' }, 'Agents may approve in this repository.')])
+    const b = h('button', {
+      class: 'btn btn-ghost', type: 'button',
+      onclick: async () => {
+        ;(b as HTMLButtonElement).disabled = true
+        try {
+          until = ((await env.request('approval.allowOnce', { ref, headSha: head })) as { until: number }).until
+          drawOnce()
+        } catch (x) {
+          ;(b as HTMLButtonElement).disabled = false
+          say(message(x), true)
+        }
+      },
+    }, icon('agent'), 'Let an agent approve this head once')
+    append(once, [b])
+  }
+  drawOnce()
+
+  const busy = (on: boolean) => {
+    for (const b of [ask, approve, sendBtn]) if (b) (b as HTMLButtonElement).disabled = on
+  }
+  const post = async (verdict: 'approve' | 'request_changes', body?: string) => {
+    busy(true)
+    say(verdict === 'approve' ? 'Approving…' : 'Asking for changes…')
+    try {
+      await env.request('verdict.post', { ref, verdict, headSha: head, ...(body !== undefined ? { body } : {}) })
+      say(verdict === 'approve' ? `Approved at ${short(head)}.` : `Asked for changes at ${short(head)}.`)
+      if (form) (form.parentNode?.removeChild(form), (form = sendBtn = null), ask.setAttribute('aria-expanded', 'false'))
+    } catch (x) {
+      say(message(x), true) // the host's refusal, as it is
+    } finally {
+      busy(false)
+    }
+  }
+
+  // Ask for changes needs text: a box opens above the bar.
+  let form: HTMLElement | null = null
+  let sendBtn: HTMLElement | null = null
+  const ask = h('button', {
+    class: 'btn btn-secondary', type: 'button', 'aria-expanded': 'false',
+    onclick: () => {
+      if (form) return
+      const id = `v${++uid}`
+      const area = h('textarea', { id, rows: 3 }) as HTMLTextAreaElement
+      sendBtn = h('button', { class: 'btn btn-secondary', type: 'submit' }, 'Send: ask for changes')
+      const err = h('p', { class: 'err', role: 'alert' })
+      const send = async (e?: Event) => {
+        e?.preventDefault()
+        if (!area.value.trim()) return setText(err, 'Say what needs to change first.')
+        err.replaceChildren()
+        await post('request_changes', area.value)
+      }
+      area.addEventListener('keydown', (e) => {
+        const k = e as KeyboardEvent
+        if (k.key === 'Enter' && (k.ctrlKey || k.metaKey) && !k.isComposing) void send(k)
+      })
+      const close = () => {
+        form?.parentNode?.removeChild(form)
+        form = sendBtn = null
+        ask.setAttribute('aria-expanded', 'false')
+        ask.focus()
+      }
+      form = h('form', { class: 'box ask', onsubmit: (e) => void send(e) },
+        h('label', { for: id }, `What needs to change in #${ref.number}`), area, err,
+        h('div', { class: 'acts' }, sendBtn, h('button', { class: 'btn btn-ghost', type: 'button', onclick: close }, 'Cancel')))
+      bar.insertBefore(form, bar.childNodes[0] ?? null)
+      ask.setAttribute('aria-expanded', 'true')
+      area.focus()
+    },
+  }, 'Ask for changes')
+  const approve = h('button', { class: 'btn btn-primary', type: 'button', onclick: () => void post('approve') }, icon('check'), 'Approve')
+  append(acts, [once, ask, approve])
+  return bar
+}
+
 // ---- The tab ----
 export async function start(env: Env): Promise<void> {
   D = env.doc
@@ -226,7 +420,11 @@ export async function start(env: Env): Promise<void> {
       : null
   const onHost = `Open on ${ref.host}`
 
-  const risks = (data.summary?.bullets ?? []).filter((b) => b.topic === 'risk' && b.where)
+  // The summary is the agent's: untrusted text, at most 7 bullets. Its line marks hold only at the head it was written for.
+  const summary = data.summary
+  const bullets = (summary?.bullets ?? []).slice(0, 7)
+  const fresh = !!summary && summary.headSha === pr.head.sha
+  const risks = fresh ? bullets.filter((b) => b.topic === 'risk' && b.where) : []
   const riskyLine = (path: string, line?: number) => line !== undefined && risks.some((b) => b.where!.path === path && b.where!.line === line)
   const riskyFile = (path: string) => risks.some((b) => b.where!.path === path)
   const ordered = [...files].sort((a, b) => Number(riskyFile(b.path)) - Number(riskyFile(a.path)))
@@ -265,9 +463,25 @@ export async function start(env: Env): Promise<void> {
     { class: 'head' },
     h('h1', {}, pr.title, ' ', h('span', { class: 'num' }, `#${ref.number}`)),
     h('p', { class: 'meta' }, `${ref.path} · ${pr.head.branch} into ${pr.base.branch} · by ${pr.author} · ${size}${state}`, ' ', toHost(onHost)),
+    ...bullets.filter((b) => b.topic === 'change').map((b) => h('p', { class: 'does text' }, b.text)),
     h('details', { class: 'desc' }, h('summary', {}, 'Description'), h('p', { class: 'text' }, pr.body.trim() || 'No description.')),
   )
-  const brief = h('section', { class: 'brief-slot', 'aria-label': 'AI summary' }, h('p', {}, 'No AI summary for this pull request yet.'))
+  const riskRows = new Map<string, HTMLElement>() // 'path:line' → its diff row, filled as each file loads
+  const goTo = (path: string, line: number) => {
+    const tr = riskRows.get(`${path}:${line}`)
+    tr?.scrollIntoView?.({ block: 'center' })
+    tr?.focus()
+  }
+  const checks = bullets.filter((b) => b.topic === 'check')
+  const ticked = new Set<number>() // ticks live in this tab only: never stored, never posted, never block Approve
+  const left = h('p', { class: 'left', 'aria-live': 'polite' })
+  const countLeft = () => {
+    const n = checks.length - ticked.size
+    setText(left, checks.length ? (n ? `${n} ${n === 1 ? 'check' : 'checks'} left` : 'All checks done') : '')
+  }
+  countLeft()
+  const brief = briefBlock(ref, summary, bullets, fresh, pr.head.sha, data.review, { goTo, ticked, countLeft, request: env.request })
+  const bar = decisionBar(env, ref, data, summary, fresh, left, now)
   const loose = h('section', { class: 'loose', 'aria-labelledby': 'loose-h', hidden: true }, h('h2', { id: 'loose-h' }, 'Comments not on a shown line'))
   const more = data.moreComments
   const moreNote =
@@ -283,7 +497,7 @@ export async function start(env: Env): Promise<void> {
   if (!data.complete) append(nav, [h('p', { class: 'notice' }, 'The host listed only some files.', ' ', toHost(onHost))])
 
   const work = h('div', { class: 'work' }, nav, diffs)
-  show(header, brief, moreNote, loose, files.length ? work : h('div', { class: 'state' }, h('h2', {}, 'No changed files'), h('p', {}, 'This pull request changes no files.')))
+  show(header, brief, moreNote, loose, files.length ? work : h('div', { class: 'state' }, h('h2', {}, 'No changed files'), h('p', {}, 'This pull request changes no files.')), bar)
 
   const articles = ordered.map((f, i) => {
     const id = `f${i}`
@@ -299,7 +513,7 @@ export async function start(env: Env): Promise<void> {
           'button',
           { type: 'button', title: label, onclick: () => (art.scrollIntoView?.({ block: 'start' }), (art.querySelector?.('tr[tabindex="0"]') as HTMLElement | null)?.focus()) },
           h('span', { class: 'path' }, f.path),
-          h('span', { class: 'n' }, `+${f.additions} −${f.deletions}`),
+          h('span', { class: 'n' }, riskyFile(f.path) ? icon('risk') : null, riskyFile(f.path) ? vh('risky, ') : null, `+${f.additions} −${f.deletions}`),
           mark,
         ),
       ),
@@ -365,6 +579,7 @@ export async function start(env: Env): Promise<void> {
         h('td', { class: 'code' }, r.text),
       )
       trs.push(tr)
+      if (risky) riskRows.set(`${f.path}:${r.newLine}`, tr)
       body.appendChild(tr)
       for (const t of threads)
         if (t.anchor && !placed.has(t) && !t.outdated && onRow(t.anchor, f, r)) {
