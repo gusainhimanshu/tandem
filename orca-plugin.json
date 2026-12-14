@@ -1,0 +1,82 @@
+{
+  "manifestVersion": 2,
+  "id": "tandem",
+  "name": "Tandem",
+  "version": "0.0.1",
+  "description": "People and AI agents review pull requests together: an AI summary, line comments and approvals on GitHub, GitLab and Bitbucket.",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.276"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "tandem",
+        "title": "Tandem",
+        "icon": "agent",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "review",
+        "title": "Tandem review",
+        "extensions": [".tandem-review"],
+        "entry": "editor/review.html"
+      }
+    ],
+    "events": [
+      { "on": "agent.status.changed" }
+    ],
+    "hooks": [
+      { "event": "agent.tool.before", "onError": "pass" },
+      { "event": "agent.tool.after", "onError": "pass" },
+      { "event": "agent.launch.before", "onError": "pass" }
+    ],
+    "statusBarItems": [
+      {
+        "id": "tandem",
+        "text": "Tandem",
+        "icon": "agent",
+        "tooltip": "Tandem: pull request reviews with agents"
+      }
+    ],
+    "settings": [
+      {
+        "key": "reviewAgent",
+        "title": "Review agent",
+        "description": "The agent that writes Tandem's AI review. Only agents Tandem can hold to its own tools are offered.",
+        "type": "string",
+        "default": "claude",
+        "enum": ["claude"],
+        "enumLabels": ["Claude Code"]
+      },
+      {
+        "key": "autoReview",
+        "title": "Review automatically",
+        "description": "Start an AI review after an agent pushes or opens a pull request, and once an hour for pull requests waiting for your review.",
+        "type": "boolean",
+        "default": true
+      }
+    ],
+    "mcpServers": [
+      {
+        "name": "tandem",
+        "url": "http://127.0.0.1:47811/mcp"
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "secrets:own" },
+    { "kind": "settings:own" },
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "agent:read" },
+    { "kind": "agent:launch" }
+  ]
+}
