@@ -5,7 +5,7 @@
 import type { PluginRequestOutput } from 'orca'
 import type { Anchor, ChangedFile, Comment, HostKind, PullRequestRef, Thread } from '../src/core/model.ts'
 
-type PrAnswer = PluginRequestOutput<'pr.get'> & { moreComments?: number | null } // moreComments: task 3 (0 none, n exactly, null some)
+type PrAnswer = PluginRequestOutput<'pr.get'>
 type Row = PluginRequestOutput<'pr.file'>['rows'][number]
 
 export type Env = {
@@ -111,6 +111,32 @@ const drafts = (): Draft[] => [...live].filter((d) => d.area.value.trim()).map((
 let uid = 0
 
 const MARKER = /\n?\[\/\/\]: # \(tandem:v1 [^\n]*\)\s*$/ // Tandem's marker line: hidden on screen, it is markdown's invisible comment
+// An agent's body as Tandem wrote it (agentBody in src/core/marker.ts): escaped prose, then code and a
+// suggestion, each in a backtick fence. Split back into prose and code, shown as text; nothing becomes markup.
+export function agentParts(body: string): { kind: 'text' | 'code' | 'suggestion'; text: string }[] {
+  const out: { kind: 'text' | 'code' | 'suggestion'; text: string }[] = []
+  const lines = body.replace(MARKER, '').split(/\r?\n/)
+  let prose: string[] = []
+  const flush = () => {
+    const text = prose.join('\n').trim().replace(/\\([\\`~[\]<&])/g, '$1')
+    if (text) out.push({ kind: 'text', text })
+    prose = []
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const open = /^(`{3,})([a-z]*)$/.exec(lines[i])
+    const end = open ? lines.indexOf(open[1], i + 1) : -1
+    if (!open || end < 0) {
+      prose.push(lines[i])
+      continue
+    }
+    flush()
+    out.push({ kind: open[2] === 'suggestion' ? 'suggestion' : 'code', text: lines.slice(i + 1, end).join('\n') })
+    i = end
+  }
+  flush()
+  return out
+}
+
 const message = (e: unknown) => (e instanceof Error ? e.message : typeof e === 'object' && e && 'message' in e ? String((e as { message: unknown }).message) : String(e))
 
 function ago(iso: string, now: number) {
@@ -186,8 +212,12 @@ export async function start(env: Env, kept: Draft[] = []): Promise<void> {
   const note = (c: Comment) => {
     const when = h('span', { title: c.createdAt }, ago(c.createdAt, now()))
     const body = h('p', { class: 'text' }, c.body.replace(MARKER, ''))
-    if (c.agent)
-      return h('div', { class: 'agent' }, h('div', { class: 'band' }, icon('agent'), `Agent · ${c.agent}`, h('span', { class: 'when' }, when)), h('div', { class: 'body' }, body))
+    if (c.agent) {
+      const parts = agentParts(c.body).map((p) =>
+        p.kind === 'text' ? h('p', { class: 'text' }, p.text) : h('div', { class: 'code' }, p.kind === 'suggestion' ? h('p', { class: 'muted' }, 'Suggested change') : null, h('pre', { class: 'mono' }, p.text)),
+      )
+      return h('div', { class: 'agent' }, h('div', { class: 'band' }, icon('agent'), `Agent · ${c.agent}`, h('span', { class: 'when' }, when)), h('div', { class: 'body' }, ...parts))
+    }
     const mine = c.login === me
     return h(
       'div',

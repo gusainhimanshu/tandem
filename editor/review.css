@@ -118,6 +118,8 @@ button { cursor: pointer; }
 .agent .band { display: flex; gap: 8px; align-items: center; padding: 6px 12px; background: var(--agent); color: var(--orca-background); font-weight: 600; overflow-wrap: anywhere; }
 .agent .band .when { margin-left: auto; font-weight: 400; }
 .agent .body { padding: 8px 12px 10px; }
+.agent .code { margin-top: 8px; }
+.agent .code pre { margin: 4px 0 0; padding: 6px 10px; border-radius: var(--r); background: var(--orca-background); overflow-x: auto; }
 
 .box { display: grid; gap: 8px; max-width: 760px; }
 .box label { font-weight: 600; overflow-wrap: anywhere; }

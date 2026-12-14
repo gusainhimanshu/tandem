@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
+import { agentBody } from '../src/core/marker.ts'
 import { anchorFor, parsePointer, safeUrl, start, type Env } from './review.ts'
 
 class FNode {
@@ -137,7 +138,7 @@ const settle = async () => {
 
 // What would let host text act: an element outside the tab's own set, an svg that is not one of our icons,
 // or an attribute that runs script, loads or links. Empty means safe.
-const ALLOWED = new Set(['div', 'section', 'header', 'h1', 'h2', 'h3', 'p', 'span', 'b', 'button', 'details', 'summary', 'nav', 'ul', 'li', 'article', 'table', 'tbody', 'tr', 'td', 'svg', 'path', 'form', 'label', 'textarea'])
+const ALLOWED = new Set(['div', 'section', 'header', 'h1', 'h2', 'h3', 'p', 'span', 'b', 'button', 'details', 'summary', 'nav', 'ul', 'li', 'article', 'table', 'tbody', 'tr', 'td', 'svg', 'path', 'form', 'label', 'textarea', 'pre'])
 function unsafe(root: FNode): string[] {
   const out: string[] = []
   for (const e of els(root)) {
@@ -525,4 +526,20 @@ test('a click on a row moves the one tab stop to it', async () => {
   const trs = byClass(t.root, 'line')
   await trs[2].fire('click')
   assert.deepEqual(trs.map((r) => r.getAttribute('tabindex')), ['-1', '-1', '0'])
+})
+
+test('an agent comment as Tandem posts it: its text and its suggestion shown exactly, as text, in the teal band', async () => {
+  const suggestion = '  const count = await redis.incr(key)\n  if (count === 1) await redis.expire(key, 120)'
+  const body = agentBody({ text: 'Set an expiry [now] <b>after</b> the `incr` & keep ~60s.', suggestion }, 'claude')
+  const t = await open({
+    'pr.get': { pr: pr(), files: [file], complete: true, threads: [{ id: 'a', anchor: anchorAt('new', 15), outdated: false, resolved: false, comments: [comment('1', 'me', body, 'claude')] }], me: 'me', agentsMayApprove: false, moreComments: 0 },
+  })
+  const band = byClass(t.root, 'agent')[0]
+  assert.equal(byClass(band, 'band')[0].textContent, 'Agent · claude2 hours ago')
+  const shown = texts(band)
+  assert.ok(shown.includes('Set an expiry [now] <b>after</b> the `incr` & keep ~60s.'), shown.join('|'))
+  assert.equal(byTag(band, 'pre')[0].textContent, suggestion)
+  assert.ok(shown.includes('Suggested change'))
+  assert.ok(!shown.some((x) => x.includes('tandem:v1') || x.startsWith('```')))
+  assert.deepEqual(unsafe(t.root), [])
 })

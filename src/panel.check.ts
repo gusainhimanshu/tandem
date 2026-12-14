@@ -23,10 +23,10 @@ const mine = [row(216, 'Show cooking time on recipe cards', 1)]
 const list = { mine, waiting, nextCheckAt: T + 3_600_000 }
 
 // As the real auth.status answers (src/hosts/auth.ts): the three built-in hosts always, plus any GitLab host the person added.
-type Host = { host: string; kind: 'github' | 'gitlab' | 'bitbucket'; source: 'cli' | 'token' | 'none'; needed: boolean; login?: string; problem?: string }
+type Host = { host: string; kind: 'github' | 'gitlab' | 'bitbucket'; source: 'cli' | 'token' | 'none'; needed: boolean; tokenStored?: boolean; login?: string; problem?: string }
 const hosts = (github: Partial<Host>, ...more: Host[]) => ({
   hosts: [
-    { host: 'github.com', kind: 'github' as const, source: 'none' as const, needed: true, ...github },
+    { host: 'github.com', kind: 'github' as const, source: 'none' as const, needed: true, tokenStored: github.source === 'token', ...github },
     { host: 'gitlab.com', kind: 'gitlab' as const, source: 'none' as const, needed: false },
     { host: 'bitbucket.org', kind: 'bitbucket' as const, source: 'none' as const, needed: false },
     ...more,
@@ -75,7 +75,7 @@ export default defineCheck({
   },
   'refused token': {
     requests: {
-      'auth.status': hosts({ source: 'none', problem: 'github.com refused the sign-in (401): connect again.' }),
+      'auth.status': hosts({ source: 'none', problem: 'github.com refused the sign-in (401): connect again.', tokenStored: true }),
       'prs.list': none,
     },
   },

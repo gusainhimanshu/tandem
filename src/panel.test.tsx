@@ -7,11 +7,11 @@ const pr = (number: number, title: string, review?: unknown) => ({ ref: { ...rep
 const list = { mine: [], waiting: [pr(214, 'Rate-limit public share links')], nextCheckAt: 0 }
 // As the real auth.status answers: the three built-in hosts always.
 type Source = 'cli' | 'token' | 'none'
-const hosts = (github: { source?: Source; login?: string; problem?: string } = {}) => ({
+const hosts = (github: { source?: Source; login?: string; problem?: string; tokenStored?: boolean } = {}) => ({
   hosts: [
-    { host: 'github.com', kind: 'github' as const, source: 'none' as Source, needed: true, ...github },
-    { host: 'gitlab.com', kind: 'gitlab' as const, source: 'none' as Source, needed: false },
-    { host: 'bitbucket.org', kind: 'bitbucket' as const, source: 'none' as Source, needed: false },
+    { host: 'github.com', kind: 'github' as const, source: 'none' as Source, needed: true, tokenStored: github.source === 'token', ...github },
+    { host: 'gitlab.com', kind: 'gitlab' as const, source: 'none' as Source, needed: false, tokenStored: false },
+    { host: 'bitbucket.org', kind: 'bitbucket' as const, source: 'none' as Source, needed: false, tokenStored: false },
   ],
 })
 const signedOut = hosts()
@@ -255,4 +255,22 @@ test('keyboard order, signed out', async () => {
     'Button Connect',
     'Button Check now',
   ])
+})
+
+test('Forget token shows whenever a token is stored: also when gh is the source, and when the host refused it (401)', async () => {
+  panel = await mount(panelModule, { host: host({ 'auth.status': hosts({ source: 'cli', login: 'sample-reviewer', tokenStored: true }) }, []) })
+  assert.ok(panel.find({ role: 'button', text: 'Forget token' }), 'signed in with gh, a token kept too')
+  panel.unmount()
+  const refused = hosts({ source: 'none', problem: 'github.com refused the sign-in (401): connect again.', tokenStored: true })
+  refused.hosts[0] = { ...refused.hosts[0], needed: false } // listed for its token alone
+  const calls: Call[] = []
+  panel = await mount(panelModule, { host: host({ 'auth.status': refused, 'auth.clearToken': { ok: true } }, calls) })
+  await panel.press({ role: 'button', text: 'Forget token' })
+  await panel.press({ role: 'button', text: 'Forget' })
+  assert.deepEqual(sent(calls, 'auth.clearToken'), [{ host: 'github.com' }])
+})
+
+test('no Forget token when none is stored, even signed in with a token source', async () => {
+  panel = await mount(panelModule, { host: host({ 'auth.status': hosts({ source: 'cli', login: 'sample-reviewer' }) }, []) })
+  assert.equal(panel.find({ role: 'button', text: 'Forget token' }), null)
 })
