@@ -1,72 +1,77 @@
 # What an Orca plugin can do (proven on Orca 1.4.309, Windows 11, 2026-12-14)
 
-Spike plugin: `spike/` (`local.tandem-spike`, trusted-worker, loaded with `orca plugin dev load spike --approve …`).
-Each probe is a worker handler run with `orca plugin dev request spike <name> --json`, which calls it exactly as a panel's `plugin.request` does.
-"Docs" means the claim comes from `orca skills get orca-plugin-authoring --full` and was not run.
+Spike plugin: `spike/` (`local.tandem-spike`, trusted-worker). Most probes are worker handlers run with `orca plugin dev request spike <name> --json`, which calls them exactly as a panel's `plugin.request` does; the MCP probes also ran with the plugin **installed** (`orca plugin install spike`, `"isDev": false`).
+**(docs)** marks a fact taken from `orca skills get orca-plugin-authoring --full` or `orca skills get orca-cli --reference plugins` and not run. Paths: `<worktree>` is the open repo checkout, `<orca data>` is Orca's user-data folder (`%APPDATA%/orca` here).
+Only checked on Windows. `gh` on PATH, secrets and hooks were not checked on macOS or Linux, where Orca started from the Dock or a launcher may not have Homebrew's `gh` or `glab` on PATH.
 
 | # | Claim | Verdict |
 |---|---|---|
-| 1 | Panels: TSX/HTML, right sidebar, no network | Confirmed; also a **main-area tab** via a custom editor |
+| 1 | Panels: TSX/HTML, right sidebar, no network | Confirmed (network: docs); also a **main-area tab** via a custom editor |
 | 2a | Worker HTTPS | Confirmed |
 | 2b | Worker spawns `gh` / `glab` | `gh` confirmed; **glab not installed** here |
 | 2c | Worker reads workspace files, runs git | Confirmed |
-| 3 | `secrets:own` = OS keyring | **Partly wrong**: an encrypted file whose key is in the OS keyring |
-| 4 | `mcpServers` tool for agents, caller known | Confirmed (Claude Code); caller identified by the server's env |
-| 5 | Detect agent `git push` / `gh pr create` | Confirmed for **terminal** Claude Code; **not** for pushes outside a terminal agent |
+| 3 | `secrets:own` = OS keyring | **Partly wrong**: an encrypted file; status reports `os-keyring` |
+| 4 | `mcpServers` tool for agents, caller known | Works for Claude Code and Codex **only as a worker-hosted HTTP server**; a stdio path cannot be shipped |
+| 5 | Detect agent `git push` / `gh pr create` | Confirmed for Claude Code **and Codex** in an Orca terminal; not for chat sessions or pushes outside an agent |
 | 6 | Start a review on the default agent, get result | Start + read: confirmed. **No API for the default agent** |
 | 7 | Hourly timer; per-repo settings | Timer confirmed for 5 min (not a full hour). **No per-repo setting store** |
 | 8 | `orca plugin shot` | Confirmed |
-| 9 | Publish by tag + topic | Confirmed from docs |
+| 9 | Publish by tag + topic | Docs only |
 
 ## 1. Panels and views
-- A components panel (`ui: "components"`, `.tsx`, no build step) draws Orca's own controls: `Table`, `Tree`, `CodeView` (diff highlighting works), `Markdown`, `Tabs`, `Textarea`, buttons. No DOM, no hooks, no network (docs). `CodeView` has **no line click handler**, so line comments need an HTML surface.
-- Width: the shot of the live sidebar was **1008 px** wide on this screen (`orca plugin shot … --json` → `"width": 1008`); `--width 360` gives 394 px and the diff scrolls sideways (`docs/spike-panel-360.png`). A compact diff fits; a side-by-side diff does not.
-- **Main-area view:** `contributes.customEditors` (`entry: editor/review.html`, extension `.tandem-review`) opened a full editor tab, **1191 px** wide, with clickable diff rows (`orca plugin shot local.tandem-spike --editor spike/sample.tandem-review` → `"width": 1191, "errors": []`, `docs/spike-editor.png`). It only opens a *file*, so the review screen is a file the worker writes and opens with `editor.open` (`workspace:write`). No other placement exists (sidebar cards are reserved, docs).
-- Panel/editor ↔ worker: `plugin.request(name, input)` answered by `orca.panels.handle` (JSON ≤1 MiB, default 30 s, max 120 s), worker → panels with `orca.panels.post` (≤256 KiB, 200 per 10 s). Shared `storage`, `settings`, `secrets` with `onDidChange`.
+- Components panel (`ui: "components"`, `.tsx`): Orca's own controls (`Table` with `onRowAction`, `Tree`, `CodeView` with diff highlighting, `Markdown`, `Textarea`, buttons); no DOM, no network **(docs)**. `CodeView` has no line click, but an `ui: "html"` sidebar panel is the same kind of frame as the custom editor below and can handle line clicks **(docs; the click itself was not driven, `shot --act` needs Orca's window hidden)**. The sidebar's real limit is width: the live sidebar shot was `"width": 1008`; `--width 360` gave `"width": 394` and the diff scrolls sideways (`docs/spike-panel-360.png`).
+- **Main-area tab:** `contributes.customEditors` (`editor/review.html`, extension `.tandem-review`) drew a full editor tab with a click handler per diff row: `orca plugin shot local.tandem-spike --editor spike/sample.tandem-review` → `"width": 1191, "errors": []` (`docs/spike-editor.png`).
+- `editor.open` (`workspace:write`), probe `probe.open`: an absolute path → `invalid_params: "path: path must be relative and inside the workspace"` (tried the OS temp folder, `<orca data>/plugins-data/local.tandem-spike/` and an absolute path inside the worktree); `../outside.tandem-review` → same error; `.tandem/pr-1.tandem-review` → `"opened": true`. So the review file **must live inside the user's worktree**. Then `git status --short` → `?? .tandem/`; after adding `/.tandem/` to `$(git rev-parse --git-common-dir)/info/exclude` (local, shared by all worktrees, never committed) `git status` and `git add -A --dry-run` show nothing.
+- Panel/editor ↔ worker: `plugin.request` answered by `orca.panels.handle` (`probe.*` above), worker → panels with `orca.panels.post`. Limits **(docs)**: answers JSON ≤1 MiB, timeout default 30 s, max 120 s; posts ≤256 KiB, 200 per 10 s.
 
-## 2. Worker (Node v24.23.0, cwd = Orca's install folder)
+## 2. Worker
+- `probe.env` → `{"node":"v24.23.0","cwd":"<Orca install folder>","platform":"win32"}`; installed copy runs from `<orca data>/plugins/local.tandem-spike/<content hash>/` (`current` file names the hash).
 - (a) `probe.https` → `{"status":200,"full_name":"gusainhimanshu/tandem","rateRemaining":"59"}`. Panels cannot do this; the worker must.
 - (b) `probe.cli` → `gh version 2.101.0`; `gh auth status` exit 0 "Logged in to github.com account gusainhimanshu (keyring)"; `gh api user --jq .login` → `gusainhimanshu`; `glab --version` → `ENOENT`.
-- (c) `probe.git` with the workspace path from `workspace.list` → `readdir` lists the folder, `git log --oneline -3` → `8788f3f docs: decisions log …`. Paths from `workspace.list` use forward slashes (`F:/HImanshu/...`).
+- (c) `probe.git` with the path from `workspace.list` (forward slashes, `<worktree>`) → `readdir` lists it, `git log --oneline -3` → `8788f3f docs: decisions log …`.
 
 ## 3. Secrets
-`probe.secrets` → `{"protection":{"status":"os-keyring"},"readBack":"not-a-real-token-123","afterDelete":null}`. Docs: secrets live in "the plugin's own encrypted file"; `os-keyring` means its key is protected by the OS key store. On Linux `basic_text` it is `unavailable` and `secrets.set` fails.
+`probe.secrets` → `{"protection":{"status":"os-keyring"},"readBack":"not-a-real-token-123","afterDelete":null}`. That `os-keyring` means "the plugin's own encrypted file" with its key in the OS key store, and that Linux `basic_text` gives `unavailable` where `secrets.set` fails, is **(docs)**.
 
 ## 4. Agent tools (MCP)
-`contributes.mcpServers: [{ name: "tandem-spike", command: "node", args: ["<abs path>/mcp/server.mjs"] }]`; `orca mcp list` shows it with `"pluginKey": "local.tandem-spike"`. A Claude Code agent started by the plugin listed `mcp__tandem-spike__tandem_spike_whoami` and called it. Orca starts **one server process per agent session**, and its env names the caller: `ORCA_TERMINAL_HANDLE`, `ORCA_WORKSPACE_ID`, `ORCA_AGENT_PANE`, `AI_AGENT=claude-code_…`; `initialize.clientInfo.name = "claude-code"`; each call carries `_meta["claudecode/toolUseId"]`. So a tool can tell which agent and terminal called it. `args` needs an absolute path (no plugin-root variable is documented). The MCP server is a separate process from the worker: they must talk over a file, a local socket or HTTP (not built).
+- **stdio cannot be shipped.** Orca passes `command`/`args` to the agent unchanged (Codex's command line: `codex -c 'mcp_servers.tandem-spike.command=''node''' -c 'mcp_servers.tandem-spike.args=[''mcp/server.mjs'']' …`). A relative `args` path ran against the agent's cwd (`<worktree>`): Codex listed no tandem tool. An absolute path to the installed copy failed for Claude Code (`tandem-spike (CONNECTION_CLOSED)`) because the copy sits under a `<content hash>` folder that changes with every version. A `node -e` loader that reads `<orca data>/plugins/<key>/current` worked for Claude Code but Orca did not pass it to Codex at all (its `-c` line had only `tandem-http`); it also relies on Orca's private folder layout.
+- **Worker-hosted HTTP works for both.** `mcpServers: [{ name: "tandem-http", url: "http://127.0.0.1:47811/mcp" }]` with a ~20-line JSON-RPC server in the worker (kept alive by a status bar item, §7): Codex → `mcp__tandem_http__tandem_http_whoami` returned `{"servedBy":"worker pid 684","headers":{"user-agent":"codex-mcp-client/0.177.4",…}}`; Claude Code → same with `"user-agent":"claude-code/2.1.346 (cli)"`. The tool runs inside the worker, so no extra IPC. Risks: a fixed port can collide; agents fail to connect while the worker is down (the spike's first try crashed the worker and both agents got `ECONNREFUSED`).
+- **Caller:** HTTP headers give only the agent kind. The terminal comes from the hook: `agent.tool.before` with `"agent":"codex","terminalId":"term_2857…","tool":"mcp__tandem_http__tandem_http_whoami","input":{"note":"hello"}` arrived 29 ms before the HTTP `tools/call` (Claude Code: 24 ms). Matching by tool name + input is a heuristic for parallel calls. A stdio server sees the caller in its env (`ORCA_TERMINAL_HANDLE`, `ORCA_WORKSPACE_ID`, `AI_AGENT=claude-code_…`), seen with Claude Code only; two Claude sessions started two processes (`pid` 63000 and 6104), each with its own terminal handle.
 
 ## 5. Events and hooks (logged by the spike worker)
 - `workspace.changed`: once on subscribe, then on focus/terminal changes: `{context:{workspaceId,branch,displayName,terminals[]}}`.
 - `agent.status.changed`: very chatty (33 in ~1 min) for every workspace: `{workspaceId,workspaceListId,paneKey,state,mainAgent,sessionId}`; no tool detail.
 - `agent.prompt.before`: the full prompt Orca submits (`inputKind:"launch"`).
-- `agent.tool.before/after` (terminal agent): `{"agent":"claude","workspaceId":"…::F:/HImanshu/Projects/tandem/fluke","terminalId":"term_23ef…","tool":"Bash","input":{"command":"git status --short"},"callId":"toolu_01LA…"}` and `after` adds `"output":{"stdout":"?? spike/",…}`. So **`git push` / `gh pr create` by a terminal Claude Code agent is detectable** from `tool === "Bash"` + `input.command`, with the output (PR URL) in `after`.
-- Gaps: no hook fired for this spike's own Bash calls, which ran in an Orca **chat (structured) agent session**, not a terminal; docs say agents other than Claude Code "only report the call" and SSH/WSL agents are not hooked. **Nothing fires for a push made outside an agent** (the `git push` of this branch logged no event); there is no git or file event, so the worker would have to watch `.git` itself or poll the host.
+- `agent.tool.before/after`, **Claude Code**: `{"agent":"claude","terminalId":"term_23ef…","tool":"Bash","input":{"command":"git status --short"},"callId":"toolu_01LA…"}`, `after` adds `"output":{"stdout":"?? spike/",…}`. **Codex** (`agent:"codex"`, terminal): `{"agent":"codex","tool":"Bash","input":{"command":"git status --short"},"callId":"exec-124a…"}`, `after` adds `"output":" M spike/mcp/server.mjs\n…"`. So `git push` / `gh pr create` is detectable for both from `input.command`, the PR URL in `after.output`. Codex asked "Hooks need review" for a user hook at start; Orca's own hook was already trusted, and skipping (Esc) kept it working.
+- Not hooked: Orca **chat (structured) agent sessions** (this spike's own Bash calls, made from one, fired nothing); SSH/WSL agents **(docs)**; agents other than Claude Code and Codex: not tested. **Nothing fires for a push outside an agent** (this branch's `git push` logged no event); the worker would have to watch `.git` or poll the host.
 
 ## 6. Running AI
-`agent.launch({workspaceId, agent:"claude", prompt})` → `{"terminalId":"term_23ef…"}`; `terminal.read` returned the agent's screen (TUI text, ≤2000 lines, wrapped). A structured result needs the agent to call a plugin MCP tool (§4). `agent.status.changed` → `done` says when it finished. There is **no plugin API for the user's default agent**: Orca keeps it as `"defaultTuiAgent":"claude"` in its private `profiles/local-default/orca-data.json`. `agents.list` only lists running agents. `terminal.close` refused the agent terminal after a plugin reload ("closes only terminals of the focused workspace or ones this plugin opened").
+`agent.launch({workspaceId, agent:"claude", prompt})` → `{"terminalId":"term_23ef…"}`; `terminal.read` returned the agent's screen (TUI text, wrapped). A structured result needs the agent to call a Tandem MCP tool (§4); `agent.status.changed` → `done` says it finished. **No plugin API for the default agent**: Orca keeps it as `"defaultTuiAgent":"claude"` in its private `<orca data>/profiles/local-default/orca-data.json`. Codex launched with the user's configured model failed: `The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account`; it ran with `--model gpt-5.6-terra`. `terminal.close` refused the plugin's agent terminal after a plugin reload ("closes only terminals of the focused workspace or ones this plugin opened").
 
 ## 7. Timers and settings
-- Timer: a `setInterval(60 s)` in the worker, kept alive by a `statusBarItems` entry (docs: "the worker runs for as long as the plugin is enabled"): **confirmed for 5 minutes**, same process, nothing else calling it (`orca plugin logs local.tandem-spike` → `15:05:42 tick 1 pid=55956` … `15:09:42 tick 5 pid=55956`). A full hour was not run; any edit in the plugin folder restarts the worker and the count. Also docs: `automation.create` runs an agent on a cron schedule even when the plugin is not running.
-- Settings: `contributes.settings` is one flat list per plugin (`probe.agents` → `"settings":{"allowAgentApprove":false}`); **no per-repository scope**. Per-repo values must go in `storage:own` keyed by repo, edited in the plugin's own panel (atoms also have `persist: "workspace"`, panel-only).
+- Timer: `setInterval(60 s)` in the worker, kept alive by a `statusBarItems` entry: `orca plugin logs local.tandem-spike` → `15:05:42 tick 1 pid=55956` … `15:09:42 tick 5 pid=55956`, nothing else calling it. A full hour was not run. `automation.create` (cron agent runs even when the plugin is not running) is **(docs)**.
+- Settings: `contributes.settings` is one flat list per plugin (`probe.agents` → `"settings":{"allowAgentApprove":false}`); no per-repository scope (manifest has no such field, **docs**).
 
 ## 8. Screenshots
-`orca plugin shot local.tandem-spike --panel tandem-spike --out docs/spike-panel.png --json` → `"settled": true, "errors": []` (`docs/spike-panel.png`). `--act` and `--theme` need Orca's window hidden, so clicks were not shot.
+`orca plugin shot local.tandem-spike --panel tandem-spike --out docs/spike-panel.png --json` → `"settled": true, "errors": []`.
 
 ## 9. Publishing (docs only, nothing published)
-`orca plugin validate .` passes, push to `github.com/gusainhimanshu/tandem`, set `version`, tag `v<version>` and push the tag, `gh repo edit gusainhimanshu/tandem --add-topic orca-plugin`, then check `https://www.onorca.dev/plugins/gusainhimanshu/tandem`. The owner becomes the publisher (`gusainhimanshu.<id>`). Users can also `orca plugin install gusainhimanshu/tandem`.
+Validate, push, set `version`, tag `v<version>` and push it, `gh repo edit gusainhimanshu/tandem --add-topic orca-plugin`, check `https://www.onorca.dev/plugins/gusainhimanshu/tandem`. Publisher = repo owner.
 
-## 10. Other limits the brief touches
-Approval: installing asks the user to approve every capability; adding one later asks again. At most 5 events, 8 hooks, 16 MCP servers. Hooks get 2 s. A file written inside a dev plugin folder reloads it and restarts the worker (the spike's first MCP log did this). `ids` starting `orca-` are reserved.
+## 10. Other limits
+Seen: approval is asked again when contributions or capabilities change (each install/reload above printed a new `ap1-…` fingerprint); a file written inside a dev plugin folder restarts its worker (logs: a new `activate … pid=` after each write). **(docs)**: at most 5 events, 8 hooks, 16 MCP servers; hooks get 2 s; ids starting `orca-` are reserved.
 
-## Blocks the brief
-- **6 "runs on your default Orca agent"**: no API reads it. Closest: a Tandem setting "Review agent" (enum of agent ids, default `claude`), passed to `agent.launch`.
-- **6 "right away when an Orca agent pushes or opens a PR"**: reliable only for Claude Code in an Orca terminal on this machine. Closest: hook `agent.tool.after` for Claude Code, plus a worker check of the PR list on `agent.status.changed → done` for other agents.
-- **5 "per-repository setting"**: not in Orca Settings. Closest: per-repo values in plugin storage, shown in Tandem's panel; global default in Orca Settings.
-- **2 "review screen … leave line comments"**: not in the sidebar (no line handlers). Closest: a custom-editor tab on a generated `.tandem-review` file.
-- **7 GitLab via `glab`**: not installed here; fall back to the token path (works: HTTPS + secrets).
+## Blocks the brief (against docs/brief.md as changed on 14 Dec)
+- **3 "agents … through the same actions"** (new): a stdio MCP server cannot be shipped (§4). Closest: the worker serves MCP over HTTP on a fixed localhost port (works for Claude Code and Codex); caller terminal by matching `agent.tool.before`; other agents untested.
+- **6 "right away when Claude Code … pushes; for other agents, when the agent finishes"** (changed, reopen the decision): Codex in an Orca terminal fires the same hooks with the command and output, so instant review covers Claude Code **and Codex**. Still not covered: chat sessions, SSH/WSL agents, pushes outside an agent; for those, the "when it finishes" check stays.
+- **2 "review opens as a full tab"** (reason corrected, decision stands): the sidebar's limit is width, not clicks (HTML panels and `Table.onRowAction` handle clicks). The price: the review file must be written inside the user's worktree (`editor.open` refuses anything else); Tandem must add it to `.git/info/exclude` so it stays out of `git status` and an agent's `git add -A`.
+- **4 "who left it"** (new, host-side): posts use the person's `gh`/`glab`/token, so on the git host an agent's comment is the person's. Closest: a visible marker in the comment body (e.g. "🤖 Codex via Tandem").
+- **5 "only people approve"** (new, host-side): a PR an Orca agent opens with the person's credentials is authored by the person, and GitHub (and Bitbucket) do not let authors approve their own PR; GitLab depends on its "prevent approval by author" setting. Closest: Tandem records the person's approval in its own comment and asks another reviewer; or the agent pushes with a separate bot account (out of scope for v1).
+- **7 "token kept in … secure keychain"** (new): on Linux without a keyring `secrets.set` fails **(docs)**. Closest: read the token from an environment variable (`GITLAB_TOKEN`, `BITBUCKET_TOKEN`) or keep it in memory for the session and ask again after a restart.
+- Accepted and already in the brief: review agent setting (6), per-repo switch in Tandem's panel (5), glab fallback to token (7).
 
 ## Open questions
-1. Do Codex and other agents get the plugin's MCP server and the same caller env? (Only Claude Code tested.)
-2. Should the MCP server reach the worker over a local HTTP port (`mcpServers.url`, fixed port) or a file? Not tested.
-3. Is a plugin in a repo subfolder (not the root) listed on onorca.dev? Docs only describe `source.path` for catalogs.
-4. Can the review tab avoid a real file on disk (e.g. under the plugin's storage folder) and still open with `editor.open`?
+1. Do agents other than Claude Code and Codex get `url` MCP servers and fire tool hooks?
+2. Which fixed port, and what does Tandem do when it is taken (the manifest cannot change it per user)?
+3. Is a plugin in a repo subfolder (not the root) listed on onorca.dev? Docs describe `source.path` only for catalogs.
+4. Host limits (author self-approval, bot accounts) were not probed; they need a check against each host's docs before the architecture.

@@ -11,7 +11,7 @@ const log = (o) => appendFileSync(LOG, JSON.stringify({ at: new Date().toISOStri
 const send = (o) => process.stdout.write(JSON.stringify(o) + '\n')
 const callerEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => /ORCA|CLAUDE|CODEX|AGENT|TERM_SESSION|PANE/i.test(k) && !/TOKEN|KEY|SECRET/i.test(k)))
 
-log({ event: 'start', pid: process.pid, ppid: process.ppid, argv: process.argv.slice(2), env: callerEnv() })
+log({ event: 'start', cwd: process.cwd(), pid: process.pid, ppid: process.ppid, argv: process.argv.slice(2), env: callerEnv() })
 createInterface({ input: process.stdin }).on('line', (line) => {
   let msg
   try { msg = JSON.parse(line) } catch { return }

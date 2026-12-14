@@ -63,8 +63,13 @@
         "name": "tandem-spike",
         "command": "node",
         "args": [
-          "F:/HImanshu/Projects/tandem/fluke/spike/mcp/server.mjs"
+          "-e",
+          "const p=require('path'),f=require('fs'),r=p.join(process.env.APPDATA,'orca','plugins','local.tandem-spike');import(require('url').pathToFileURL(p.join(r,f.readFileSync(p.join(r,'current'),'utf8').trim(),'mcp','server.mjs')).href)"
         ]
+      },
+      {
+        "name": "tandem-http",
+        "url": "http://127.0.0.1:47811/mcp"
       }
     ],
     "customEditors": [
@@ -102,6 +107,9 @@
     },
     {
       "kind": "terminal:send"
+    },
+    {
+      "kind": "workspace:write"
     }
   ]
 }

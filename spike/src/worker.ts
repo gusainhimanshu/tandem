@@ -14,7 +14,7 @@ const run = (cmd: string, args: string[], cwd?: string): Promise<Run> =>
 export default function activate(orca: OrcaWorkerApi): void {
   const started = Date.now()
   const record = async (kind: string, payload: unknown) => {
-    const line = { at: Date.now(), kind, payload }
+    const line = JSON.parse(JSON.stringify({ at: Date.now(), kind, payload })) // storage refuses undefined
     orca.log(JSON.stringify(line).slice(0, 4000))
     const prev = ((await orca.storage.get('log')) as unknown[] | null) ?? []
     await orca.storage.set('log', [...prev, line].slice(-200) as never)
@@ -24,6 +24,27 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // 7. Timer: does a setInterval survive while the plugin is enabled (status bar item keeps it alive)?
   let ticks = 0
+  // 2 (review): an MCP server inside the worker, for `mcpServers[].url` (no file path needed).
+  // Minimal Streamable HTTP: JSON-RPC POST in, one JSON response out. Logs headers to see the caller.
+  void import('node:http').then(({ createServer }) =>
+    createServer((req, res) => {
+      let body = ''
+      req.on('data', (c) => (body += c)).on('end', () => {
+        let msg: { id?: number; method?: string; params?: { arguments?: unknown } } = {}
+        try { msg = JSON.parse(body) } catch { /* GET or empty */ }
+        const headers = Object.fromEntries(Object.entries(req.headers).filter(([k]) => !/authorization|cookie/i.test(k)))
+        void record('mcp.http', { method: msg.method, headers, args: msg.params?.arguments })
+        if (msg.id === undefined) { res.writeHead(req.method === 'POST' ? 202 : 405).end(); return }
+        const result =
+          msg.method === 'initialize' ? { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'tandem-http', version: '0.1.0' } }
+          : msg.method === 'tools/list' ? { tools: [{ name: 'tandem_http_whoami', description: 'Spike tool served by the plugin worker over HTTP.', inputSchema: { type: 'object', properties: { note: { type: 'string' } } } }] }
+          : msg.method === 'tools/call' ? { content: [{ type: 'text', text: JSON.stringify({ servedBy: `worker pid ${process.pid}`, headers }) }] }
+          : {}
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }))
+      })
+    }).listen(47811, '127.0.0.1', () => orca.log('mcp http listening 127.0.0.1:47811'))
+  )
+
   setInterval(() => {
     ticks++
     orca.log(`tick ${ticks} pid=${process.pid}`)
@@ -39,7 +60,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.hooks.on('agent.tool.after', (e) => { void record('agent.tool.after', e) })
   orca.hooks.on('agent.prompt.before', (e) => { void record('agent.prompt.before', e) })
 
-  orca.panels.handle('probe.env', async () => ({ node: process.version, pid: process.pid, cwd: process.cwd(), platform: process.platform, uptimeS: Math.round((Date.now() - started) / 1000), granted: orca.grantedCapabilities }))
+  orca.panels.handle('probe.env', async () => ({ node: process.version, main: import.meta.url, pid: process.pid, cwd: process.cwd(), platform: process.platform, uptimeS: Math.round((Date.now() - started) / 1000), granted: orca.grantedCapabilities }))
 
   // 2a. HTTPS, unauthenticated.
   orca.panels.handle('probe.https', async () => {
@@ -98,6 +119,19 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { terminalId }
   })
   orca.panels.handle('probe.read', async (input) => orca.host.call('terminal.read', { terminalId: (input as { terminalId: string }).terminalId, maxLines: 60 }))
+  // 3 (review): where can a review file live? Writes the sample diff to `path`, then editor.open.
+  orca.panels.handle('probe.open', async (input) => {
+    const { workspaceId, path, abs } = input as { workspaceId: string; path: string; abs: string }
+    const fs = await import('node:fs/promises')
+    const { dirname } = await import('node:path')
+    await fs.mkdir(dirname(abs), { recursive: true })
+    await fs.writeFile(abs, '@@ -1 +1 @@\n-old\n+new\n')
+    try {
+      return { path, result: await orca.host.call('editor.open', { workspaceId, path }) }
+    } catch (e) {
+      return { path, error: (e as { code?: string }).code, message: (e as Error).message }
+    }
+  })
   orca.panels.handle('probe.close', async (input) => orca.host.call('terminal.close', { terminalId: (input as { terminalId: string }).terminalId }))
 
   orca.panels.handle('probe.log', async () => ({ log: await orca.storage.get('log'), ticks: await orca.storage.get('ticks') }))
