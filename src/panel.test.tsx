@@ -1,0 +1,258 @@
+import { afterEach, assert, mockHost, mount, test, type TestPanel, type TreeSnapshot } from 'orca/testing'
+import * as panelModule from './panel.tsx'
+
+const TOKEN = 'made-up-token-0123456789'
+const repo = { kind: 'github' as const, host: 'github.com', path: 'acme-kitchen/kettle' }
+const pr = (number: number, title: string, review?: unknown) => ({ ref: { ...repo, number }, title, updatedAt: 0, ...(review ? { review } : {}) })
+const list = { mine: [], waiting: [pr(214, 'Rate-limit public share links')], nextCheckAt: 0 }
+// As the real auth.status answers: the three built-in hosts always.
+type Source = 'cli' | 'token' | 'none'
+const hosts = (github: { source?: Source; login?: string; problem?: string } = {}) => ({
+  hosts: [
+    { host: 'github.com', kind: 'github' as const, source: 'none' as Source, needed: true, ...github },
+    { host: 'gitlab.com', kind: 'gitlab' as const, source: 'none' as Source, needed: false },
+    { host: 'bitbucket.org', kind: 'bitbucket' as const, source: 'none' as Source, needed: false },
+  ],
+})
+const signedOut = hosts()
+const signedIn = hosts({ source: 'cli', login: 'sample-reviewer' })
+
+let panel: TestPanel | undefined
+afterEach(() => panel?.unmount())
+
+type Call = { name: string; input?: unknown }
+// Each answer is a value, an Error to throw, or a function of the call's number.
+function host(answers: Record<string, unknown>, calls: Call[]) {
+  const counts: Record<string, number> = {}
+  const log = (name: string, answer: unknown) => (input?: unknown) => {
+    calls.push({ name, input })
+    counts[name] = (counts[name] ?? 0) + 1
+    if (answer instanceof Error) throw answer
+    return typeof answer === 'function' ? answer(counts[name]) : answer
+  }
+  const all: Record<string, unknown> = { 'auth.status': signedOut, 'prs.list': list, ...answers }
+  return mockHost({ requests: Object.fromEntries(Object.entries(all).map(([k, v]) => [k, log(k, v)])) as never })
+}
+const sent = (calls: Call[], name: string) => calls.filter((c) => c.name === name).map((c) => c.input)
+const later = <T,>(ms: number, value: T) => new Promise<T>((r) => setTimeout(() => r(value), ms))
+
+test('before any answer both parts show a loading placeholder', async () => {
+  // The component alone, without setup: nothing is requested, so the first draw stays.
+  panel = await mount(panelModule.default)
+  assert.deepEqual(panel.summary(), ['Skeleton "Loading pull requests"', 'Skeleton "Loading sign-in state"'])
+})
+
+test('the token field is a password input, sent once, then cleared and kept nowhere', async () => {
+  const calls: Call[] = []
+  panel = await mount(panelModule, { host: host({ 'auth.setToken': { ok: true } }, calls) })
+  const field = panel.find({ label: 'Access token' })
+  assert.equal((field?.props as { type?: string }).type, 'password')
+  await panel.type({ label: 'Access token' }, TOKEN)
+  await panel.press({ role: 'button', text: 'Connect' })
+  assert.deepEqual(sent(calls, 'auth.setToken'), [{ host: 'github.com', kind: 'github', token: TOKEN }])
+  assert.equal(panel.valueOf({ label: 'Access token' }), '')
+  const kept = JSON.stringify([panel.persisted, panel.host.data(), panel.tree()])
+  assert.ok(!kept.includes(TOKEN), 'the token stays in no panel state, storage or drawn tree')
+  assert.deepEqual(panel.refusals, [])
+})
+
+test('a refused token is cleared too, and its error never echoes it', async () => {
+  const calls: Call[] = []
+  panel = await mount(panelModule, { host: host({ 'auth.setToken': new Error(`bad token ${TOKEN}`) }, calls) })
+  await panel.type({ label: 'Access token' }, TOKEN, { submit: true })
+  assert.equal(panel.valueOf({ label: 'Access token' }), '')
+  assert.ok(!JSON.stringify(panel.tree()).includes(TOKEN))
+  assert.ok(panel.find({ text: /bad token/ }))
+})
+
+test('a token typed for one host is cleared when the host kind or host changes, and never sent elsewhere', async () => {
+  const calls: Call[] = []
+  panel = await mount(panelModule, { host: host({ 'auth.setToken': { ok: true }, 'hosts.add': { host: 'gitlab.example.com' } }, calls) })
+  await panel.type({ label: 'Access token' }, TOKEN)
+  await panel.select({ label: 'Host kind' }, 'gitlab')
+  assert.equal(panel.valueOf({ label: 'Access token' }), '')
+  await panel.press({ role: 'button', text: 'Connect' })
+  assert.deepEqual(sent(calls, 'auth.setToken'), [])
+  assert.ok(panel.find({ text: 'Paste a token first.' }))
+  await panel.type({ label: 'Access token' }, TOKEN)
+  await panel.type({ label: 'GitLab address' }, 'gitlab.example.com', { replace: true })
+  assert.equal(panel.valueOf({ label: 'Access token' }), '')
+  assert.deepEqual(sent(calls, 'auth.setToken'), [])
+})
+
+test('a GitLab address typed as a URL matches a known host and is not added again', async () => {
+  const calls: Call[] = []
+  panel = await mount(panelModule, { host: host({ 'auth.setToken': { ok: true } }, calls) })
+  await panel.select({ label: 'Host kind' }, 'gitlab')
+  await panel.type({ label: 'GitLab address' }, 'https://GitLab.com/', { replace: true })
+  await panel.type({ label: 'Access token' }, TOKEN, { submit: true })
+  assert.deepEqual(sent(calls, 'hosts.add'), [])
+  assert.deepEqual(sent(calls, 'auth.setToken'), [{ host: 'gitlab.com', kind: 'gitlab', token: TOKEN }])
+})
+
+test('a blank token and a missing Bitbucket email are refused beside their fields; a padded token is trimmed', async () => {
+  const calls: Call[] = []
+  panel = await mount(panelModule, { host: host({ 'auth.setToken': { ok: true } }, calls) })
+  await panel.type({ label: 'Access token' }, '  \n\t ', { submit: true })
+  assert.ok(panel.find({ text: 'Paste a token first.' }))
+  await panel.select({ label: 'Host kind' }, 'bitbucket')
+  await panel.type({ label: 'API token' }, TOKEN, { submit: true })
+  assert.ok(panel.find({ text: 'Enter the email of your Atlassian account.' }))
+  assert.deepEqual(sent(calls, 'auth.setToken'), [])
+  await panel.select({ label: 'Host kind' }, 'github')
+  await panel.type({ label: 'Access token' }, `  ${TOKEN} \n\t `, { submit: true })
+  assert.deepEqual(sent(calls, 'auth.setToken'), [{ host: 'github.com', kind: 'github', token: TOKEN }])
+})
+
+test('only the answer to the latest prs.list request is shown', async () => {
+  const calls: Call[] = []
+  const answers = [list, { ...list, waiting: [pr(11, 'STALE')] }, { ...list, waiting: [pr(12, 'NEWER')] }]
+  panel = await mount(panelModule, {
+    host: host({ 'prs.list': (n: number) => (n === 2 ? later(50, answers[1]) : answers[Math.min(n, 3) - 1]) }, calls),
+  })
+  await Promise.all([panel.press({ role: 'button', text: 'Check now' }), panel.press({ role: 'button', text: 'Check now' })])
+  await later(80, null)
+  await panel.settled()
+  assert.ok(panel.find({ testId: 'github.com/acme-kitchen/kettle#12' }))
+  assert.equal(panel.find({ testId: 'github.com/acme-kitchen/kettle#11' }), null)
+})
+
+test('an unknown AI state is shown as unknown, not as failed', async () => {
+  panel = await mount(panelModule, { host: host({ 'prs.list': { ...list, waiting: [pr(5, 'Odd', { state: 'paused' })] } }, []) })
+  assert.ok(panel.find({ text: 'AI state unknown' }))
+  assert.equal(panel.find({ text: 'AI review failed' }), null)
+})
+
+test('risky first, then not yet known, then "Nothing risky" last', async () => {
+  const waiting = [
+    pr(209, 'safe', { state: 'done', risks: 0 }),
+    pr(212, 'running', { state: 'running' }),
+    pr(214, 'risky', { state: 'done', risks: 2 }),
+    pr(207, 'failed', { state: 'failed' }),
+  ]
+  panel = await mount(panelModule, { host: host({ 'auth.status': signedIn, 'prs.list': { ...list, waiting } }, []) })
+  const order = panel.findAll({ type: 'ListItem' }).map((n) => n.key).filter((k) => k?.startsWith('github.com/'))
+  assert.deepEqual(order, ['#214', '#212', '#207', '#209'].map((n) => `github.com/acme-kitchen/kettle${n}`))
+})
+
+test('Resume calls tools.resume and nothing else, once even on a double press', async () => {
+  const calls: Call[] = []
+  panel = await mount(panelModule, {
+    host: host({ 'auth.status': signedIn, 'prs.list': { ...list, toolsOff: 'tripwire' }, 'tools.resume': () => later(30, { ok: true }) }, calls),
+  })
+  assert.ok(panel.find({ text: /a call with no Orca announcement/ }), 'the tripwire notice names its cause')
+  const before = calls.length
+  const press = () => panel!.press({ role: 'button', text: /Resume agent tools|Resuming/ })
+  await Promise.all([press(), press()])
+  await later(50, null)
+  await panel.settled()
+  assert.deepEqual(calls.slice(before).map((c) => c.name), ['tools.resume'])
+  assert.equal(panel.find({ text: 'Agent tools are off' }), null)
+})
+
+test('the port notice has no Resume button', async () => {
+  panel = await mount(panelModule, { host: host({ 'prs.list': { ...list, toolsOff: 'port' } }, []) })
+  assert.ok(panel.find({ text: /port 47811/ }))
+  assert.equal(panel.find({ role: 'button', text: 'Resume agent tools' }), null)
+})
+
+test('pressing a pull request opens its review', async () => {
+  const calls: Call[] = []
+  panel = await mount(panelModule, { host: host({ 'review.open': { opened: true } }, calls) })
+  await panel.press({ testId: 'github.com/acme-kitchen/kettle#214' })
+  assert.deepEqual(sent(calls, 'review.open'), [{ ref: { ...repo, number: 214 } }])
+})
+
+test('signed in: only signed-in or needed hosts are listed, and the form waits behind "Connect another host"', async () => {
+  panel = await mount(panelModule, { host: host({ 'auth.status': signedIn }, []) })
+  assert.deepEqual(panel.findAll({ type: 'ListItem' }).map((n) => n.key).filter((k) => !k?.includes('#')), ['github.com'])
+  assert.equal(panel.find({ label: 'Host kind' }), null)
+  await panel.press({ role: 'button', text: 'Connect another host' })
+  assert.ok(panel.find({ label: 'Host kind' }))
+})
+
+test('a refused token reads as not signed in, with the reason on its row', async () => {
+  panel = await mount(panelModule, { host: host({ 'auth.status': hosts({ source: 'token', problem: 'github.com refused the sign-in (401): connect again.' }) }, []) })
+  assert.ok(panel.find({ text: /refused the sign-in/ }))
+  assert.ok(!JSON.stringify(panel.tree()).includes('Signed in'))
+  assert.ok(panel.find({ label: 'Host kind' }), 'with nobody signed in, the form is open')
+})
+
+test('the form does not promise encryption where there is no keychain', async () => {
+  panel = await mount(panelModule, { host: host({}, []) })
+  assert.ok(panel.find({ text: /or only until Orca restarts on a computer with no keychain/ }))
+})
+
+test('Forget pressed twice while its call runs sends auth.clearToken once', async () => {
+  const calls: Call[] = []
+  panel = await mount(panelModule, {
+    host: host({ 'auth.status': hosts({ source: 'token', login: 'sample-reviewer' }), 'auth.clearToken': () => later(30, { ok: true }) }, calls),
+  })
+  await panel.press({ role: 'button', text: 'Forget token' })
+  const press = () => panel!.press({ role: 'button', text: /^(Forget|Forgetting…)$/ })
+  await Promise.all([press(), press()])
+  await later(50, null)
+  await panel.settled()
+  assert.deepEqual(sent(calls, 'auth.clearToken'), [{ host: 'github.com' }])
+})
+
+test('a GitLab address with a path keeps the path when it is added', async () => {
+  const calls: Call[] = []
+  panel = await mount(panelModule, { host: host({ 'hosts.add': { host: 'code.example.org' }, 'auth.setToken': { ok: true } }, calls) })
+  await panel.select({ label: 'Host kind' }, 'gitlab')
+  await panel.type({ label: 'GitLab address' }, 'https://code.example.org/gitlab/', { replace: true })
+  await panel.type({ label: 'Access token' }, TOKEN, { submit: true })
+  assert.deepEqual(sent(calls, 'hosts.add'), [{ webUrl: 'https://code.example.org/gitlab' }])
+  assert.deepEqual(sent(calls, 'auth.setToken'), [{ host: 'code.example.org', kind: 'gitlab', token: TOKEN }])
+})
+
+test('Forget token asks first, then calls auth.clearToken for that host and nothing else', async () => {
+  const calls: Call[] = []
+  panel = await mount(panelModule, {
+    host: host({ 'auth.status': hosts({ source: 'token', login: 'sample-reviewer' }), 'auth.clearToken': { ok: true } }, calls),
+  })
+  const before = calls.length
+  await panel.press({ role: 'button', text: 'Forget token' })
+  await panel.press({ role: 'button', text: 'Keep it' })
+  assert.deepEqual(calls.slice(before), [])
+  await panel.press({ role: 'button', text: 'Forget token' })
+  assert.ok(panel.find({ text: /Forget the token for github.com\?/ }))
+  await panel.press({ role: 'button', text: 'Forget' })
+  assert.deepEqual(calls.slice(before), [{ name: 'auth.clearToken', input: { host: 'github.com' } }])
+  const tree = JSON.stringify(panel.tree())
+  assert.ok(tree.includes('Not signed in. Press to connect.') && !tree.includes('Signed in with a token'))
+})
+
+// Tab follows the drawn order of focusable controls: Orca's components set no tabindex of their own.
+const focusables = (n: TreeSnapshot | string | null, out: string[] = []): string[] => {
+  if (!n || typeof n === 'string') return out
+  const p = (n.props ?? {}) as Record<string, unknown>
+  const name = (p.label ?? p.title ?? n.children?.find((c) => typeof c === 'string')) as string | undefined
+  if (['Button', 'IconButton', 'Input', 'Select'].includes(n.type) || (n.type === 'ListItem' && p.onPress)) out.push(`${n.type} ${name}`)
+  for (const c of n.children ?? []) focusables(c, out)
+  return out
+}
+
+test('keyboard order, signed in with tools off by the tripwire', async () => {
+  panel = await mount(panelModule, {
+    host: host({ 'auth.status': hosts({ source: 'token', login: 'sample-reviewer' }), 'prs.list': { ...list, toolsOff: 'tripwire' } }, []),
+  })
+  assert.deepEqual(focusables(panel.tree()), [
+    'Button Resume agent tools',
+    'ListItem #214 Rate-limit public share links',
+    'Button Check now',
+    'Button Forget token',
+    'Button Connect another host',
+  ])
+})
+
+test('keyboard order, signed out', async () => {
+  panel = await mount(panelModule, { host: host({ 'prs.list': { ...list, waiting: [] } }, []) })
+  assert.deepEqual(focusables(panel.tree()), [
+    'ListItem github.com',
+    'Select Host kind',
+    'Input Access token',
+    'Button Connect',
+    'Button Check now',
+  ])
+})

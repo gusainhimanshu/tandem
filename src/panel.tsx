@@ -1,6 +1,386 @@
-// Task 4: the sidebar panel, built to Risk first. Stub from task 1.
-import { EmptyState } from 'orca'
+// Task 4: the sidebar panel, built to Risk first (looks/risk-first/panel.tsx).
+// Sign-in per host, the Connect form, the pull request lists with Open review, and the "tools are off" notice.
+import {
+  Badge, Box, Button, EmptyState, Heading, Input, List, ListItem, RelativeTime, Row, Select, Separator, Skeleton, Stack, Text,
+  atom, plugin, read, set, update,
+} from 'orca'
+import type { PanelContext, PluginRequestOutput } from 'orca'
+import type { HostKind, Row as PrRow } from './core/model.ts'
+
+type Host = PluginRequestOutput<'auth.status'>['hosts'][number]
+type Prs = PluginRequestOutput<'prs.list'>
+type Load<T> = { state: 'loading' } | { state: 'error'; message: string } | { state: 'ok'; value: T }
+
+const auth = atom<Load<Host[]>>({ state: 'loading' })
+const prs = atom<Load<Prs>>({ state: 'loading' })
+const notice = atom('') // a failed Open review, Resume or Forget token
+const resuming = atom(false)
+const forgetting = atom('') // the host whose "Forget token" waits for a second press
+const forgetBusy = atom(false)
+const showForm = atom(false) // the Connect form, once some host is signed in
+const form = atom({ kind: 'github' as HostKind, host: 'github.com', email: '', busy: false, emailError: '', tokenError: '', error: '' })
+// The token lives only here, unkeyed (not persisted, not kept across a reload), with the host it was typed for.
+// It is emptied the moment it is sent, and whenever the host kind or host changes.
+const token = atom({ value: '', for: '' })
+
+const KIND: Record<HostKind, { label: string; host: string; cli?: string }> = {
+  github: { label: 'GitHub', host: 'github.com', cli: 'gh' },
+  gitlab: { label: 'GitLab', host: 'gitlab.com', cli: 'glab' },
+  bitbucket: { label: 'Bitbucket Cloud', host: 'bitbucket.org' },
+}
+
+const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
+const signedIn = (h: Host) => h.source !== 'none' && !!h.login // a token the host refused has no login
+const target = (f: { kind: HostKind; host: string }) => `${f.kind}:${f.host}`
+const urlOf = (text: string) => {
+  try {
+    return new URL(text.trim().includes('://') ? text.trim() : `https://${text.trim()}`)
+  } catch {
+    return null
+  }
+}
+const hostOf = (text: string) => urlOf(text)?.host.toLowerCase() ?? ''
+
+// Only the answer to the latest request counts: an older one that arrives late is dropped.
+let authSeq = 0
+let prsSeq = 0
+async function loadAuth() {
+  const n = ++authSeq
+  try {
+    const hosts = (await plugin.request('auth.status')).hosts
+    if (n === authSeq) set(auth, { state: 'ok', value: hosts })
+  } catch (e) {
+    if (n === authSeq) set(auth, { state: 'error', message: message(e) })
+  }
+}
+async function loadPrs() {
+  const n = ++prsSeq
+  try {
+    const value = await plugin.request('prs.list')
+    if (n === prsSeq) set(prs, { state: 'ok', value })
+  } catch (e) {
+    if (n === prsSeq) set(prs, { state: 'error', message: message(e) })
+  }
+}
+function reload() {
+  set(auth, { state: 'loading' })
+  set(prs, { state: 'loading' })
+  return Promise.all([loadAuth(), loadPrs()])
+}
+
+const clearToken = () => set(token, { value: '', for: '' })
+
+export function setup(ctx: PanelContext) {
+  clearToken()
+  ctx.subscriptions.push(plugin.on('prs.changed', () => void loadPrs()))
+  void reload()
+  return clearToken
+}
+
+async function connect() {
+  const f = read(form)
+  const t = read(token)
+  const secret = t.value.trim() // a pasted token often brings spaces or a newline
+  const email = f.email.trim()
+  const errors = {
+    tokenError: !secret ? 'Paste a token first.' : t.for !== target(f) ? 'The host changed: paste the token again.' : '',
+    emailError: f.kind === 'bitbucket' && !/^[^\s@]+@[^\s@]+$/.test(email) ? 'Enter the email of your Atlassian account.' : '',
+    error: f.kind === 'gitlab' && !hostOf(f.host) ? 'Enter the GitLab address, such as gitlab.example.com.' : '',
+  }
+  if (errors.tokenError || errors.emailError || errors.error) {
+    if (errors.tokenError && secret) clearToken()
+    return update(form, (p) => ({ ...p, ...errors }))
+  }
+  clearToken() // cleared as it is sent, whatever the answer
+  update(form, (p) => ({ ...p, busy: true, emailError: '', tokenError: '', error: '' }))
+  try {
+    let host = f.kind === 'gitlab' ? hostOf(f.host) : f.host
+    const known = read(auth)
+    if (f.kind === 'gitlab' && !(known.state === 'ok' && known.value.some((h) => h.host === host))) {
+      // A GitLab may live under a path (https://code.example.org/gitlab): keep it.
+      const path = urlOf(f.host)?.pathname.replace(/\/+$/, '') ?? ''
+      host = (await plugin.request('hosts.add', { webUrl: `https://${host}${path}` })).host
+    }
+    await plugin.request('auth.setToken', { host, kind: f.kind, token: secret, ...(f.kind === 'bitbucket' ? { email } : {}) })
+    update(form, (p) => ({ ...p, busy: false }))
+    set(showForm, false)
+    await reload()
+  } catch (e) {
+    // A worker message should never hold the token; mask it here too, so a slip cannot reach the screen.
+    update(form, (p) => ({ ...p, busy: false, error: message(e).split(secret).join('•••') }))
+  }
+}
+
+function pickHost(kind: HostKind, host: string) {
+  clearToken()
+  set(showForm, true)
+  update(form, (p) => ({ ...p, kind, host, emailError: '', tokenError: '', error: '' }))
+}
+
+async function open(r: PrRow) {
+  set(notice, '')
+  try {
+    await plugin.request('review.open', { ref: r.ref })
+  } catch (e) {
+    set(notice, `Could not open #${r.ref.number}: ${message(e)}`)
+  }
+}
+
+async function resume() {
+  if (read(resuming)) return
+  set(resuming, true)
+  set(notice, '')
+  try {
+    await plugin.request('tools.resume')
+    update(prs, (p) => (p.state === 'ok' ? { ...p, value: { ...p.value, toolsOff: undefined } } : p))
+  } catch (e) {
+    set(notice, `Could not resume agent tools: ${message(e)}`)
+  } finally {
+    set(resuming, false)
+  }
+}
+
+async function forget(host: string) {
+  if (read(forgetBusy)) return
+  set(forgetBusy, true)
+  set(notice, '')
+  try {
+    await plugin.request('auth.clearToken', { host })
+    update(auth, (a) =>
+      a.state === 'ok' ? { ...a, value: a.value.map((h) => (h.host === host ? { ...h, source: 'none' as const, login: undefined, problem: undefined } : h)) } : a,
+    )
+  } catch (e) {
+    set(notice, `Could not forget the token for ${host}: ${message(e)}`)
+  } finally {
+    set(forgetBusy, false)
+    set(forgetting, '')
+  }
+}
+
+// Not a warning Callout: Orca draws its title in #ca8a04, 2.8:1 on light. Warning-tone Text is 5.0:1 (docs/looks/README.md).
+function ToolsOff({ why }: { why: 'port' | 'tripwire' }) {
+  const busy = read(resuming)
+  return (
+    <Box border="warning" radius="md" padding="sm" gap="xs">
+      <Text tone="warning" weight="semibold">Agent tools are off</Text>
+      {why === 'port' ? (
+        <Text>
+          Another program holds port 47811, where agents reach Tandem. Do not use agents with Tandem until it is gone. Tandem
+          tries again every minute.
+        </Text>
+      ) : (
+        <Stack gap="xs">
+          <Text>
+            Tandem got a call with no Orca announcement: something other than an agent in an Orca terminal called its tools.
+          </Text>
+          <Text>Find out what made that call before you resume.</Text>
+          <Row gap="sm">
+            <Button size="xs" variant="solid" disabled={busy} onPress={resume}>{busy ? 'Resuming…' : 'Resume agent tools'}</Button>
+          </Row>
+        </Stack>
+      )}
+    </Box>
+  )
+}
+
+function Failed({ what, why }: { what: string; why: string }) {
+  return (
+    <Box border="danger" radius="md" padding="sm" gap="xs">
+      <Text weight="semibold">{what}</Text>
+      <Text muted>{why}</Text>
+      <Row gap="sm"><Button size="xs" variant="outline" icon="refresh" onPress={reload}>Try again</Button></Row>
+    </Box>
+  )
+}
+
+const badge = (r: PrRow) => {
+  const v = r.review
+  if (!v) return null
+  if (v.state === 'done') return v.risks ? <Badge tone="warning">{`${v.risks} risky`}</Badge> : <Badge tone="success">Nothing risky</Badge>
+  if (v.state === 'running') return <Badge tone="accent">AI reviewing</Badge>
+  if (v.state === 'queued') return <Badge tone="neutral">AI queued</Badge>
+  if (v.state === 'failed') return <Badge tone="danger">AI review failed</Badge>
+  return <Badge tone="neutral">AI state unknown</Badge>
+}
+
+// Risky first, then the ones whose risk is not known yet, then "Nothing risky" last, as in the look.
+const rank = (r: PrRow) => (r.review?.state === 'done' ? (r.review.risks ? r.review.risks : -1) : 0)
+
+function PrList({ title, rows }: { title: string; rows: PrRow[] }) {
+  if (!rows.length) return null
+  return (
+    <Stack gap="xs">
+      <Heading level={2}>{title}</Heading>
+      <List label={`${title}. Press one to open its review.`}>
+        {rows.map((r) => (
+          <ListItem key={`${r.ref.host}/${r.ref.path}#${r.ref.number}`} title={`#${r.ref.number} ${r.title}`} description={r.ref.path} onPress={() => open(r)}>
+            <Row gap="sm" align="center" wrap>
+              {badge(r)}
+              <Text muted size="xs"><RelativeTime at={r.updatedAt} format="short" /></Text>
+            </Row>
+          </ListItem>
+        ))}
+      </List>
+    </Stack>
+  )
+}
+
+function Pulls({ anySignedIn }: { anySignedIn: boolean }) {
+  const p = read(prs)
+  if (p.state === 'loading') return <Skeleton lines={4} label="Loading pull requests" />
+  if (p.state === 'error') return <Failed what="Could not load pull requests" why={p.message} />
+  const { mine, waiting, nextCheckAt } = p.value
+  const sorted = [...waiting].sort((a, b) => rank(b) - rank(a))
+  return (
+    <Stack gap="md">
+      {mine.length + waiting.length === 0 ? (
+        anySignedIn ? (
+          <EmptyState icon="branch" title="No pull requests" description="None of your open workspaces has a pull request, and none is waiting for your review." />
+        ) : (
+          <EmptyState icon="branch" title="Sign in to see pull requests" description="Connect a git host above, or sign in to gh or glab." />
+        )
+      ) : (
+        <Stack gap="md">
+          <PrList title="Waiting for your review" rows={sorted} />
+          <PrList title="Your pull requests" rows={mine} />
+        </Stack>
+      )}
+      <Row justify="between" align="center">
+        <Text muted size="xs">Next hourly check <RelativeTime at={nextCheckAt} /></Text>
+        <Button size="xs" variant="ghost" icon="refresh" onPress={loadPrs}>Check now</Button>
+      </Row>
+    </Stack>
+  )
+}
+
+function ConnectForm() {
+  const f = read(form)
+  const t = read(token)
+  return (
+    <Box border radius="md" padding="sm" gap="sm">
+      <Heading level={3}>Connect a host</Heading>
+      <Text muted size="xs">
+        Signing in to gh or glab is enough. Otherwise paste a token. Tandem sends it only to that host and keeps it in Orca's
+        encrypted secrets, or only until Orca restarts on a computer with no keychain.
+      </Text>
+      <Select
+        label="Host kind"
+        value={f.kind}
+        options={(Object.keys(KIND) as HostKind[]).map((k) => ({ value: k, label: KIND[k].label }))}
+        onChange={(v) => pickHost(v as HostKind, KIND[v as HostKind].host)}
+      />
+      {f.kind === 'gitlab' ? (
+        <Input
+          label="GitLab address"
+          value={f.host}
+          placeholder="gitlab.example.com"
+          invalid={!!f.error && !hostOf(f.host)}
+          onChange={(v) => {
+            clearToken()
+            update(form, (p) => ({ ...p, host: v }))
+          }}
+        />
+      ) : (
+        <Text size="xs">{`Host: ${f.host}`}</Text>
+      )}
+      {f.kind === 'bitbucket' ? (
+        <Stack gap="xs">
+          <Input label="Atlassian account email" value={f.email} invalid={!!f.emailError} onChange={(v) => update(form, (p) => ({ ...p, email: v, emailError: '' }))} />
+          {f.emailError ? <Text tone="danger" size="xs">{f.emailError}</Text> : null}
+        </Stack>
+      ) : null}
+      <Stack gap="xs">
+        <Input
+          label={f.kind === 'bitbucket' ? 'API token' : 'Access token'}
+          type="password"
+          value={t.value}
+          disabled={f.busy}
+          invalid={!!f.tokenError}
+          onChange={(v) => {
+            set(token, { value: v, for: target(read(form)) })
+            update(form, (p) => ({ ...p, tokenError: '' }))
+          }}
+          onSubmit={() => void connect()}
+        />
+        {f.tokenError ? <Text tone="danger" size="xs">{f.tokenError}</Text> : null}
+      </Stack>
+      {f.error ? <Text tone="danger">{f.error}</Text> : null}
+      <Row gap="sm">
+        <Button size="sm" variant="solid" disabled={f.busy} onPress={connect}>{f.busy ? 'Connecting…' : 'Connect'}</Button>
+      </Row>
+    </Box>
+  )
+}
+
+function ForgetToken({ host }: { host: string }) {
+  if (read(forgetting) !== host) {
+    return <Button size="xs" variant="ghost" onPress={() => set(forgetting, host)}>Forget token</Button>
+  }
+  const busy = read(forgetBusy)
+  return (
+    <Stack gap="xs">
+      <Text size="xs">{`Forget the token for ${host}? Tandem will ask for one again.`}</Text>
+      <Row gap="sm">
+        <Button size="xs" variant="solid" tone="danger" disabled={busy} onPress={() => forget(host)}>{busy ? 'Forgetting…' : 'Forget'}</Button>
+        <Button size="xs" variant="ghost" disabled={busy} onPress={() => set(forgetting, '')}>Keep it</Button>
+      </Row>
+    </Stack>
+  )
+}
+
+function Hosts() {
+  const a = read(auth)
+  if (a.state === 'loading') return <Skeleton lines={2} label="Loading sign-in state" />
+  if (a.state === 'error') return <Failed what="Could not read sign-in state" why={a.message} />
+  const anySignedIn = a.value.some(signedIn)
+  const rows = a.value.filter((h) => signedIn(h) || h.needed)
+  return (
+    <Stack gap="sm">
+      <Heading level={2}>Git hosts</Heading>
+      {rows.length ? (
+        <List label="Git hosts and how Tandem signs in to each">
+          {rows.map((h) => (
+            <ListItem
+              key={h.host}
+              icon={signedIn(h) ? 'check' : 'warning'}
+              title={h.host}
+              description={
+                !signedIn(h) ? 'Not signed in. Press to connect.'
+                : h.source === 'cli' ? `Signed in with ${KIND[h.kind].cli} as ${h.login}`
+                : `Signed in with a token as ${h.login}`
+              }
+              onPress={signedIn(h) ? undefined : () => pickHost(h.kind, h.host)}
+            >
+              {h.problem ? <Text tone="warning" size="xs">{h.problem}</Text> : null}
+              {h.source === 'token' && signedIn(h) ? <ForgetToken host={h.host} /> : null}
+            </ListItem>
+          ))}
+        </List>
+      ) : null}
+      {anySignedIn && !read(showForm) ? (
+        <Row gap="sm"><Button size="xs" variant="outline" icon="add" onPress={() => set(showForm, true)}>Connect another host</Button></Row>
+      ) : (
+        <ConnectForm />
+      )}
+    </Stack>
+  )
+}
 
 export default function Panel() {
-  return <EmptyState title="Tandem" description="Not built yet." icon="agent" />
+  const p = read(prs)
+  const a = read(auth)
+  const toolsOff = p.state === 'ok' ? p.value.toolsOff : undefined
+  const anySignedIn = a.state === 'ok' && a.value.some(signedIn)
+  const signedOut = a.state === 'ok' && !anySignedIn
+  const n = read(notice)
+  return (
+    <Stack gap="md">
+      {toolsOff ? <ToolsOff why={toolsOff} /> : null}
+      {n ? <Text tone="danger">{n}</Text> : null}
+      {signedOut ? <Hosts /> : null}
+      <Pulls anySignedIn={anySignedIn || a.state !== 'ok'} />
+      {signedOut ? null : <Separator />}
+      {signedOut ? null : <Hosts />}
+    </Stack>
+  )
 }
