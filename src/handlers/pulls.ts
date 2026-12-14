@@ -69,7 +69,8 @@ export function createPulls(deps: Deps, adapterFor: (repo: Repo) => Promise<Host
   async function localRepos(): Promise<{ ws: Workspace; repo: Repo | null }[]> {
     const added = await deps.storage.get('hosts')
     const gitlabHosts = (Array.isArray(added) ? added : []).flatMap((h: any) => (typeof h?.host === 'string' ? [h.host] : []))
-    const local = (await deps.workspaces()).filter((w) => w.hostId === null)
+    // On this machine: 'local' for a worktree, null for a project-group folder. Not SSH or a remote runtime.
+    const local = (await deps.workspaces()).filter((w) => w.hostId === null || w.hostId === 'local')
     return Promise.all(
       local.map(async (ws) => {
         const remote = await deps.run('git', ['remote', 'get-url', 'origin'], { cwd: ws.path, timeoutMs: 10_000 })
@@ -147,10 +148,10 @@ export function createPulls(deps: Deps, adapterFor: (repo: Repo) => Promise<Host
       const ref = checkRef(input)
       await adapterFor(ref) // a host the user connected, or refused here
       const name = pointerName(ref)
-      const repos = await localRepos()
-      // shortcut: Orca's API here names no focused workspace, so with no workspace of this repository the first local one is used.
-      const ws = (repos.find((r) => r.repo && sameRepo(r.repo, ref)) ?? repos[0])?.ws
-      if (!ws) throw new HostError('Open a local workspace in Orca first: the review tab opens inside one.')
+      // Only a workspace of this repository: Orca's API here names no focused workspace, and a file
+      // written into some other folder would show in that folder (and its git status, if it has no exclude).
+      const ws = (await localRepos()).find((r) => r.repo && sameRepo(r.repo, ref))?.ws
+      if (!ws) throw new HostError(`Add ${ref.path} to Orca as a local project first: the review tab opens inside it.`)
       await hideFromGit(deps, ws.path)
       const dir = join(ws.path, '.tandem')
       await mkdir(dir).catch((error) => {

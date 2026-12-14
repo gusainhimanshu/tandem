@@ -77,15 +77,18 @@ test('review.open writes the pointer, opens it, and git status stays clean, also
   assert.equal(exclude.split('\n').filter((l) => l === '/.tandem/').length, 1)
 })
 
-test('review.open uses the workspace of that repository, and refuses with no local workspace', async (t) => {
+test('review.open uses a local worktree of that repository, and writes nowhere else', async (t) => {
   const other = gitRepo('https://github.com/x/y')
   const mine = gitRepo('https://github.com/O/R.git')
   t.after(() => [other, mine].forEach((d) => rmSync(d, { recursive: true, force: true })))
-  const { deps, opened } = fakeDeps([ws(other, 'other'), { ...ws(mine, 'mine') }, { ...ws(other, 'ssh'), hostId: 'h' }])
+  // Orca names a local worktree's host 'local' and a project-group folder's null.
+  const { deps, opened } = fakeDeps([ws(other, 'other'), { ...ws(mine, 'ssh'), hostId: 'ssh:box' }, { ...ws(mine, 'mine'), kind: 'worktree', hostId: 'local' }])
   await createPulls(deps, async () => fakeAdapter()).open({ ref })
   assert.equal(opened[0]!.workspaceId, 'mine')
   assert.equal(existsSync(join(other, '.tandem')), false)
-  await assert.rejects(createPulls(fakeDeps([]).deps, async () => fakeAdapter()).open({ ref }), /local workspace/)
+  // No workspace of this repository: refused, and the other folder is left alone.
+  await assert.rejects(createPulls(fakeDeps([ws(other)]).deps, async () => fakeAdapter()).open({ ref }), /as a local project first/)
+  assert.equal(existsSync(join(other, '.tandem')), false)
 })
 
 function linkTo(target: string, path: string): boolean {
