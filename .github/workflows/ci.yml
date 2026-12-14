@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # Orca's CLI from its Linux release, unpacked, never installed. Pinned: bump both together.
+      ORCA_VERSION: 1.4.310
+      ORCA_DEB_SHA256: 15bb08cd96d0833697d865d4ed02ca0d1165d0fd393bda7b31c3034d9994071f
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts
+
+      - name: Unpack Orca's CLI
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/orca.deb" "https://github.com/stablyai/orca/releases/download/v${ORCA_VERSION}/orca-ide_${ORCA_VERSION}_amd64.deb"
+          echo "${ORCA_DEB_SHA256}  $RUNNER_TEMP/orca.deb" | sha256sum -c -
+          dpkg-deb -x "$RUNNER_TEMP/orca.deb" "$RUNNER_TEMP/orca"
+          echo "ORCA=$RUNNER_TEMP/orca/opt/Orca/resources/bin/orca-ide" >> "$GITHUB_ENV"
+
+      - name: Orca typings
+        run: '"$ORCA" plugin types . --json'
+      - name: tsc
+        run: npx tsc -p .
+      - name: node --test (pure modules, hooks, worker)
+        run: npm test
+      - name: orca plugin validate
+        run: '"$ORCA" plugin validate . --json'
+      - name: orca plugin check
+        run: '"$ORCA" plugin check . --json'
+      - name: orca plugin test
+        run: '"$ORCA" plugin test . --json'

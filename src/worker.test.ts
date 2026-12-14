@@ -1,0 +1,218 @@
+// The hook order (docs/architecture.md, "Hooks and the event: one handler each, in a fixed order")
+// and the worker's start order, with stub parts and a fake `orca`. Runs under plain `node --test`.
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import type { Deps, ToolEvent } from './core/deps.ts'
+import { failSafe, register, type Parts } from './hooks.ts'
+import { TOOL_NAMES } from './mcp/tools.ts'
+import { run, start } from './worker.ts'
+
+type Handler = (event: any, next: (event?: any) => unknown) => unknown
+
+function fakeOrca(calls: string[], logs: string[] = []) {
+  const hooks: Record<string, Handler> = {}
+  const events: Record<string, Handler> = {}
+  const hostCalls: [string, any][] = []
+  const orca = {
+    hooks: { on: (name: string, h: Handler) => { calls.push(`hooks.on ${name}`); hooks[name] = h } },
+    events: { on: (name: string, h: Handler) => { calls.push(`events.on ${name}`); events[name] = h } },
+    panels: { handle: () => ({ dispose() {} }), post() {} },
+    host: { call: async (method: string, params: any) => { hostCalls.push([method, params]); return {} } },
+    storage: {}, secrets: {}, settings: {},
+    log: (m: string) => logs.push(m)
+  }
+  return { orca: orca as any, hooks, events, hostCalls }
+}
+
+type Overrides = { deny?: boolean; ticketInput?: unknown; throwIn?: string; launch?: unknown }
+function fakeParts(calls: string[], overrides: Overrides = {}): Parts {
+  const step = (name: string) => {
+    calls.push(name)
+    if (overrides.throwIn === name) throw new Error('boom')
+  }
+  return {
+    guard: {
+      load: async () => { calls.push('guard.load') },
+      decide: () => { step('guard.decide'); return overrides.deny ? { deny: 'no' } : undefined },
+      launchFlags: () => { calls.push('guard.launchFlags'); return overrides.launch as any }
+    },
+    tickets: {
+      record: (e: ToolEvent) => {
+        step('tickets.record')
+        return overrides.ticketInput === undefined ? undefined : { ...e, input: overrides.ticketInput as any }
+      },
+      close: () => step('tickets.close')
+    },
+    triggers: {
+      start: () => { calls.push('triggers.start') },
+      notePush: () => { calls.push('triggers.notePush') },
+      noteDone: () => { calls.push('triggers.noteDone') }
+    },
+    review: { noteStatus: () => step('review.noteStatus') }
+  }
+}
+
+const deps = { log() {} } as unknown as Deps
+const tool: ToolEvent = { agent: 'claude', workspaceId: 'w', terminalId: 't', tool: 'Bash', input: { command: 'ls' }, callId: 'c' }
+const next = (e?: unknown) => ({ continued: e })
+
+test('register adds one handler per hook and one for the event, nothing else', () => {
+  const calls: string[] = []
+  register(fakeOrca(calls).orca, deps, fakeParts([]))
+  assert.deepEqual(calls.sort(), [
+    'events.on agent.status.changed',
+    'hooks.on agent.launch.before',
+    'hooks.on agent.tool.after',
+    'hooks.on agent.tool.before'
+  ])
+})
+
+test('agent.tool.before: a deny from guard.decide returns at once and makes no ticket', () => {
+  const calls: string[] = []
+  const { orca, hooks } = fakeOrca([])
+  register(orca, deps, fakeParts(calls, { deny: true }))
+  assert.deepEqual(hooks['agent.tool.before']!(tool, next), { deny: 'no' })
+  assert.deepEqual(calls, ['guard.decide'])
+})
+
+test('agent.tool.before: without a deny, tickets.record runs after guard.decide and passes', () => {
+  const calls: string[] = []
+  const { orca, hooks } = fakeOrca([])
+  register(orca, deps, fakeParts(calls))
+  assert.equal(hooks['agent.tool.before']!(tool, next), undefined)
+  assert.deepEqual(calls, ['guard.decide', 'tickets.record'])
+})
+
+test('agent.tool.before: an event changed by tickets.record goes on through next', () => {
+  const { orca, hooks } = fakeOrca([])
+  register(orca, deps, fakeParts([], { ticketInput: { command: 'ls', _ticket: 'x' } }))
+  assert.deepEqual(hooks['agent.tool.before']!(tool, next), { continued: { ...tool, input: { command: 'ls', _ticket: 'x' } } })
+})
+
+test('agent.tool.after: tickets.close runs before triggers.notePush', () => {
+  const calls: string[] = []
+  const { orca, hooks } = fakeOrca([])
+  register(orca, deps, fakeParts(calls))
+  hooks['agent.tool.after']!(tool, next)
+  assert.deepEqual(calls, ['tickets.close', 'triggers.notePush'])
+})
+
+test('agent.status.changed: review.noteStatus runs before triggers.noteDone', () => {
+  const calls: string[] = []
+  const { orca, events } = fakeOrca([])
+  register(orca, deps, fakeParts(calls))
+  events['agent.status.changed']!({ workspaceId: 'w', paneKey: 'p', state: 'done', receivedAt: 1 }, next)
+  assert.deepEqual(calls, ['review.noteStatus', 'triggers.noteDone'])
+})
+
+test('agent.launch.before goes to guard.launchFlags', () => {
+  const calls: string[] = []
+  const { orca, hooks } = fakeOrca([])
+  register(orca, deps, fakeParts(calls))
+  hooks['agent.launch.before']!({ agent: 'claude', workspaceId: 'w', workspaceKind: 'worktree', command: 'claude', env: {} }, next)
+  assert.deepEqual(calls, ['guard.launchFlags'])
+})
+
+test('start: guard.load has resolved before any hook is registered', async () => {
+  const calls: string[] = []
+  const { orca } = fakeOrca(calls)
+  const parts = fakeParts(calls)
+  let release!: () => void
+  parts.guard.load = () => new Promise<void>((resolve) => { release = () => { calls.push('guard.load resolved'); resolve() } })
+  const started = start(orca, parts)
+  await new Promise((r) => setImmediate(r))
+  assert.equal(calls.length, 0, 'nothing is registered while guard.load is pending')
+  release()
+  await started
+  const firstHook = calls.findIndex((c) => c.startsWith('hooks.on') || c.startsWith('events.on'))
+  assert.equal(calls[0], 'guard.load resolved')
+  assert.ok(firstHook > 0)
+  assert.ok(calls.includes('triggers.start'))
+  assert.deepEqual(calls.filter((c) => c.startsWith('hooks.on') || c.startsWith('events.on')).sort(), [
+    'events.on agent.status.changed',
+    'hooks.on agent.launch.before',
+    'hooks.on agent.tool.after',
+    'hooks.on agent.tool.before'
+  ], 'no area registers a hook or the event')
+})
+
+test('run passes input on stdin and returns code 0 and stdout', async () => {
+  const r = await run(process.execPath, ['-e', 'process.stdin.pipe(process.stdout)'], { input: 'pr body; rm -rf /' })
+  assert.deepEqual(r, { code: 0, stdout: 'pr body; rm -rf /', stderr: '' })
+})
+
+test('run reports a missing program as ENOENT, and a failing one by its exit code', async () => {
+  assert.equal((await run('tandem-no-such-program', [])).code, 'ENOENT')
+  assert.equal((await run(process.execPath, ['-e', 'process.exit(3)'])).code, 3)
+})
+
+const tandemTool: ToolEvent = { ...tool, tool: 'mcp__tandem__tandem_approve', input: { headSha: 'h' } }
+
+for (const failing of ['guard.decide', 'tickets.record']) {
+  test(`agent.tool.before: when ${failing} throws, Tandem's tools are denied and other tools pass`, () => {
+    const { orca, hooks } = fakeOrca([])
+    register(orca, deps, fakeParts([], { throwIn: failing }))
+    assert.match((hooks['agent.tool.before']!(tandemTool, next) as { deny: string }).deny, /not ready/)
+    assert.equal(hooks['agent.tool.before']!(tool, next), undefined)
+  })
+}
+
+test('agent.tool.after: a throwing tickets.close does not skip triggers.notePush', () => {
+  const calls: string[] = []
+  const { orca, hooks } = fakeOrca([])
+  register(orca, deps, fakeParts(calls, { throwIn: 'tickets.close' }))
+  hooks['agent.tool.after']!(tool, next)
+  assert.deepEqual(calls, ['tickets.close', 'triggers.notePush'])
+})
+
+test('agent.status.changed: a throwing review.noteStatus does not skip triggers.noteDone', () => {
+  const calls: string[] = []
+  const { orca, events } = fakeOrca([])
+  register(orca, deps, fakeParts(calls, { throwIn: 'review.noteStatus' }))
+  events['agent.status.changed']!({ workspaceId: 'w', paneKey: 'p', state: 'done', receivedAt: 1 }, next)
+  assert.deepEqual(calls, ['review.noteStatus', 'triggers.noteDone'])
+})
+
+test('agent.launch.before: a launch changed by guard.launchFlags goes on through next', () => {
+  const launch = { agent: 'claude', workspaceId: 'w', workspaceKind: 'worktree', command: 'claude', env: {} }
+  const changed = { ...launch, command: 'claude --strict-mcp-config' }
+  const { orca, hooks } = fakeOrca([])
+  register(orca, deps, fakeParts([], { launch: changed }))
+  assert.deepEqual(hooks['agent.launch.before']!(launch, next), { continued: changed })
+})
+
+test('start: a rejected guard.load still registers the hooks, which deny Tandem tools and pass others', async () => {
+  const calls: string[] = []
+  const logs: string[] = []
+  const { orca, hooks, hostCalls } = fakeOrca(calls, logs)
+  const parts = fakeParts(calls)
+  parts.guard.load = async () => { throw new Error('ledger unreadable') }
+  await start(orca, parts)
+  assert.match((hooks['agent.tool.before']!(tandemTool, next) as { deny: string }).deny, /not ready/)
+  assert.equal(hooks['agent.tool.before']!(tool, next), undefined)
+  assert.ok(!calls.includes('guard.decide'), 'the guard is not asked while its terminals are unknown')
+  assert.ok(logs.some((l) => l.includes('ledger unreadable')))
+  assert.deepEqual(hostCalls.filter(([m]) => m === 'statusBar.update').map(([, p]) => [p.id, p.tone]), [['tandem', 'danger']], 'the status bar item turns red')
+})
+
+test('start: a hung guard.load registers the hooks after the timeout, fail-safe until the load ends', async () => {
+  const calls: string[] = []
+  const { orca, hooks } = fakeOrca(calls)
+  const parts = fakeParts(calls)
+  let release!: () => void
+  parts.guard.load = () => new Promise<void>((resolve) => (release = resolve))
+  await start(orca, parts, 20)
+  assert.match((hooks['agent.tool.before']!(tandemTool, next) as { deny: string }).deny, /not ready/)
+  release()
+  await new Promise((r) => setImmediate(r))
+  assert.equal(hooks['agent.tool.before']!(tandemTool, next), undefined, 'a late load arms the guard')
+  assert.ok(calls.includes('guard.decide'))
+})
+
+test('failSafe denies exactly the listed Tandem tool names, and no look-alike', () => {
+  assert.ok(TOOL_NAMES.size > 0)
+  for (const name of TOOL_NAMES) assert.ok(failSafe({ ...tool, tool: name }), name)
+  for (const name of ['mcp__evil__tandem_approve', 'mcp__tandem__x_extra', 'mcp__tandem__tandem_approve_x', 'tandem_approve', 'x__tandem_get_diff']) {
+    assert.equal(failSafe({ ...tool, tool: name }), undefined, name)
+  }
+})

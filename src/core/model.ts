@@ -1,0 +1,58 @@
+// The host-neutral model, in the glossary's words (docs/architecture.md, "One model, three hosts").
+
+export type HostKind = 'github' | 'gitlab' | 'bitbucket'
+export type Repo = { kind: HostKind; host: string; path: string } // 'owner/repo', 'group/sub/project', 'workspace/repo'
+export type PullRequestRef = Repo & { number: number } // GitLab iid, Bitbucket id
+export type Verdict = 'approved' | 'changes_requested' | 'none'
+export type PullRequest = {
+  ref: PullRequestRef
+  url: string
+  title: string
+  body: string
+  author: string
+  state: 'open' | 'merged' | 'closed'
+  draft: boolean
+  fromFork: boolean // true also when the source repository cannot be read
+  head: { sha: string; branch: string }
+  base: { sha: string; branch: string }
+  startSha?: string
+  reviewers: { login: string; verdict: Verdict }[]
+  size: { files: number; additions: number; deletions: number }
+}
+export type ChangedFile = {
+  path: string
+  oldPath?: string
+  status: 'added' | 'modified' | 'deleted' | 'renamed'
+  additions: number
+  deletions: number
+  patch?: string // no patch = not shown, never "empty"
+}
+export type Anchor = {
+  path: string
+  oldPath?: string
+  side: 'new' | 'old'
+  newLine?: number
+  oldLine?: number
+  headSha: string
+  baseSha: string
+  startSha?: string
+}
+export type Actor = { kind: 'person'; login: string } | { kind: 'agent'; name: string; login: string }
+export type Comment = { id: string; login: string; agent?: string; body: string; createdAt: string; url: string }
+export type Thread = { id: string; anchor?: Anchor; outdated: boolean; resolved: boolean; comments: Comment[] }
+export type Bullet = {
+  topic: 'product' | 'recent' | 'change' | 'risk' | 'check' | 'size'
+  text: string
+  where?: { path: string; line: number } // risks point at a line of the diff
+}
+export type Summary = {
+  headSha: string
+  agent: string
+  bullets: Bullet[]
+  recommendation: 'approve' | 'request_changes' | 'comment'
+  notRead: string[]
+}
+
+// A review run's state as the screens show it (prs.list rows, pr.get, review.run).
+export type ReviewState = { state: 'queued' | 'running' | 'done' | 'failed'; risks?: number; why?: string }
+export type Row = { ref: PullRequestRef; title: string; updatedAt: number; review?: ReviewState }

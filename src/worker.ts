@@ -1,0 +1,94 @@
+// Tandem's worker. It fills Deps from Orca, awaits guard.load() (the stored review terminals), then
+// registers the hooks and every area. No later task edits this file (docs/architecture.md, task 1).
+import { execFile } from 'node:child_process'
+import type { OrcaWorkerApi } from 'orca/worker'
+import type { Deps, Json, Run } from './core/deps.ts'
+import * as auth from './handlers/auth.ts'
+import * as comments from './handlers/comments.ts'
+import * as pulls from './handlers/pulls.ts'
+import * as review from './handlers/review.ts'
+import * as tools from './handlers/tools.ts'
+import * as verdicts from './handlers/verdicts.ts'
+import * as hooks from './hooks.ts'
+
+// No shell, ever: text from a pull request goes only to stdin.
+export const run: Run = (cmd, args, options = {}) =>
+  new Promise((resolve) => {
+    const child = execFile(
+      cmd,
+      args,
+      { cwd: options.cwd, timeout: options.timeoutMs ?? 30_000, windowsHide: true, maxBuffer: 32 * 1024 * 1024, encoding: 'utf8' },
+      (error, stdout, stderr) =>
+        resolve({ code: error ? (error.code ?? null) : 0, stdout, stderr })
+    )
+    child.stdin?.on('error', () => {}) // a program that exits without reading stdin is not an error here
+    child.stdin?.end(options.input ?? '')
+  })
+
+export function makeDeps(orca: OrcaWorkerApi): Deps {
+  const call = orca.host.call.bind(orca.host)
+  return {
+    now: Date.now,
+    log: (message) => orca.log(message),
+    storage: {
+      get: (key) => orca.storage.get(key) as Promise<Json | null>,
+      set: (key, value) => orca.storage.set(key, value),
+      delete: (key) => orca.storage.delete(key),
+      keys: () => orca.storage.keys()
+    },
+    secrets: {
+      get: (key) => orca.secrets.get(key),
+      set: (key, value) => orca.secrets.set(key, value),
+      delete: (key) => orca.secrets.delete(key),
+      protection: async () => (await call('secrets.protection')).status
+    },
+    settings: { get: (key) => orca.settings.get(key) as Promise<Json | undefined> },
+    run,
+    fetch: (input, init) => fetch(input, init),
+    workspaces: async () => (await call('workspace.list')).workspaces,
+    terminals: async (workspaceId) => (await call('terminal.list', { workspaceId })).terminals,
+    launchAgent: (params) => call('agent.launch', params),
+    openEditor: async (params) => {
+      await call('editor.open', params)
+    },
+    setStatus: async (params) => {
+      await call('statusBar.update', { id: 'tandem', ...params })
+    },
+    post: (event, payload) => orca.panels.post(event as never, payload as never)
+  }
+}
+
+const areas = [auth, pulls, comments, tools, verdicts, review]
+
+// Orca waits for activate before it delivers the hook that started the worker (probed with `orca plugin
+// dev hook` at 1.5 s and 3 s; a live agent's hook is proved by task 9), so the hooks below see the loaded
+// review terminals. A load that fails or hangs must not leave Tandem
+// with no hooks at all: they register anyway and run in hooks.failSafe until the load ends.
+export const LOAD_TIMEOUT_MS = 2000
+
+export async function start(orca: OrcaWorkerApi, parts: hooks.Parts = hooks.parts, loadTimeoutMs = LOAD_TIMEOUT_MS): Promise<void> {
+  const deps = makeDeps(orca)
+  let ready = false
+  const loading = Promise.resolve()
+    .then(() => parts.guard.load(deps))
+    .then(
+      () => {
+        ready = true // a late load still arms the guard
+      },
+      (error) => {
+        deps.log(`guard.load failed: ${String(error)}`)
+        deps.setStatus({ text: 'Tandem: guard failed', tone: 'danger', tooltip: "Tandem's tools are off until Orca restarts it" }).catch(() => {})
+      }
+    )
+  let timer: ReturnType<typeof setTimeout> | undefined
+  await Promise.race([loading, new Promise((resolve) => (timer = setTimeout(resolve, loadTimeoutMs)))])
+  clearTimeout(timer)
+  if (!ready) deps.log('guard.load did not finish: hooks run fail-safe until it does')
+  hooks.register(orca, deps, parts, () => ready)
+  for (const area of areas) area.register(orca, deps)
+  parts.triggers.start(deps)
+}
+
+export default function activate(orca: OrcaWorkerApi): Promise<void> {
+  return start(orca)
+}
