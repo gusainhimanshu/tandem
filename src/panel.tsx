@@ -336,7 +336,7 @@ function Hosts() {
               icon={signedIn(h) ? 'check' : 'warning'}
               title={h.host}
               description={
-                !signedIn(h) ? 'Not signed in. Press to fill the Connect form.'
+                !signedIn(h) ? 'Not signed in. Press to connect.'
                 : h.source === 'cli' ? `Signed in with ${KIND[h.kind].cli} as ${h.login}`
                 : `Signed in with a token as ${h.login}`
               }

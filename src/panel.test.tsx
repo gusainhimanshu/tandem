@@ -197,7 +197,7 @@ test('Forget token asks first, then calls auth.clearToken for that host and noth
   await panel.press({ role: 'button', text: 'Forget' })
   assert.deepEqual(calls.slice(before), [{ name: 'auth.clearToken', input: { host: 'github.com' } }])
   const tree = JSON.stringify(panel.tree())
-  assert.ok(tree.includes('Not signed in. Press to fill the Connect form.') && !tree.includes('Signed in with a token'))
+  assert.ok(tree.includes('Not signed in. Press to connect.') && !tree.includes('Signed in with a token'))
 })
 
 // Tab follows the drawn order of focusable controls: Orca's components set no tabindex of their own.
