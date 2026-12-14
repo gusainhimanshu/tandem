@@ -195,6 +195,18 @@ test('start: a rejected guard.load still registers the hooks, which deny Tandem 
   assert.deepEqual(hostCalls.filter(([m]) => m === 'statusBar.update').map(([, p]) => [p.id, p.tone]), [['tandem', 'danger']], 'the status bar item turns red')
 })
 
+test('the status bar shows the most severe part: the tools coming up do not hide a failed guard', async () => {
+  const { orca, hostCalls } = fakeOrca([])
+  orca.storage.get = async () => null // no tripwire stored
+  const parts = fakeParts([])
+  parts.guard.load = async () => { throw new Error('ledger unreadable') }
+  await start(orca, parts)
+  const statuses = () => hostCalls.filter(([m]) => m === 'statusBar.update').map(([, p]) => p.text)
+  for (let i = 0; i < 100 && statuses().length < 2; i++) await new Promise((r) => setTimeout(r, 20)) // the listener's first state
+  assert.ok(statuses().length >= 2, 'the tools part reported')
+  assert.equal(statuses().at(-1), 'Tandem: guard failed')
+})
+
 test('start: a hung guard.load registers the hooks after the timeout, fail-safe until the load ends', async () => {
   const calls: string[] = []
   const { orca, hooks } = fakeOrca(calls)

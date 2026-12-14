@@ -26,7 +26,7 @@ flowchart LR
 
 | Part | What it is | What it does |
 |---|---|---|
-| **Worker** | `src/worker.ts`, one Node process, kept running by a status bar item | Everything that matters: host calls, credentials, the approval rule, review runs, timers, the agent endpoint. The only part that talks to a host or posts anything. |
+| **Worker** | `src/worker.ts`, one Node process, kept running by a status bar item. Each part (the guard, the agent tools) reports its own status, and `makeDeps` shows the most severe one (danger, then warning, else a neutral "Tandem"), so no part hides another's alarm | Everything that matters: host calls, credentials, the approval rule, review runs, timers, the agent endpoint. The only part that talks to a host or posts anything. |
 | **Sidebar panel** | `src/panel.tsx`, components panel (Orca's own controls) | Lists pull requests, shows each host's sign-in state, takes a token, holds the per-repository switch. |
 | **Review tab** | `editor/review.html` + `review.ts` + `review.css`, a custom editor for `*.tandem-review` | Risks and checks at the top, changed files, diff, line comments, approve / ask for changes, the one-off button. |
 | **Agent tools** | An MCP server inside the worker at `http://127.0.0.1:47811/mcp` | Lets agents read the pull request, comment, recommend, submit a review and (when allowed) approve. |

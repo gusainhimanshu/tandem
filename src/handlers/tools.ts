@@ -104,15 +104,16 @@ export async function register(orca: OrcaWorkerApi, deps: Deps, port = PORT): Pr
   const show = () => {
     const off = toolsOff().toolsOff
     deps
-      .setStatus(
-        off === 'tripwire'
+      .setStatus({
+        part: 'tools',
+        ...(off === 'tripwire'
           ? { text: 'Tandem: agent tools off', tone: 'danger', tooltip: 'A call came with no Orca announcement. See the Tandem panel.' }
           : off === 'port'
             ? state.port === 'EADDRINUSE'
               ? { text: 'Tandem: port taken', tone: 'danger', tooltip: 'Another program holds port 47811. Do not use agents with Tandem until it is gone.' }
               : { text: 'Tandem: agent tools off', tone: 'danger', tooltip: `Tandem could not listen on 127.0.0.1:47811 (${state.port}). It tries again every minute.` }
-            : { text: 'Tandem', tone: 'neutral', tooltip: 'Tandem: pull request reviews with agents' }
-      )
+            : { tone: 'neutral' as const })
+      })
       .catch(() => {})
     deps.post('prs.changed', null)
   }
