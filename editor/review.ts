@@ -179,6 +179,7 @@ export type Brief = {
   risks: Bullet[]
   checks: Bullet[]
   others: Bullet[]
+  moreRisks: number // risky parts the agent found and did not list; 0 when it gave no such count
   problem: string | null // why it is not a valid summary (src/core/summary.ts), or null: the green line needs null
 }
 export function readSummary(raw: unknown): Brief | undefined {
@@ -198,7 +199,8 @@ export function readSummary(raw: unknown): Brief | undefined {
   const risks = bullets.filter((b) => b.topic === 'risk')
   const checks = bullets.filter((b) => b.topic === 'check')
   const others = bullets.filter((b) => b.topic !== 'risk' && b.topic !== 'check').slice(0, Math.max(0, 7 - checks.length))
-  return { headSha: str('headSha'), agent: str('agent'), recommendation, notRead, risks, checks, others, problem: summaryProblem(raw) }
+  const moreRisks = Number.isSafeInteger(o.moreRisks) && (o.moreRisks as number) > 0 ? (o.moreRisks as number) : 0
+  return { headSha: str('headSha'), agent: str('agent'), recommendation, notRead, risks, checks, others, moreRisks, problem: summaryProblem(raw) }
 }
 const RISKS_SHOWN = 5 // more open behind "N more risky parts"
 
@@ -250,7 +252,7 @@ function briefBlock(
   if (summary.problem) append(out, [h('p', { class: 'notice', role: 'note' }, `Part of the AI summary could not be read: ${summary.problem}. The rest is shown.`)])
   if (!fresh) append(out, [h('p', { class: 'notice', role: 'note' }, summary.headSha ? `This summary is for ${short(summary.headSha)}, not this head (${short(head)}). Its line links are off.` : 'This summary does not say which head it is for. Its line links are off.')])
 
-  const { risks, checks } = summary
+  const { risks, checks, moreRisks } = summary
   const checkList = checks.length
     ? h('fieldset', { class: 'checks' },
         h('legend', {}, 'Check before you approve'),
@@ -275,11 +277,14 @@ function briefBlock(
       } }, `${rest} more risky ${rest === 1 ? 'part' : 'parts'}`)
     : null
   // The green line claims an agent read this head and found nothing. It is drawn in one case only: a summary that is
-  // valid as a whole (problem is null), for the head on screen, with zero risks. Every other summary gets another line.
-  const nothingRisky = summary.problem === null && fresh && risks.length === 0
-  const field = risks.length
+  // valid as a whole (problem is null), for the head on screen, with zero risks listed and zero more. Every other
+  // summary gets another line. The heading counts the listed risks and the ones left as line comments.
+  const nothingRisky = summary.problem === null && fresh && risks.length === 0 && moreRisks === 0
+  const parts = (n: number) => `${n} risky ${n === 1 ? 'part' : 'parts'}`
+  const unlisted = moreRisks ? h('p', { class: 'unlisted' }, icon('risk'), `${risks.length ? `and ${moreRisks} more` : moreRisks} risky ${moreRisks === 1 ? 'part' : 'parts'} in the line comments`) : null
+  const field = risks.length || moreRisks
     ? h('section', { class: 'field', 'aria-labelledby': 'risk-h' },
-        h('h2', { id: 'risk-h' }, icon('risk'), `${risks.length} risky ${risks.length === 1 ? 'part' : 'parts'}`), list, more, checkList)
+        h('h2', { id: 'risk-h' }, icon('risk'), parts(risks.length + moreRisks)), risks.length ? list : null, more, unlisted, checkList)
     : nothingRisky
       ? h('section', { class: 'clear-box', 'aria-label': 'Risks' }, h('p', { class: 'clear' }, icon('check'), 'Nothing risky found'), checkList)
     : summary.problem !== null
@@ -289,7 +294,7 @@ function briefBlock(
     of(t).map((b) => h('div', {}, h('dt', {}, label), h('dd', { class: 'text' }, b.text))))
   const notRead = summary.notRead.length ? h('div', {}, h('dt', {}, 'Not read by the agent'), h('dd', { class: 'mono text' }, summary.notRead.join('\n'))) : null
   const context = facts.length || notRead ? h('aside', { class: 'context', 'aria-labelledby': 'ctx-h' }, h('h2', { id: 'ctx-h' }, 'Context'), h('dl', {}, ...facts, notRead)) : null
-  append(out, [h('div', { class: risks.length ? 'grid' : 'grid quiet' }, field, context), run])
+  append(out, [h('div', { class: risks.length || moreRisks ? 'grid' : 'grid quiet' }, field, context), run])
   return out
 }
 

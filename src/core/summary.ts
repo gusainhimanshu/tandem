@@ -8,13 +8,14 @@ import type { Bullet, Summary } from './model.ts'
 export const TOPIC_MAX: Record<Bullet['topic'], number> = { product: 1, recent: 1, change: 1, size: 1, risk: 3, check: 3 }
 export const RECOMMENDATIONS: readonly Summary['recommendation'][] = ['approve', 'request_changes', 'comment']
 // Counts are items, lengths are characters (UTF-16 units). Small enough that a summary fits in one host comment.
-export const LIMITS = { bullets: 7, text: 500, path: 300, notRead: 50, agent: 64, headSha: 64 } as const
+export const LIMITS = { bullets: 7, text: 500, path: 300, notRead: 50, agent: 64, headSha: 64, moreRisks: 99 } as const
 
 // A check says why a value is not valid, in words an agent can act on, or null when it is valid.
 type Check = (v: unknown, at: string) => string | null
 const text = (max: number): Check => (v, at) =>
   typeof v !== 'string' ? `${at} is not a string` : v === '' ? `${at} is empty` : v.length > max ? `${at} is longer than ${max} characters` : null
 const oneOf = (allowed: readonly string[]): Check => (v, at) => (typeof v === 'string' && allowed.includes(v) ? null : `${at} is not one of: ${allowed.join(', ')}`)
+const count = (max: number): Check => (v, at) => (Number.isSafeInteger(v) && (v as number) >= 0 && (v as number) <= max ? null : `${at} is not a whole number from 0 to ${max}`)
 const lineNumber: Check = (v, at) => (Number.isSafeInteger(v) && (v as number) >= 1 ? null : `${at} is not a line number`)
 const list = (max: number, item: Check): Check => (v, at) => {
   if (!Array.isArray(v)) return `${at} is not a list`
@@ -52,6 +53,7 @@ const shape = object({
   bullets: list(LIMITS.bullets, bullet),
   recommendation: oneOf(RECOMMENDATIONS),
   notRead: list(LIMITS.notRead, text(LIMITS.path)),
+  moreRisks: count(LIMITS.moreRisks), // required: the cap on listed risks must never drop one without a trace
 })
 
 // Why raw is not a valid Summary, or null when it is one. The first reason found, naming the field.

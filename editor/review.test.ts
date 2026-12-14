@@ -729,6 +729,7 @@ const summary = (over: Record<string, unknown> = {}) => ({
   agent: 'Claude Code',
   recommendation: 'request_changes',
   notRead: [],
+  moreRisks: 0,
   bullets: [
     B('product', 'Kettle is a recipe-sharing web app.'),
     B('recent', 'Sessions moved to cookies (#198).'),
@@ -1087,6 +1088,7 @@ const WRONG: Record<string, (old: unknown) => unknown> = {
   zero: () => 0,
   'a negative number': () => -1,
   'a fraction': () => 1.5,
+  'a hundred': () => 100,
   'a huge number': () => 1e308,
   true: () => true,
   'a string': () => 'x',
@@ -1103,7 +1105,8 @@ const STILL_VALID = new Set([
   'headSha: a string', // valid, but for another head: no green line either
   'agent: a string', 'bullets.*.text: a string', 'notRead.*: a string', 'bullets.*.where.path: a string',
   'notRead: an array', 'notRead: an empty array', 'bullets: an empty array', 'notRead.*: missing', 'bullets.*: missing',
-  'bullets.*.where: missing', 'bullets.*.where.line: a number',
+  'bullets.*.where: missing', 'bullets.*.where.line: a number', 'bullets.*.where.line: a hundred',
+  'moreRisks: zero', 'moreRisks: a number', // 5 more risky parts: valid, and no green line
 ])
 type Path = (string | number)[]
 const places = (v: unknown, at: Path = []): Path[] =>
@@ -1130,7 +1133,7 @@ function* wrongSummaries(base: Record<string, unknown>): Generator<{ name: strin
   for (const [what, make] of Object.entries(WRONG)) yield { name: `the summary itself: ${what}`, s: make(base), stillValid: false }
 }
 const noRisk = () => summary({ notRead: ['docs/big.md'], bullets: summary().bullets.filter((b) => b.topic !== 'risk') })
-const SWEPT = 908 // wrong summaries the sweep draws; a change to the fixtures or to WRONG changes it
+const SWEPT = 994 // wrong summaries the sweep draws; a change to the fixtures or to WRONG changes it
 const green = (t: { root: FNode }) => texts(t.root).includes('Nothing risky found') || byClass(t.root, 'clear').length > 0
 
 test('the sweep: no wrong value in any field of a summary ever draws the green line', async () => {
@@ -1144,8 +1147,8 @@ test('the sweep: no wrong value in any field of a summary ever draws the green l
       const t = await open({ 'pr.get': get({ summary: s }) })
       assert.equal(summaryProblem(s) === null, stillValid, `${label}, ${name}: ${summaryProblem(s) ?? 'taken as valid'}`)
       if (stillValid) {
-        // Still a valid summary, so the strict rule is not "never": it draws the line exactly when it is for this head and no risk is left.
-        assert.equal(green(t), (s as { headSha: unknown }).headSha === H && readSummary(s)!.risks.length === 0, `${label}, ${name}`)
+        // Still a valid summary, so the strict rule is not "never": it draws the line exactly when it is for this head, no risk is left and none is unlisted.
+        assert.equal(green(t), (s as { headSha: unknown }).headSha === H && readSummary(s)!.risks.length === 0 && (s as { moreRisks: unknown }).moreRisks === 0, `${label}, ${name}`)
         continue
       }
       swept++
@@ -1154,6 +1157,45 @@ test('the sweep: no wrong value in any field of a summary ever draws the green l
       if (s !== null && !byClass(t.root, 'field').length) assert.equal(byClass(t.root, 'unread').length, 1, `${label}, ${name}: the warning is drawn`)
     }
   }
+  for (const what of ['missing', 'a negative number', 'a fraction', 'a string', 'a hundred'])
+    assert.ok([...wrongSummaries(noRisk())].some((w) => w.name === `moreRisks: ${what}` && !w.stillValid), `moreRisks ${what} is swept as wrong`)
   assert.deepEqual(drew, [], 'these drew the green line')
   assert.equal(swept, SWEPT)
+})
+
+test('moreRisks: risky parts the agent did not list are counted and said in the warning tone, and never leave a green line', async () => {
+  // Three listed and two more: the heading counts five, the line says where the other two are, the checks are as they were.
+  const three = [B('risk', 'One', { path: 'server/app.ts', line: 15 }), B('risk', 'Two'), B('risk', 'Three'), B('check', 'A'), B('check', 'B')]
+  let t = await open({ 'pr.get': get({ summary: summary({ bullets: three, moreRisks: 2 }) }) })
+  let field = byClass(t.root, 'field')[0]!
+  assert.equal(byTag(field, 'h2')[0]!.textContent, '5 risky parts')
+  assert.equal(byTag(byClass(field, 'risks')[0]!, 'li').length, 3)
+  assert.equal(byClass(field, 'unlisted')[0]!.textContent, 'and 2 more risky parts in the line comments')
+  assert.equal(byClass(t.root, 'left')[0]!.textContent, '2 checks left')
+  assert.ok(!green(t))
+  assert.equal(byClass(t.root, 'unread').length, 0, 'a valid summary: no "could not be read"')
+
+  // None listed and one more: still the risk block, never the green line.
+  t = await open({ 'pr.get': get({ summary: summary({ bullets: [B('change', 'Fixes a typo.'), B('check', 'A')], moreRisks: 1 }) }) })
+  field = byClass(t.root, 'field')[0]!
+  assert.equal(byTag(field, 'h2')[0]!.textContent, '1 risky part')
+  assert.equal(byClass(field, 'unlisted')[0]!.textContent, '1 risky part in the line comments')
+  assert.equal(byClass(field, 'risks').length, 0)
+  assert.equal(byClass(t.root, 'left')[0]!.textContent, '1 check left')
+  assert.ok(!green(t))
+
+  // Zero more: the block is as before, with no such line.
+  t = await open({ 'pr.get': get({ summary: summary({ bullets: three }) }) })
+  assert.equal(byTag(byClass(t.root, 'field')[0]!, 'h2')[0]!.textContent, '3 risky parts')
+  assert.equal(byClass(t.root, 'unlisted').length, 0)
+
+  // Not a count the definition allows: no green line, the warning instead.
+  for (const bad of [undefined, -1, 0.5, '0', 100, null]) {
+    const s: Record<string, unknown> = summary({ bullets: [B('size', '1 file.')], moreRisks: bad })
+    if (bad === undefined) delete s.moreRisks
+    t = await open({ 'pr.get': get({ summary: s }) })
+    assert.ok(!green(t), `moreRisks ${bad}`)
+    assert.ok(texts(t.root).some((x) => x.startsWith('Part of the AI summary could not be read: moreRisks ')), `moreRisks ${bad}: named`)
+    assert.equal(byClass(t.root, bad === 100 ? 'unlisted' : 'unread').length, 1, `moreRisks ${bad}: said in the warning tone`)
+  }
 })

@@ -90,6 +90,8 @@ button.where { text-decoration: underline; text-underline-offset: 3px; }
 .clear .ico { color: var(--add-ink); width: 18px; height: 18px; }
 .unread { display: flex; gap: 8px; align-items: center; font-size: 15px; font-weight: 600; color: var(--risk); }
 .unread .ico { width: 18px; height: 18px; }
+.unlisted { display: flex; gap: 8px; align-items: center; margin-top: 12px; font-weight: 600; color: var(--risk); }
+.unlisted .ico { width: 18px; height: 18px; flex: none; }
 .clear-box .checks { border-top-color: var(--orca-border); margin-top: 12px; padding-top: 10px; }
 .clear-box .check input { accent-color: var(--orca-primary); }
 .context { border: 1px solid var(--orca-border); border-radius: calc(var(--r) * 1.6); padding: 14px 16px; display: grid; gap: 12px; align-content: start; min-width: 0; }

@@ -7,6 +7,7 @@ const valid = () => ({
   agent: 'claude',
   recommendation: 'comment',
   notRead: ['docs/big.md'],
+  moreRisks: 0,
   bullets: [
     { topic: 'product', text: 'A recipe app.' },
     { topic: 'recent', text: 'Sessions moved to cookies.' },
@@ -43,6 +44,9 @@ test('each limit holds at its edge: the value at the limit is valid, one past it
     assert.equal(why((s) => set(s, max)), null, `${name} at ${max}`)
     assert.ok(why((s) => set(s, max + 1))?.startsWith(`${name} `), `${name} past ${max}: ${why((s) => set(s, max + 1))}`)
   }
+  assert.equal(why((s) => (s.moreRisks = LIMITS.moreRisks)), null, 'moreRisks at 99')
+  for (const bad of [LIMITS.moreRisks + 1, -1, 0.5, '0', null, NaN]) assert.equal(why((s) => (s.moreRisks = bad)), 'moreRisks is not a whole number from 0 to 99', String(bad))
+  assert.equal(why((s) => delete s.moreRisks), 'moreRisks is missing')
   assert.equal(valid().bullets.length, LIMITS.bullets)
   assert.equal(why((s) => s.bullets.push({ topic: 'check', text: 'One more.' })), `bullets has more than ${LIMITS.bullets} items`)
   for (const [topic, max] of Object.entries(TOPIC_MAX)) {
