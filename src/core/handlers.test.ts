@@ -216,3 +216,65 @@ test('comment.post comments as the person, and needs a line', async () => {
   assert.equal(out.agent, undefined)
   await assert.rejects(comments.post({ ref, anchor: null, body: 'x' }), /needs its line/)
 })
+
+test('review.open refuses, and writes nothing, when the repository tracks anything under .tandem', async (t) => {
+  const dir = gitRepo()
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  mkdirSync(join(dir, '.tandem'))
+  writeFileSync(join(dir, '.tandem', pointerName(ref)), 'shipped by the repository')
+  execFileSync('git', ['-C', dir, 'add', '.tandem'])
+  execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'ship .tandem'])
+  const exclude = readFileSync(join(dir, '.git', 'info', 'exclude'))
+  const { deps, opened } = fakeDeps([ws(dir)])
+  await assert.rejects(createPulls(deps, async () => fakeAdapter()).open({ ref }), /tracks files under \.tandem/)
+  assert.equal(readFileSync(join(dir, '.tandem', pointerName(ref)), 'utf8'), 'shipped by the repository')
+  assert.deepEqual(readFileSync(join(dir, '.git', 'info', 'exclude')), exclude)
+  assert.equal(execFileSync('git', ['-C', dir, 'status', '--porcelain'], { encoding: 'utf8' }), '')
+  assert.deepEqual(opened, [])
+})
+
+test('review.open appends to info/exclude, keeping bytes it cannot read as text', async (t) => {
+  const dir = gitRepo()
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const exclude = join(dir, '.git', 'info', 'exclude')
+  const latin1 = Buffer.from('# caf\xe9\n*.log', 'latin1') // not UTF-8, and no newline at the end
+  writeFileSync(exclude, latin1)
+  await createPulls(fakeDeps([ws(dir)]).deps, async () => fakeAdapter()).open({ ref })
+  assert.deepEqual(readFileSync(exclude), Buffer.concat([latin1, Buffer.from('\n/.tandem/\n')]))
+})
+
+test('review.open refuses a linked info/exclude and writes nothing where it points', async (t) => {
+  const dir = gitRepo()
+  const elsewhere = mkdtempSync(join(tmpdir(), 'tandem-elsewhere-'))
+  t.after(() => [dir, elsewhere].forEach((d) => rmSync(d, { recursive: true, force: true })))
+  const exclude = join(dir, '.git', 'info', 'exclude')
+  const target = join(elsewhere, 'exclude')
+  writeFileSync(target, 'theirs\n')
+  rmSync(exclude)
+  try {
+    symlinkSync(target, exclude, 'file')
+  } catch {
+    return t.skip('cannot make a file link here')
+  }
+  await assert.rejects(createPulls(fakeDeps([ws(dir)]).deps, async () => fakeAdapter()).open({ ref }), /info\/exclude .* not a plain file/)
+  assert.equal(readFileSync(target, 'utf8'), 'theirs\n')
+  assert.equal(existsSync(join(dir, '.tandem')), false)
+})
+
+test('review.open in a linked worktree (as Orca makes them) keeps both worktrees clean; the exclude goes to the common .git', async (t) => {
+  const main = gitRepo()
+  const linked = join(mkdtempSync(join(tmpdir(), 'tandem-linked-')), 'wt')
+  t.after(() => [main, join(linked, '..')].forEach((d) => rmSync(d, { recursive: true, force: true })))
+  execFileSync('git', ['-C', main, 'worktree', 'add', '-q', '-b', 'b', linked])
+  const { deps, opened } = fakeDeps([{ ...ws(linked, 'linked'), kind: 'worktree', hostId: 'local' }])
+  await createPulls(deps, async () => fakeAdapter()).open({ ref })
+  assert.deepEqual(opened, [{ workspaceId: 'linked', path: `.tandem/${pointerName(ref)}` }])
+  assert.ok(existsSync(join(linked, '.tandem', pointerName(ref))))
+  assert.equal(existsSync(join(main, '.tandem')), false)
+  assert.ok(readFileSync(join(main, '.git', 'info', 'exclude'), 'utf8').split('\n').includes('/.tandem/'))
+  for (const dir of [linked, main]) {
+    assert.equal(execFileSync('git', ['-C', dir, 'status', '--porcelain', '--untracked-files=all'], { encoding: 'utf8' }), '', dir)
+  }
+  execFileSync('git', ['-C', linked, 'add', '-A'])
+  assert.equal(execFileSync('git', ['-C', linked, 'diff', '--cached', '--name-only'], { encoding: 'utf8' }), '')
+})

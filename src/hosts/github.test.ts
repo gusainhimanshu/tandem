@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { Anchor } from '../core/model.ts'
-import { github, REVIEW_PAGES, THREAD_PAGES } from './github.ts'
+import { github, THREAD_PAGES } from './github.ts'
 import type { Request, Transport } from './transport.ts'
 
 const H = '1111111111111111111111111111111111111111'
@@ -48,7 +48,7 @@ test('fromFork: a head repository that is missing or has no id counts as a fork'
     [{ sha: H, repo: {} }, { sha: B, repo: {} }, true]
   ]
   for (const [head, base, fromFork] of cases) {
-    const adapter = github(fake((r) => (r.path.endsWith('/reviews?per_page=100') ? [] : pull(head, base))).transport)
+    const adapter = github(fake((r) => (r.path === '/graphql' ? { data: { repository: { pullRequest: { latestOpinionatedReviews: { nodes: [] } } } } } : pull(head, base))).transport)
     assert.equal((await adapter.pullRequest(ref)).fromFork, fromFork, JSON.stringify(head))
   }
 })
@@ -132,48 +132,36 @@ test('threads: cut inside the line threads, the count is unknown (null), and the
   assert.equal(more, null)
 })
 
-// A pull request with `pages` pages of reviews, oldest first, as GitHub lists them. `extra` adds reviews by page.
-function manyReviews(pages: number, extra: Record<number, unknown[]> = {}): { transport: Transport; sent: Request[] } {
-  const sent: Request[] = []
-  const base = 'https://api.github.com/repos/fixture-owner/fixture-repo/pulls/7/reviews?per_page=100'
-  return {
-    sent,
-    transport: async (request) => {
-      sent.push(request)
-      if (!request.path.includes('/reviews')) return { status: 200, headers: {}, body: JSON.stringify(pull({ sha: H, repo: { id: 5 } }, { sha: B, repo: { id: 5 } })) }
-      const page = Number(/[?&]page=(\d+)/.exec(request.path)?.[1] ?? 1)
-      const filler = Array.from({ length: 100 - (extra[page]?.length ?? 0) }, (_, i) => ({ id: page * 1000 + i, user: { login: `r${page}-${i}` }, state: 'COMMENTED' }))
-      const links = page < pages ? `<${base}&page=${page + 1}>; rel="next", <${base}&page=${pages}>; rel="last"` : ''
-      return { status: 200, headers: (links ? { link: links } : {}) as Record<string, string>, body: JSON.stringify([...filler, ...(extra[page] ?? [])]) }
-    }
-  }
-}
-const reviewPages = (sent: Request[]) => sent.filter((r) => r.path.includes('/reviews')).map((r) => Number(/[?&]page=(\d+)/.exec(r.path)?.[1] ?? 1))
-
-test(`pullRequest: at most ${REVIEW_PAGES} pages of reviews; under and at the bound all are read`, async () => {
-  for (const pages of [REVIEW_PAGES - 1, REVIEW_PAGES]) {
-    const { transport, sent } = manyReviews(pages)
-    const pr = await github(transport).pullRequest(ref)
-    assert.deepEqual(reviewPages(sent), Array.from({ length: pages }, (_, i) => i + 1))
-    assert.equal(pr.olderReviewsNotRead, undefined)
-  }
-})
-
-test('pullRequest: over the bound, the first page and the newest pages are read, and the gap is flagged', async () => {
-  const { transport, sent } = manyReviews(16) // octocat/Hello-World#1 has 16 pages of reviews
-  const pr = await github(transport).pullRequest(ref)
-  assert.deepEqual(reviewPages(sent), [1, ...Array.from({ length: REVIEW_PAGES - 1 }, (_, i) => 16 - REVIEW_PAGES + 2 + i)])
-  assert.equal(pr.olderReviewsNotRead, true)
-})
-
-test("pullRequest: a reviewer's latest verdict wins when an older page was cut", async () => {
+// The reviewer's case on pull request 8: 8 pages of reviews, oldest first. Page 1 has bob APPROVED; page 3
+// has bob and carol CHANGES_REQUESTED; page 8 has them COMMENTED. GitHub's latestOpinionatedReviews gives
+// each reviewer's latest APPROVED or CHANGES_REQUESTED review whatever the paging.
+test("pullRequest: each reviewer's latest verdict, however many reviews come after it", async () => {
   const review = (login: string, state: string) => ({ id: 1, user: { login }, state })
-  const { transport } = manyReviews(REVIEW_PAGES + 3, {
-    1: [review('alice', 'APPROVED')],
-    2: [review('alice', 'APPROVED'), review('bob', 'CHANGES_REQUESTED')], // cut
-    [REVIEW_PAGES + 3]: [review('alice', 'CHANGES_REQUESTED'), review('bob', 'APPROVED')]
-  })
-  const verdicts = Object.fromEntries((await github(transport).pullRequest(ref)).reviewers.map((r) => [r.login, r.verdict]))
-  assert.equal(verdicts.alice, 'changes_requested')
-  assert.equal(verdicts.bob, 'approved')
+  const pages: Record<number, unknown[]> = { 1: [review('bob', 'APPROVED')], 3: [review('bob', 'CHANGES_REQUESTED'), review('carol', 'CHANGES_REQUESTED')], 8: [review('bob', 'COMMENTED'), review('carol', 'COMMENTED')] }
+  const base = 'https://api.github.com/repos/fixture-owner/fixture-repo/pulls/7/reviews?per_page=100'
+  const sent: Request[] = []
+  const transport: Transport = async (request) => {
+    sent.push(request)
+    const ok = (body: unknown, headers: Record<string, string> = {}) => ({ status: 200, headers, body: JSON.stringify(body) })
+    if (request.path === '/graphql') {
+      return ok({ data: { repository: { pullRequest: { latestOpinionatedReviews: { nodes: [
+        { author: { login: 'bob' }, state: 'CHANGES_REQUESTED' },
+        { author: { login: 'carol' }, state: 'CHANGES_REQUESTED' },
+        { author: null, state: 'APPROVED' } // a deleted account
+      ] } } } } })
+    }
+    if (!request.path.includes('/reviews')) return ok({ ...pull({ sha: H, repo: { id: 5 } }, { sha: B, repo: { id: 5 } }), requested_reviewers: [{ login: 'dave' }] })
+    const page = Number(/[?&]page=(\d+)/.exec(request.path)?.[1] ?? 1)
+    const link = page < 8 ? `<${base}&page=${page + 1}>; rel="next", <${base}&page=8>; rel="last"` : ''
+    return ok([...Array.from({ length: 100 - (pages[page]?.length ?? 0) }, () => review(`x${page}`, 'COMMENTED')), ...(pages[page] ?? [])], link ? { link } : {})
+  }
+  const pr = await github(transport).pullRequest(ref)
+  assert.deepEqual(pr.reviewers, [
+    { login: 'bob', verdict: 'changes_requested' },
+    { login: 'carol', verdict: 'changes_requested' },
+    { login: 'ghost', verdict: 'approved' },
+    { login: 'dave', verdict: 'none' }
+  ])
+  assert.equal(sent.filter((r) => r.path.includes('/reviews')).length, 0, 'no review pages are read for verdicts')
+  assert.deepEqual((sent.find((r) => r.path === '/graphql')!.body as any).variables, { owner: 'fixture-owner', name: 'fixture-repo', number: 7 })
 })

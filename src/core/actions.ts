@@ -6,7 +6,7 @@ import { parsePatch } from './diff.ts'
 import { agentBody, personBody, readMarker } from './marker.ts'
 import type { Actor, Anchor, Comment, PullRequestRef, Repo } from './model.ts'
 
-const MAX_BODY = 60_000 // GitHub takes 65,536 characters; room is left for the marker
+const MAX_BODY = 65_536 // GitHub's limit, on the body as sent (UTF-16 units, never fewer than GitHub's characters)
 
 export const refused = (why: string) => new HostError(`refused: ${why}`)
 
@@ -15,9 +15,11 @@ export function createActions(adapterFor: (repo: Repo) => Promise<HostAdapter>) 
     // A line comment (anchor) or a comment on the whole pull request (null). The anchor sent is built
     // here from the diff at the head the caller read, never taken as given.
     async comment(actor: Actor, ref: PullRequestRef, anchor: Anchor | null, body: string): Promise<Comment> {
-      if (typeof body !== 'string' || body.trim() === '' || body.length > MAX_BODY) throw refused(`a comment needs text, at most ${MAX_BODY} characters`)
+      if (typeof body !== 'string' || body.trim() === '') throw refused('a comment needs text')
       if (anchor !== null && !shapeOk(anchor)) throw refused('not a line anchor')
-      const text = actor.kind === 'agent' ? agentBody(body, actor.name, ref.host) : personBody(body)
+      // Measured on what is sent: making text safe makes it longer, and nothing is ever cut.
+      const text = body.length > MAX_BODY ? body : actor.kind === 'agent' ? agentBody(body, actor.name) : personBody(body)
+      if (text.length > MAX_BODY) throw refused(`the comment is too long to post: ${text.length} characters once made safe, and GitHub takes 65,536`)
       const adapter = await adapterFor(ref)
       const sent = anchor === null ? null : await onDiff(adapter, ref, anchor)
       const comment = await adapter.comment(ref, sent, text)

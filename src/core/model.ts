@@ -17,7 +17,6 @@ export type PullRequest = {
   base: { sha: string; branch: string }
   startSha?: string
   reviewers: { login: string; verdict: Verdict }[]
-  olderReviewsNotRead?: true // more reviews than were read; the newest were read, so each verdict listed is that reviewer's latest
   size: { files: number; additions: number; deletions: number }
 }
 export type ChangedFile = {

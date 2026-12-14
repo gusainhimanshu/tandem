@@ -12,6 +12,8 @@
   },
   "devDependencies": {
     "@types/node": "24.19.5",
+    "micromark": "4.0.3",
+    "micromark-extension-gfm": "3.0.0",
     "typescript": "7.0.2"
   }
 }

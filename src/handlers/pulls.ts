@@ -1,5 +1,5 @@
 // Task 3: the pull request list, one pull request, one file's diff rows, and opening the review tab.
-import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { appendFile, lstat, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { isAbsolute, join, resolve } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { Deps, Workspace } from '../core/deps.ts'
@@ -154,6 +154,9 @@ export function createPulls(deps: Deps, adapterFor: (repo: Repo) => Promise<Host
       // written into some other folder would show in that folder (and its git status, if it has no exclude).
       const ws = (await localRepos()).find((r) => r.repo && sameRepo(r.repo, ref))?.ws
       if (!ws) throw new HostError(`Add ${ref.path} to Orca as a local project first: the review tab opens inside it.`)
+      // info/exclude hides only untracked files: a file the repository tracks there would be changed and committed.
+      const tracked = await deps.run('git', ['ls-files', '-z', '--', '.tandem'], { cwd: ws.path, timeoutMs: 10_000 })
+      if (tracked.code === 0 && tracked.stdout !== '') throw new HostError('refused: this repository tracks files under .tandem, so Tandem will not write there')
       await hideFromGit(deps, ws.path)
       const dir = join(ws.path, '.tandem')
       await mkdir(dir).catch((error) => {
@@ -172,17 +175,22 @@ export function createPulls(deps: Deps, adapterFor: (repo: Repo) => Promise<Host
 }
 
 // /.tandem/ once in info/exclude of the repository's common git folder, so it never shows in git status
-// or an agent's `git add -A`. Not a git repository: nothing to hide from.
+// or an agent's `git add -A`. For a linked worktree (how Orca makes workspaces) that is the main
+// repository's .git/info/exclude: the only exclude git reads for it, and the way to hide the file without
+// touching a tracked one. Appended as bytes, so an exclude in another encoding keeps what it has; a
+// linked exclude is refused rather than followed. Not a git repository: nothing to hide from.
 async function hideFromGit(deps: Deps, cwd: string): Promise<void> {
   const out = await deps.run('git', ['rev-parse', '--git-common-dir'], { cwd, timeoutMs: 10_000 })
   if (out.code !== 0) return
   const gitDir = out.stdout.trim()
   const info = join(isAbsolute(gitDir) ? gitDir : resolve(cwd, gitDir), 'info')
   const exclude = join(info, 'exclude')
-  const text = await readFile(exclude, 'utf8').catch(() => '')
-  if (text.split(/\r?\n/).some((line) => line.trim() === '/.tandem/')) return
+  const stat = await lstat(exclude).catch(() => null)
+  if (stat && !stat.isFile()) throw new HostError('refused: info/exclude in this repository is not a plain file')
+  const bytes = stat ? await readFile(exclude) : Buffer.alloc(0)
+  if (bytes.toString('latin1').split(/\r?\n/).some((line) => line.trim() === '/.tandem/')) return
   await mkdir(info, { recursive: true })
-  await writeFile(exclude, `${text}${text === '' || text.endsWith('\n') ? '' : '\n'}/.tandem/\n`)
+  await appendFile(exclude, `${bytes.length === 0 || bytes.at(-1) === 0x0a ? '' : '\n'}/.tandem/\n`)
 }
 
 export function register(orca: OrcaWorkerApi, deps: Deps): void {

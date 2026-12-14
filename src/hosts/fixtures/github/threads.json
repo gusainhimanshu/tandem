@@ -3,6 +3,16 @@
     "repository": {
       "pullRequest": {
         "baseRefOid": "2222222222222222222222222222222222222222",
+        "latestOpinionatedReviews": {
+          "nodes": [
+            {
+              "author": {
+                "login": "dave-fixture"
+              },
+              "state": "APPROVED"
+            }
+          ]
+        },
         "reviewThreads": {
           "pageInfo": {
             "hasNextPage": false,

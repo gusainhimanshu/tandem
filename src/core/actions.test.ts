@@ -87,13 +87,29 @@ test('a malformed anchor or body is refused before any host call', async () => {
     [at({ newLine: 2.5 }), 'x'],
     [at({}), ''],
     [at({}), '   '],
-    [at({}), 'x'.repeat(60_001)],
+    [at({}), 'x'.repeat(65_537)],
     [at({}), 42]
   ] as [Anchor, string][]) {
     const host = fakeHost()
     await assert.rejects(host.actions.comment(person, ref, anchor, body), /refused/)
     assert.deepEqual(host.calls, [])
   }
+})
+
+test('the limit applies to the body that is sent, after it is made safe; up to it, nothing is cut', async () => {
+  for (const [actor, body] of [
+    [agent, '@a '.repeat(20_000)], // 60,000 typed, 80,000 once each mention is made inert
+    [agent, '[a]'.repeat(20_000)],
+    [agent, 'x'.repeat(65_500)], // fits typed, not with the visible line and marker
+    [person, 'tandem:v1 '.repeat(6_000) + 'x'.repeat(5_536)] // 65,536 typed, longer once each marker is broken
+  ] as const) {
+    const host = fakeHost()
+    await assert.rejects(host.actions.comment(actor, ref, null, body), /too long to post: \d+ characters once made safe, and GitHub takes 65,536/)
+    assert.deepEqual(host.calls, [])
+  }
+  const host = fakeHost()
+  await host.actions.comment(person, ref, null, 'x'.repeat(65_536))
+  assert.equal(host.posted[0]!.body.length, 65_536)
 })
 
 test('a moved head is refused and nothing is posted', async () => {
