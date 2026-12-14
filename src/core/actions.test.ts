@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { HostAdapter } from '../hosts/adapter.ts'
+import { HostError } from '../hosts/transport.ts'
 import { createActions } from './actions.ts'
 import { readMarker } from './marker.ts'
 import type { Anchor, ChangedFile, Comment, PullRequest, PullRequestRef } from './model.ts'
@@ -49,7 +50,7 @@ test("a person's comment is sent as typed, on the anchor the diff gives, and has
 
 test("an agent's comment carries its marker and reads back as that agent", async () => {
   const host = fakeHost()
-  const comment = await host.actions.comment(agent, ref, at({}), 'ping @alice')
+  const comment = await host.actions.comment(agent, ref, at({}), { text: 'ping @alice' })
   assert.equal(comment.agent, 'claude')
   assert.deepEqual(readMarker(host.posted[0]!.body), { agent: 'claude' })
   assert.ok(host.posted[0]!.body.startsWith('ping @​alice'))
@@ -98,9 +99,10 @@ test('a malformed anchor or body is refused before any host call', async () => {
 
 test('the limit applies to the body that is sent, after it is made safe; up to it, nothing is cut', async () => {
   for (const [actor, body] of [
-    [agent, '@a '.repeat(20_000)], // 60,000 typed, 80,000 once each mention is made inert
-    [agent, '[a]'.repeat(20_000)],
-    [agent, 'x'.repeat(65_500)], // fits typed, not with the visible line and marker
+    [agent, { text: '@a '.repeat(20_000) }], // 60,000 typed, 80,000 once each mention is made inert
+    [agent, { text: '[a]'.repeat(20_000) }],
+    [agent, { text: 'x'.repeat(65_500) }], // fits typed, not with the visible line and marker
+    [agent, { text: 'x'.repeat(40_000), code: 'y'.repeat(40_000) }], // the fields are counted together
     [person, 'tandem:v1 '.repeat(6_000) + 'x'.repeat(5_536)] // 65,536 typed, longer once each marker is broken
   ] as const) {
     const host = fakeHost()
@@ -120,7 +122,31 @@ test('a moved head is refused and nothing is posted', async () => {
 
 test('a comment on the whole pull request needs no anchor', async () => {
   const host = fakeHost()
-  await host.actions.comment(agent, ref, null, 'overall fine')
+  await host.actions.comment(agent, ref, null, { text: 'overall fine' })
   assert.equal(host.posted[0]!.anchor, null)
   assert.deepEqual(host.calls, ['comment'])
+})
+
+test("an agent's suggestion is posted on its line exactly as written, in a fence Tandem builds", async () => {
+  const host = fakeHost()
+  const suggestion = 'if (items[0] < max) return fetch("https://api.x.io/" + id) // ``` @octocat $x$'
+  await host.actions.comment(agent, ref, at({}), { text: '1. Bound the loop:', suggestion })
+  assert.equal(host.posted[0]!.body, `1. Bound the loop:\n\n\`\`\`\`suggestion\n${suggestion}\n\`\`\`\`\n\nLeft by claude via Tandem\n\n[//]: # (tandem:v1 actor=agent name=claude)`)
+})
+
+test("an agent's Markdown string, an unknown field, unpostable code and a suggestion with no line are refused with the reason, before any host call", async () => {
+  for (const [anchor, body, why] of [
+    [at({}), 'see ```suggestion\nx\n```', /never Markdown/],
+    [at({}), { body: 'x' }, /never Markdown/],
+    [at({}), { text: '  ' }, /needs text/],
+    [at({}), { suggestion: 'const M = "tandem:v1"' }, /cannot be posted unchanged/],
+    [null, { text: 'x', suggestion: 'y' }, /a suggestion needs a line/],
+    [at({}), { text: 'x'.repeat(70_000) }, /too long to post/]
+  ] as [Anchor | null, string, RegExp][]) {
+    const host = fakeHost()
+    await assert.rejects(host.actions.comment(agent, ref, anchor, body), (error) => error instanceof HostError && /^refused: /.test(error.message) && why.test(error.message), JSON.stringify(body))
+    assert.deepEqual(host.calls, [])
+  }
+  // What an agent may send is not what a person may: fields from the person's door are refused too.
+  await assert.rejects(fakeHost().actions.comment(person, ref, at({}), { text: 'x' } as unknown as string), /a comment needs text/)
 })

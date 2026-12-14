@@ -3,7 +3,7 @@
 import type { HostAdapter } from '../hosts/adapter.ts'
 import { HostError } from '../hosts/transport.ts'
 import { parsePatch } from './diff.ts'
-import { agentBody, personBody, readMarker } from './marker.ts'
+import { agentBody, personBody, readMarker, type AgentText } from './marker.ts'
 import type { Actor, Anchor, Comment, PullRequestRef, Repo } from './model.ts'
 
 const MAX_BODY = 65_536 // GitHub's limit, on the body as sent (UTF-16 units, never fewer than GitHub's characters)
@@ -13,13 +13,17 @@ export const refused = (why: string) => new HostError(`refused: ${why}`)
 export function createActions(adapterFor: (repo: Repo) => Promise<HostAdapter>) {
   return {
     // A line comment (anchor) or a comment on the whole pull request (null). The anchor sent is built
-    // here from the diff at the head the caller read, never taken as given.
-    async comment(actor: Actor, ref: PullRequestRef, anchor: Anchor | null, body: string): Promise<Comment> {
-      if (typeof body !== 'string' || body.trim() === '') throw refused('a comment needs text')
+    // here from the diff at the head the caller read, never taken as given. A person's body is the text
+    // they typed; an agent's is plain text with code in its own fields, never Markdown (marker.ts).
+    async comment(actor: Actor, ref: PullRequestRef, anchor: Anchor | null, body: string | AgentText): Promise<Comment> {
       if (anchor !== null && !shapeOk(anchor)) throw refused('not a line anchor')
+      if (actor.kind === 'person' && (typeof body !== 'string' || body.trim() === '')) throw refused('a comment needs text')
+      if (actor.kind === 'agent' && anchor === null && (body as AgentText)?.suggestion !== undefined) throw refused('a suggestion needs a line to replace')
       // Measured on what is sent: making text safe makes it longer, and nothing is ever cut.
-      const text = body.length > MAX_BODY ? body : actor.kind === 'agent' ? agentBody(body, actor.name) : personBody(body)
-      if (text.length > MAX_BODY) throw refused(`the comment is too long to post: ${text.length} characters once made safe, and GitHub takes 65,536`)
+      const typed = typeof body === 'string' ? body.length : Object.values(body ?? {}).join('').length
+      const text = typed > MAX_BODY ? null : actor.kind === 'agent' ? made(() => agentBody(body as AgentText, actor.name)) : personBody(body as string)
+      const length = text?.length ?? typed
+      if (text === null || length > MAX_BODY) throw refused(`the comment is too long to post: ${length} characters once made safe, and GitHub takes 65,536`)
       const adapter = await adapterFor(ref)
       const sent = anchor === null ? null : await onDiff(adapter, ref, anchor)
       const comment = await adapter.comment(ref, sent, text)
@@ -30,6 +34,15 @@ export function createActions(adapterFor: (repo: Repo) => Promise<HostAdapter>) 
 }
 
 export type Actions = ReturnType<typeof createActions>
+
+// marker.ts refuses with a plain Error; a refusal's reason must reach the caller, as a HostError's does.
+function made(build: () => string): string {
+  try {
+    return build()
+  } catch (error) {
+    throw new HostError((error as Error).message)
+  }
+}
 
 const line = (n: unknown) => n === undefined || (Number.isSafeInteger(n) && (n as number) > 0)
 

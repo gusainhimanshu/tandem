@@ -1,7 +1,7 @@
 // Text Tandem sends to a host, made safe (docs/architecture.md, "Text Tandem sends to a host").
 // Every piece of text Tandem did not build has `tandem:v1` broken, so it can never read as a marker;
 // Tandem's own marker is the last line, and readMarker accepts a marker only there, in the exact form
-// written here. Agent text also loses its pings, images, links, HTML and entities.
+// written here. An agent sends plain text and code as separate fields, never Markdown.
 
 const ZW = '​' // zero-width space
 
@@ -16,10 +16,29 @@ export function personBody(text: string): string {
   return breakMarkers(text)
 }
 
-// An agent's body: its text made inert, a visible line, then the marker as the last line.
-export function agentBody(text: string, agent: string): string {
+// What an agent sends: plain text, and code only in its own fields. It is never Markdown: Tandem does not
+// decide which part of agent text is code, so there is no reading of it that can differ from the host's.
+export type AgentText = { text?: string; code?: string; lang?: string; suggestion?: string }
+const FIELDS = ['text', 'code', 'lang', 'suggestion']
+// Info strings Tandem writes besides `suggestion`. None is handed to a viewer (mermaid, geojson, stl, math).
+const LANGS = new Set('c cpp cs css diff go html java js json jsx kt md php py rb rs sh sql swift toml ts tsx xml yaml'.split(' '))
+
+// An agent's body: its text escaped whole, its code and suggestion each in a fence built here, a visible
+// line, then the marker as the last line.
+export function agentBody(input: AgentText, agent: string): string {
   if (!NAME.test(agent)) throw new Error('refused: not an agent name Tandem writes')
-  return `${inert(breakMarkers(text)).trimEnd()}\n\nLeft by ${agent} via Tandem\n\n[//]: # (tandem:v1 actor=agent name=${agent})`
+  const given: Record<string, unknown> = typeof input === 'object' && input !== null ? { ...input } : { markdown: input }
+  if (Object.keys(given).some((key) => !FIELDS.includes(key) || (given[key] !== undefined && typeof given[key] !== 'string'))) {
+    throw new Error("refused: an agent's comment is { text?, code?, lang?, suggestion? }, each a string: plain text, with code in its own field, never Markdown")
+  }
+  const { text = '', code, lang = '', suggestion } = given as AgentText
+  const parts = [
+    agentProse(text).trim(),
+    code === undefined ? '' : fence(LANGS.has(lang) ? lang : '', code),
+    suggestion === undefined ? '' : fence('suggestion', suggestion)
+  ].filter(Boolean)
+  if (parts.length === 0) throw new Error('refused: a comment needs text')
+  return `${parts.join('\n\n')}\n\nLeft by ${agent} via Tandem\n\n[//]: # (tandem:v1 actor=agent name=${agent})`
 }
 
 // The marker on a body's last line, if it is exactly one Tandem writes. A summary's data is left
@@ -32,75 +51,29 @@ export function readMarker(body: string): { agent?: string; summary?: { head: st
   return summary ? { summary: { head: summary[1]!, agent: summary[2]!, data: summary[3]! } } : {}
 }
 
-// Agent text: nothing in it may ping, be fetched (image proxy) or lead a click anywhere, the pull request's
-// own host included. Rather than recognise link syntaxes one by one, every character that starts one is
-// escaped in prose, so it renders as itself: `[` and `]` (links, images, references, footnotes), `<` (tags
-// and <url> autolinks), `&` (entities that could spell either) and `\` (so an escape cannot be undone).
-// What GitHub links with no syntax at all, `scheme:` and `www.`, is broken wherever it appears in prose.
-function prose(text: string): string {
-  return text
-    .replace(/[\\[\]<&]/g, '\\$&')
+// Agent prose: nothing in it may ping, be fetched (image proxy), lead a click anywhere or read as a marker.
+// No syntax is recognised. Every character that starts a link, image, reference, footnote, tag, autolink,
+// entity, code span or fence is escaped, so it renders as itself: `[` `]` `<` `&` `\`` `~`, and `\\` so
+// that an escape cannot be undone. What GitHub links with no syntax, `scheme:` and `www.`, is broken.
+// `$` becomes the fullwidth sign: GitHub finds math after it has undone the escapes, so `\\$` is still math.
+export function agentProse(text: string): string {
+  return breakMarkers(text)
+    .replace(/\$/g, '\uFF04')
+    .replace(/[\\`~[\]<&]/g, '\\$&')
     .replace(/(?<=[A-Za-z]):(?=\S)/g, `:${ZW}`) // every scheme: https://, mailto:, xmpp:, and any GitHub adds
     .replace(/(www)\./gi, `$1${ZW}.`)
     .replace(/(?<![A-Za-z0-9])@(?=[A-Za-z0-9_{-])/g, `@${ZW}`) // no pings (@user, @org/team, @all, @{id}); a@b.com stays
+    .replace(/#(?=\d)/g, `#${ZW}`) // no issue reference (#12, owner/repo#12): it would add an event to that issue
 }
 
-// Code renders no link, image, tag, entity or ping, so it passes through as written (an applied suggestion
-// commits exactly it). Code is taken only where GitHub cannot read it otherwise; a miss leaves code escaped,
-// which is ugly but never unsafe:
-// - a fence opened at column 0 (inside a list or a quote GitHub pairs fences differently), closed by the
-//   CommonMark rule and, if left open, closed here before Tandem's footer. If any other line looks like a
-//   fence (indented, after `>` or a list marker), nothing passes through.
-// - code spans paired within one line, and only when every backtick run in the prose is paired on its own
-//   line (else GitHub may pair across lines) and no span holds a `|` (a table splits cells on it first).
-const OPEN = /^(`{3,}|~{3,})(.*)$/
-const LOOSE = /^[ \t>*+\-0-9.)]+(`{3,}|~{3,})/
-const VIEWERS = /mermaid|geojson|topojson|stl|math/i // fences GitHub hands to a diagram, map, model or math viewer
-
-function inert(text: string): string {
-  const parts: { code: boolean; line: string }[] = []
-  let fence: { char: string; length: number } | null = null
-  let loose = false
-  for (const line of text.replace(/\r\n?/g, '\n').split('\n')) {
-    if (fence) {
-      parts.push({ code: true, line })
-      const close = /^ {0,3}(`+|~+)[ \t]*$/.exec(line)
-      if (close && close[1]![0] === fence.char && close[1]!.length >= fence.length) fence = null
-      continue
-    }
-    const open = OPEN.exec(line)
-    if (open && (open[1]![0] === '~' || !open[2]!.includes('`'))) {
-      fence = { char: open[1]![0]!, length: open[1]!.length }
-      parts.push({ code: true, line: VIEWERS.test(open[2]!) ? `${open[1]}text` : line })
-      continue
-    }
-    if (LOOSE.test(line)) loose = true
-    parts.push({ code: false, line })
-  }
-  if (fence) parts.push({ code: true, line: fence.char.repeat(fence.length) })
-  if (loose) return parts.map((p) => prose(p.line)).join('\n')
-  const lines = parts.map((p) => (p.code ? null : spans(p.line)))
-  const paired = lines.every((l) => l !== undefined)
-  return parts
-    .map((p, i) => (p.code ? p.line : paired ? lines[i]!.map(([code, t]) => (code ? t : prose(t))).join('') : prose(p.line)))
-    .join('\n')
-}
-
-// A line cut into prose and code spans; undefined when a backtick run has no partner on the line, or a span holds `|`.
-function spans(line: string): [boolean, string][] | undefined {
-  const runs = [...line.matchAll(/`+/g)].map((m) => ({ at: m.index, length: m[0].length }))
-  const out: [boolean, string][] = []
-  let from = 0
-  for (let i = 0; i < runs.length; i++) {
-    const j = runs.findIndex((r, k) => k > i && r.length === runs[i]!.length)
-    if (j < 0) return undefined
-    const end = runs[j]!.at + runs[j]!.length
-    const code = line.slice(runs[i]!.at, end)
-    if (code.includes('|')) return undefined
-    out.push([false, line.slice(from, runs[i]!.at)], [true, code])
-    from = end
-    i = j
-  }
-  out.push([false, line.slice(from)])
-  return out
+// Code, exactly as written (an applied suggestion commits it), in a fence no line of it can close: backticks,
+// one longer than the longest run in the code. The caller puts it at column 0 after a blank line, and escaped
+// prose opens nothing that lasts past one, so the host reads this fence where it stands.
+function fence(info: string, code: string): string {
+  if (/\0|tandem:v1/i.test(code)) throw new Error('refused: code that holds a NUL character or "tandem:v1" cannot be posted unchanged')
+  const lines = code.replace(/\r\n?/g, '\n')
+  let longest = 2
+  for (const run of lines.matchAll(/`+/g)) longest = Math.max(longest, run[0].length)
+  const ticks = '`'.repeat(longest + 1)
+  return `${ticks}${info}\n${lines && `${lines}\n`}${ticks}`
 }
