@@ -39,3 +39,19 @@ _Avoid_: Review body
 **Actor**:
 Who wrote a comment or gave a verdict: a person or an agent. Both may use the same host account.
 _Avoid_: Author (means the pull request's author), bot
+
+**Head**:
+The newest commit of a pull request. Comments, verdicts and review runs are tied to the head they were made against.
+_Avoid_: Tip, latest (alone)
+
+**Review run**:
+One automatic AI review of one pull request at one head. It produces the summary comment, line comments and a recommendation.
+_Avoid_: Scan, job, auto-review (as a noun)
+
+**Recommendation**:
+An agent's stated stance on a pull request, written as text. It is not a verdict.
+_Avoid_: Agent verdict, vote
+
+**Allowance**:
+A person's one-off permission for an agent to approve one pull request at its current head.
+_Avoid_: Grant, override
