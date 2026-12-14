@@ -135,6 +135,16 @@ test('risky first, then not yet known, then "Nothing risky" last', async () => {
   assert.deepEqual(order, ['#214', '#212', '#207', '#209'].map((n) => `github.com/acme-kitchen/kettle${n}`))
 })
 
+test('"Nothing risky" only for a count of exactly 0: a finished review with no count, or one that is not a count, says so and is not sorted last', async () => {
+  const bad = [null, '0', '', -1, 0.5, 1e308, [], {}, false] // an answer is JSON, so no NaN and no undefined: a missing count is the first row
+  const waiting = [pr(299, 'no count', { state: 'done' }), pr(300, 'safe', { state: 'done', risks: 0 }), ...bad.map((risks, i) => pr(301 + i, `odd ${i}`, { state: 'done', risks }))]
+  panel = await mount(panelModule, { host: host({ 'auth.status': signedIn, 'prs.list': { ...list, waiting } }, []) })
+  assert.equal(panel.findAll({ text: 'Nothing risky' }).length, 1)
+  assert.equal(panel.findAll({ text: 'Risks not counted' }).length, bad.length + 1)
+  const order = panel.findAll({ type: 'ListItem' }).map((n) => n.key).filter((k) => k?.startsWith('github.com/'))
+  assert.equal(order.at(-1), 'github.com/acme-kitchen/kettle#300', 'only the real zero is sorted last')
+})
+
 test('Resume calls tools.resume and nothing else, once even on a double press', async () => {
   const calls: Call[] = []
   panel = await mount(panelModule, {

@@ -195,10 +195,16 @@ function Failed({ what, why }: { what: string; why: string }) {
   )
 }
 
+// How many risks a finished review found: a whole number from 0, or null when the worker gave no such count.
+const riskCount = (r: PrRow) => (r.review?.state === 'done' && Number.isSafeInteger(r.review.risks) && r.review.risks! >= 0 ? r.review.risks! : null)
 const badge = (r: PrRow) => {
   const v = r.review
   if (!v) return null
-  if (v.state === 'done') return v.risks ? <Badge tone="warning">{`${v.risks} risky`}</Badge> : <Badge tone="success">Nothing risky</Badge>
+  // "Nothing risky" is a claim: only for a count of exactly 0, never for a count that is missing or not a count.
+  if (v.state === 'done') {
+    const n = riskCount(r)
+    return n === 0 ? <Badge tone="success">Nothing risky</Badge> : n === null ? <Badge tone="warning">Risks not counted</Badge> : <Badge tone="warning">{`${n} risky`}</Badge>
+  }
   if (v.state === 'running') return <Badge tone="accent">AI reviewing</Badge>
   if (v.state === 'queued') return <Badge tone="neutral">AI queued</Badge>
   if (v.state === 'failed') return <Badge tone="danger">AI review failed</Badge>
@@ -251,9 +257,9 @@ function Approvals({ repos }: { repos: { repo: Repo; agentsMayApprove: boolean }
 
 // The riskiest pull request waiting for you, called out above the list. Words carry it, not the border's colour.
 function Riskiest({ rows }: { rows: PrRow[] }) {
-  const top = rows.find((r) => r.review?.state === 'done' && (r.review.risks ?? 0) > 0)
+  const top = rows.find((r) => (riskCount(r) ?? 0) > 0)
   if (!top) return null
-  const n = top.review!.risks!
+  const n = riskCount(top)!
   return (
     <Box border="warning" radius="md" padding="sm" gap="xs">
       <Text tone="warning" weight="semibold">{`#${top.ref.number} has ${n} risky ${n === 1 ? 'part' : 'parts'}`}</Text>
@@ -264,7 +270,10 @@ function Riskiest({ rows }: { rows: PrRow[] }) {
 }
 
 // Risky first, then the ones whose risk is not known yet, then "Nothing risky" last, as in the look.
-const rank = (r: PrRow) => (r.review?.state === 'done' ? (r.review.risks ? r.review.risks : -1) : 0)
+const rank = (r: PrRow) => {
+  const n = riskCount(r)
+  return n === 0 ? -1 : (n ?? 0)
+}
 
 function PrList({ title, rows }: { title: string; rows: PrRow[] }) {
   if (!rows.length) return null

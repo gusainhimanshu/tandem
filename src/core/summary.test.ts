@@ -1,0 +1,72 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { LIMITS, RECOMMENDATIONS, summaryProblem, TOPIC_MAX } from './summary.ts'
+
+const valid = () => ({
+  headSha: 'a'.repeat(40),
+  agent: 'claude',
+  recommendation: 'comment',
+  notRead: ['docs/big.md'],
+  bullets: [
+    { topic: 'product', text: 'A recipe app.' },
+    { topic: 'recent', text: 'Sessions moved to cookies.' },
+    { topic: 'change', text: 'Limits share links.' },
+    { topic: 'size', text: '1 file.' },
+    { topic: 'risk', text: 'Routes run before the session.', where: { path: 'server/app.ts', line: 15 } },
+    { topic: 'risk', text: 'No TTL on the key.' },
+    { topic: 'check', text: 'The middleware order.' },
+  ],
+})
+const why = (change: (s: any) => void) => {
+  const s = valid()
+  change(s)
+  return summaryProblem(s)
+}
+
+test('a valid summary has no problem: full, empty, and every recommendation', () => {
+  assert.equal(summaryProblem(valid()), null)
+  assert.equal(why((s) => ((s.bullets = []), (s.notRead = []))), null, 'zero bullets and nothing unread is a valid answer')
+  for (const r of RECOMMENDATIONS) assert.equal(why((s) => (s.recommendation = r)), null, r)
+})
+
+test('each limit holds at its edge: the value at the limit is valid, one past it is refused by name', () => {
+  const x = (n: number) => 'x'.repeat(n)
+  const edges: [string, (s: any, n: number) => void, number][] = [
+    ['headSha', (s, n) => (s.headSha = x(n)), LIMITS.headSha],
+    ['agent', (s, n) => (s.agent = x(n)), LIMITS.agent],
+    ['bullets[0].text', (s, n) => (s.bullets[0].text = x(n)), LIMITS.text],
+    ['bullets[4].where.path', (s, n) => (s.bullets[4].where.path = x(n)), LIMITS.path],
+    ['notRead[0]', (s, n) => (s.notRead[0] = x(n)), LIMITS.path],
+    ['notRead', (s, n) => (s.notRead = Array.from({ length: n }, () => 'a.ts')), LIMITS.notRead],
+  ]
+  for (const [name, set, max] of edges) {
+    assert.equal(why((s) => set(s, max)), null, `${name} at ${max}`)
+    assert.ok(why((s) => set(s, max + 1))?.startsWith(`${name} `), `${name} past ${max}: ${why((s) => set(s, max + 1))}`)
+  }
+  assert.equal(valid().bullets.length, LIMITS.bullets)
+  assert.equal(why((s) => s.bullets.push({ topic: 'check', text: 'One more.' })), `bullets has more than ${LIMITS.bullets} items`)
+  for (const [topic, max] of Object.entries(TOPIC_MAX)) {
+    const of = (n: number) => why((s) => (s.bullets = Array.from({ length: n }, () => ({ topic, text: 'x' }))))
+    assert.equal(of(max), null, `${max} of ${topic}`)
+    assert.equal(of(max + 1), `bullets has more than ${max} of topic ${topic}`)
+  }
+})
+
+test('the reason names the field, in words an agent can act on', () => {
+  assert.equal(summaryProblem('x'), 'the summary is not an object')
+  assert.equal(summaryProblem([]), 'the summary is not an object')
+  assert.equal(why((s) => delete s.notRead), 'notRead is missing')
+  assert.equal(why((s) => (s.notRead = [5])), 'notRead[0] is not a string')
+  assert.equal(why((s) => (s.risks = [])), 'risks is not a field of a summary')
+  assert.equal(why((s) => (s.recommendation = 'Approve')), 'recommendation is not one of: approve, request_changes, comment')
+  assert.equal(why((s) => (s.bullets[4].topic = 'Risk')), 'bullets[4].topic is not one of: product, recent, change, size, risk, check')
+  assert.equal(why((s) => (s.bullets[4].topic = '__proto__')), 'bullets[4].topic is not one of: product, recent, change, size, risk, check')
+  assert.equal(why((s) => (s.bullets[4].text = ['SQL injection'])), 'bullets[4].text is not a string')
+  assert.equal(why((s) => (s.bullets[1] = null)), 'bullets[1] is not an object')
+  assert.equal(why((s) => (s.bullets[4].where.line = 0)), 'bullets[4].where.line is not a line number')
+  assert.equal(why((s) => (s.bullets[4].where.side = 'new')), 'bullets[4].where.side is not a field of bullets[4].where')
+  assert.equal(why((s) => (s.bullets[6].where = { path: 'a.ts', line: 1 })), 'bullets[6].where is only for a risk')
+  assert.equal(why((s) => (s.bullets = 'x')), 'bullets is not a list')
+  assert.equal(why((s) => (s['k'.repeat(500)] = 1)), `${'k'.repeat(40)} is not a field of a summary`, 'a long unknown key is cut in the reason')
+  assert.equal(summaryProblem(JSON.parse('{"__proto__":{"headSha":"a"}}')), '__proto__ is not a field of a summary')
+})

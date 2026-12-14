@@ -4,6 +4,7 @@
 // never an event attribute (Threats, T8). Links open only https URLs on the pull request's own host.
 import type { PluginRequestOutput } from 'orca'
 import type { Anchor, Bullet, ChangedFile, Comment, HostKind, PullRequestRef, ReviewState, Summary, Thread } from '../src/core/model.ts'
+import { summaryProblem, TOPIC_MAX } from '../src/core/summary.ts'
 
 type PrAnswer = PluginRequestOutput<'pr.get'>
 type Row = PluginRequestOutput<'pr.file'>['rows'][number]
@@ -166,10 +167,10 @@ function ago(iso: string, now: number) {
 
 export const short = (sha: string) => sha.slice(0, 7)
 const REC = { approve: 'approve', request_changes: 'ask for changes', comment: 'comment only' } as const
-const TOPICS = ['product', 'recent', 'change', 'risk', 'check', 'size']
 
-// The summary as the tab reads it. Every field may be missing or of the wrong type: what is valid is kept,
-// what is not is named in problems. Risks and checks are never cut; the 7-bullet cap is for the other bullets.
+// The summary as the tab shows it. Every field may be missing or of the wrong type: what can be shown is kept, so a
+// risk is never lost to a fault elsewhere. Risks and checks are never cut; the 7-bullet cap is for the other bullets.
+// Whether it is a valid summary is not decided here, field by field: problem is the one strict answer.
 export type Brief = {
   headSha: string | null
   agent: string | null
@@ -178,32 +179,26 @@ export type Brief = {
   risks: Bullet[]
   checks: Bullet[]
   others: Bullet[]
-  problems: string[]
+  problem: string | null // why it is not a valid summary (src/core/summary.ts), or null: the green line needs null
 }
 export function readSummary(raw: unknown): Brief | undefined {
   if (raw === undefined || raw === null) return undefined
-  const isObj = typeof raw === 'object' && !Array.isArray(raw)
-  const o = (isObj ? raw : {}) as Record<string, unknown>
-  const problems: string[] = isObj ? [] : ['the summary itself']
-  const str = (k: string) => (typeof o[k] === 'string' && o[k] !== '' ? (o[k] as string) : (problems.push(k), null))
-  const headSha = str('headSha')
-  const agent = str('agent')
-  const recommendation = typeof o.recommendation === 'string' && Object.hasOwn(REC, o.recommendation) ? (o.recommendation as Summary['recommendation']) : (problems.push('recommendation'), null)
-  const notRead = Array.isArray(o.notRead) ? o.notRead.filter((x): x is string => typeof x === 'string') : (problems.push('notRead'), [])
-  const list: unknown[] = Array.isArray(o.bullets) ? o.bullets : (problems.push('bullets'), [])
+  const o = (typeof raw === 'object' && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>
+  const str = (k: string) => (typeof o[k] === 'string' && o[k] !== '' ? (o[k] as string) : null)
+  const recommendation = typeof o.recommendation === 'string' && Object.hasOwn(REC, o.recommendation) ? (o.recommendation as Summary['recommendation']) : null
+  const notRead = Array.isArray(o.notRead) ? o.notRead.filter((x): x is string => typeof x === 'string') : []
   const bullets: Bullet[] = []
-  for (const x of list) {
+  for (const x of Array.isArray(o.bullets) ? o.bullets : []) {
     const b = x as Record<string, unknown> | null
-    if (!b || typeof b !== 'object' || !TOPICS.includes(b.topic as string) || typeof b.text !== 'string') continue
+    if (!b || typeof b !== 'object' || typeof b.topic !== 'string' || !Object.hasOwn(TOPIC_MAX, b.topic) || typeof b.text !== 'string') continue
     const w = b.where as Record<string, unknown> | null | undefined
     const where = w && typeof w === 'object' && typeof w.path === 'string' && Number.isSafeInteger(w.line) && (w.line as number) > 0 ? { path: w.path, line: w.line as number } : undefined
     bullets.push({ topic: b.topic as Bullet['topic'], text: b.text, ...(where ? { where } : {}) })
   }
-  if (bullets.length < list.length) problems.push(`${list.length - bullets.length} of its bullets`)
   const risks = bullets.filter((b) => b.topic === 'risk')
   const checks = bullets.filter((b) => b.topic === 'check')
   const others = bullets.filter((b) => b.topic !== 'risk' && b.topic !== 'check').slice(0, Math.max(0, 7 - checks.length))
-  return { headSha, agent, recommendation, notRead, risks, checks, others, problems }
+  return { headSha: str('headSha'), agent: str('agent'), recommendation, notRead, risks, checks, others, problem: summaryProblem(raw) }
 }
 const RISKS_SHOWN = 5 // more open behind "N more risky parts"
 
@@ -252,7 +247,7 @@ function briefBlock(
   drawRun(review)
   if (!summary) return (append(out, [run]), out)
 
-  if (summary.problems.length) append(out, [h('p', { class: 'notice', role: 'note' }, `Part of the AI summary could not be read: ${summary.problems.join(', ')}. The rest is shown.`)])
+  if (summary.problem) append(out, [h('p', { class: 'notice', role: 'note' }, `Part of the AI summary could not be read: ${summary.problem}. The rest is shown.`)])
   if (!fresh) append(out, [h('p', { class: 'notice', role: 'note' }, summary.headSha ? `This summary is for ${short(summary.headSha)}, not this head (${short(head)}). Its line links are off.` : 'This summary does not say which head it is for. Its line links are off.')])
 
   const { risks, checks } = summary
@@ -279,15 +274,16 @@ function briefBlock(
         shown[0]!.focus()
       } }, `${rest} more risky ${rest === 1 ? 'part' : 'parts'}`)
     : null
-  // The green line claims the agent looked and found nothing: only for a summary of this head, read in full, with
-  // zero risks. One that could not be read in full may have lost its risks, so it says so in the risk tone.
+  // The green line claims an agent read this head and found nothing. It is drawn in one case only: a summary that is
+  // valid as a whole (problem is null), for the head on screen, with zero risks. Every other summary gets another line.
+  const nothingRisky = summary.problem === null && fresh && risks.length === 0
   const field = risks.length
     ? h('section', { class: 'field', 'aria-labelledby': 'risk-h' },
         h('h2', { id: 'risk-h' }, icon('risk'), `${risks.length} risky ${risks.length === 1 ? 'part' : 'parts'}`), list, more, checkList)
-    : summary.problems.length
-      ? h('section', { class: 'clear-box', 'aria-label': 'Risks' }, h('p', { class: 'unread' }, icon('risk'), 'The AI summary could not be read in full, so risks may be missing. Review the diff yourself.'), checkList)
-    : fresh
+    : nothingRisky
       ? h('section', { class: 'clear-box', 'aria-label': 'Risks' }, h('p', { class: 'clear' }, icon('check'), 'Nothing risky found'), checkList)
+    : summary.problem !== null
+      ? h('section', { class: 'clear-box', 'aria-label': 'Risks' }, h('p', { class: 'unread' }, icon('risk'), 'The AI summary could not be read in full, so risks may be missing. Review the diff yourself.'), checkList)
       : h('section', { class: 'clear-box', 'aria-label': 'Risks' }, h('p', {}, 'No AI summary for this head: the summary is for another head, so it says nothing about the risks of this one.'), checkList)
   const facts = ([['product', 'Product'], ['recent', 'Lately'], ['size', 'Size']] as const).flatMap(([t, label]) =>
     of(t).map((b) => h('div', {}, h('dt', {}, label), h('dd', { class: 'text' }, b.text))))

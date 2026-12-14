@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { agentBody } from '../src/core/marker.ts'
+import { summaryProblem } from '../src/core/summary.ts'
 import { anchorFor, parsePointer, placeFor, readSummary, safeUrl, short, start, type Env } from './review.ts'
 
 class FNode {
@@ -950,10 +951,10 @@ test('each summary field missing or of the wrong type: the tab still draws the d
       assert.ok(texts(t.root).some((x) => x.startsWith('Part of the AI summary could not be read: ') && x.includes(key)), `${key}=${bad}: named`)
       assert.ok(button(bar(t), 'Approve'))
     }
-  // A bad bullet is dropped and counted; a bad where only loses its link; the summary itself of a wrong type.
+  // A bad bullet is not shown and the first one is named; a bad where only loses its link; the summary itself of a wrong type.
   const r = readSummary(summary({ bullets: [null, { topic: 'risk' }, { topic: 'odd', text: 'x' }, B('risk', 'kept', { path: 'a', line: -1 } as never)] }))!
   assert.deepEqual(r.risks, [{ topic: 'risk', text: 'kept' }])
-  assert.deepEqual(r.problems, ['3 of its bullets'])
+  assert.equal(r.problem, 'bullets[0] is not an object')
   const t = await open({ 'pr.get': get({ summary: 'not a summary' }) })
   await settle()
   assert.equal(byClass(t.root, 'line').length, 3)
@@ -1043,6 +1044,12 @@ test('a summary of this head that could not be read in full never draws the gree
     'a risk whose text is not a string': summary({ bullets: [{ topic: 'risk', text: 42 }, B('size', '1 file.')] }),
     'an unknown topic': summary({ bullets: [{ topic: 'danger', text: 'Share routes run before the session.' }, B('size', '1 file.')] }),
     'an empty object': {},
+    // The tester's open case at 36cc39e, and what the sweep found beside it.
+    'a number in notRead': summary({ notRead: [5], bullets: [B('size', '1 file.')] }),
+    'an unknown key': { ...summary({ bullets: [B('size', '1 file.')] }), risks: [] },
+    'eight bullets, none a risk': summary({ bullets: Array.from({ length: 8 }, (_, i) => B('check', `Check ${i}`)) }),
+    'a bullet with empty text': summary({ bullets: [B('change', '')] }),
+    'two change bullets': summary({ bullets: [B('change', 'Fixes a typo.'), B('change', 'Adds a route.')] }),
   }
   for (const [name, s] of Object.entries(cases)) {
     const t = await open({ 'pr.get': get({ summary: s }) })
@@ -1067,4 +1074,86 @@ test('"N more risky parts" moves focus to the first risk it opens', async () => 
   const lis = byTag(byClass(field, 'risks')[0]!, 'li')
   assert.equal(t.doc.activeElement, lis[5])
   assert.equal(lis[5]!.getAttribute('tabindex'), '-1')
+})
+
+// ---- Task 8, the green line: only a summary that matches src/core/summary.ts exactly may draw it. ----
+// The sweep is generated from two valid summaries, so a field added later is swept without anyone thinking of it.
+// Every place in them (each field, each list item) is replaced with every wrong value, and each object gets an
+// unknown key. Only the changes named in STILL_VALID leave a valid summary; no other may ever draw the green line.
+const HUGE = 'x'.repeat(100_000)
+const WRONG: Record<string, (old: unknown) => unknown> = {
+  null: () => null,
+  'a number': () => 5,
+  zero: () => 0,
+  'a negative number': () => -1,
+  'a fraction': () => 1.5,
+  'a huge number': () => 1e308,
+  true: () => true,
+  'a string': () => 'x',
+  'an empty string': () => '',
+  'a huge string': () => HUGE,
+  'an array': () => ['x'],
+  'an empty array': () => [],
+  'a huge array': (old) => Array.from({ length: 2000 }, () => (Array.isArray(old) && old.length ? old[0] : 'x')), // of its own valid items
+  'an object': () => ({ a: 1 }),
+  'an empty object': () => ({}),
+  'a huge object': () => Object.fromEntries(Array.from({ length: 2000 }, (_, i) => [`k${i}`, 'x'])),
+}
+const STILL_VALID = new Set([
+  'headSha: a string', // valid, but for another head: no green line either
+  'agent: a string', 'bullets.*.text: a string', 'notRead.*: a string', 'bullets.*.where.path: a string',
+  'notRead: an array', 'notRead: an empty array', 'bullets: an empty array', 'notRead.*: missing', 'bullets.*: missing',
+  'bullets.*.where: missing', 'bullets.*.where.line: a number',
+])
+type Path = (string | number)[]
+const places = (v: unknown, at: Path = []): Path[] =>
+  v && typeof v === 'object' ? Object.keys(v).flatMap((k) => { const p = [...at, Array.isArray(v) ? Number(k) : k]; return [p, ...places((v as any)[k], p)] }) : []
+const objects = (v: unknown, at: Path = []): Path[] =>
+  v && typeof v === 'object' ? [...(Array.isArray(v) ? [] : [at]), ...Object.keys(v).flatMap((k) => objects((v as any)[k], [...at, Array.isArray(v) ? Number(k) : k]))] : []
+const changed = (base: unknown, at: Path, change: (parent: any, key: string | number) => void) => {
+  const copy = structuredClone(base) as any
+  const parent = at.slice(0, -1).reduce((o, k) => o[k], copy)
+  change(parent, at.at(-1)!)
+  return copy
+}
+function* wrongSummaries(base: Record<string, unknown>): Generator<{ name: string; s: unknown; stillValid: boolean }> {
+  for (const at of places(base)) {
+    const name = at.map((k) => (typeof k === 'number' ? '*' : k)).join('.')
+    const old = at.reduce((o: any, k) => o[k], base)
+    const all: [string, ((old: unknown) => unknown) | undefined][] = [['missing', undefined], ...Object.entries(WRONG)]
+    for (const [what, make] of all) {
+      const s = changed(base, at, (p, k) => (make ? (p[k] = make(old)) : Array.isArray(p) ? p.splice(k as number, 1) : delete p[k]))
+      yield { name: `${at.join('.')}: ${what}`, s, stillValid: STILL_VALID.has(`${name}: ${what}`) }
+    }
+  }
+  for (const at of objects(base)) yield { name: `${at.join('.') || 'the summary'}: an unknown extra key`, s: changed(base, [...at, 'extra'], (p, k) => (p[k] = 1)), stillValid: false }
+  for (const [what, make] of Object.entries(WRONG)) yield { name: `the summary itself: ${what}`, s: make(base), stillValid: false }
+}
+const noRisk = () => summary({ notRead: ['docs/big.md'], bullets: summary().bullets.filter((b) => b.topic !== 'risk') })
+const SWEPT = 908 // wrong summaries the sweep draws; a change to the fixtures or to WRONG changes it
+const green = (t: { root: FNode }) => texts(t.root).includes('Nothing risky found') || byClass(t.root, 'clear').length > 0
+
+test('the sweep: no wrong value in any field of a summary ever draws the green line', async () => {
+  assert.ok(green(await open({ 'pr.get': get({ summary: noRisk() }) })), 'a valid summary of this head with zero risks draws it')
+  assert.ok(!green(await open({ 'pr.get': get({ summary: summary() }) })), 'one with a risk does not')
+  let swept = 0
+  const drew: string[] = []
+  for (const [label, base] of [['no risk', noRisk()], ['one risk', summary()]] as const) {
+    assert.equal(summaryProblem(base), null, label)
+    for (const { name, s, stillValid } of wrongSummaries(base)) {
+      const t = await open({ 'pr.get': get({ summary: s }) })
+      assert.equal(summaryProblem(s) === null, stillValid, `${label}, ${name}: ${summaryProblem(s) ?? 'taken as valid'}`)
+      if (stillValid) {
+        // Still a valid summary, so the strict rule is not "never": it draws the line exactly when it is for this head and no risk is left.
+        assert.equal(green(t), (s as { headSha: unknown }).headSha === H && readSummary(s)!.risks.length === 0, `${label}, ${name}`)
+        continue
+      }
+      swept++
+      if (green(t)) drew.push(`${label}, ${name}`)
+      if (s !== null) assert.equal(byClass(t.root, 'line').length, 3, `${label}, ${name}: the diff is still drawn`)
+      if (s !== null && !byClass(t.root, 'field').length) assert.equal(byClass(t.root, 'unread').length, 1, `${label}, ${name}: the warning is drawn`)
+    }
+  }
+  assert.deepEqual(drew, [], 'these drew the green line')
+  assert.equal(swept, SWEPT)
 })
