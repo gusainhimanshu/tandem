@@ -1,5 +1,5 @@
 // The GitHub adapter (tasks 2, 7, 9, 10). Built here: me, pullRequestForBranch, pullRequest, files,
-// threads, comment. The rest throw "not built" until their task. Calls are the ones docs/domain.md names.
+// threads, comment, approve, requestChanges. The rest throw "not built" until their task. Calls are the ones docs/domain.md names.
 import type { Json } from '../core/deps.ts'
 import type { Anchor, ChangedFile, Comment, PullRequest, PullRequestRef, Repo, Thread, Verdict } from '../core/model.ts'
 import { notBuilt, type HostAdapter, type MakeAdapter } from './adapter.ts'
@@ -57,13 +57,28 @@ export function nextPath(link: string | undefined): string | null {
   return match[1]!.slice(API.length)
 }
 
+// GitHub's own words for a 422 (such as "Can not approve your own pull request"), so the person sees the
+// host's refusal as it is: its `errors`, else its `message`, on one line, at most 300 characters.
+function refusal(body: string): string {
+  let json: any
+  try {
+    json = JSON.parse(body)
+  } catch {
+    return ''
+  }
+  const errors = Array.isArray(json?.errors) ? json.errors.map((e: any) => (typeof e === 'string' ? e : str(e?.message))).filter(Boolean) : []
+  const words = (errors.length > 0 ? errors.join('; ') : str(json?.message)).replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 300)
+  return words ? `: ${words}` : ''
+}
+
 export const github: MakeAdapter = (transport: Transport): HostAdapter => {
   async function send(request: Request): Promise<{ json: any; link?: string }> {
     const response = await transport(request)
     if (response.status < 200 || response.status > 299) {
       const wait = Number(response.headers['retry-after'])
       const retryAfter = (response.status === 429 || response.status === 403) && Number.isFinite(wait) && wait >= 0 ? wait : undefined
-      throw new HostError(`GitHub ${request.method} ${request.path.split('?')[0]} answered ${response.status}`, response.status, retryAfter)
+      const words = response.status === 422 ? refusal(response.body) : ''
+      throw new HostError(`GitHub ${request.method} ${request.path.split('?')[0]} answered ${response.status}${words}`, response.status, retryAfter)
     }
     let json: any
     try {
@@ -274,10 +289,20 @@ export const github: MakeAdapter = (transport: Transport): HostAdapter => {
       return toComment(json, json.id)
     },
 
+    // A review at the named head (commit_id). GitHub accepts an older head, so actions.approve checks it first.
+    async approve(ref, headSha, note) {
+      if (!SHA.test(headSha)) throw new HostError('refused: not a commit SHA')
+      await send({ method: 'POST', path: `${prPath(ref)}/reviews`, body: { commit_id: headSha, event: 'APPROVE', ...(note ? { body: note } : {}) } })
+    },
+
+    async requestChanges(ref, headSha, body) {
+      if (!SHA.test(headSha)) throw new HostError('refused: not a commit SHA')
+      if (typeof body !== 'string' || body.trim() === '') throw new HostError('refused: asking for changes needs text') // GitHub requires a body
+      await send({ method: 'POST', path: `${prPath(ref)}/reviews`, body: { commit_id: headSha, event: 'REQUEST_CHANGES', body } })
+    },
+
     awaitingMyReview: notBuilt,
     editComment: notBuilt,
-    approve: notBuilt,
-    requestChanges: notBuilt,
     context: notBuilt
   }
 }

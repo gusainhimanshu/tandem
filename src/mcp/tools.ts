@@ -53,5 +53,18 @@ export const TOOL_LIST = [
       required: ['url'],
       additionalProperties: false
     }
+  },
+  {
+    name: 'tandem_approve',
+    description:
+      'Approve the pull request as the user, at the head commit you read. Only people approve here unless the user has let agents ' +
+      'approve in this repository (never a pull request from a fork) or allowed this one pull request at this head. ' +
+      'Refused if the pull request changed since you read it: read it again.',
+    inputSchema: {
+      type: 'object',
+      properties: { url, headSha: { type: 'string', description: 'The head commit you read, from tandem_get_pull_request.' } },
+      required: ['url', 'headSha'],
+      additionalProperties: false
+    }
   }
 ]

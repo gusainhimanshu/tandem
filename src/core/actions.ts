@@ -5,13 +5,60 @@ import { HostError } from '../hosts/transport.ts'
 import { parsePatch } from './diff.ts'
 import { agentBody, personBody, readMarker, type AgentText } from './marker.ts'
 import type { Actor, Anchor, Comment, PullRequestRef, Repo } from './model.ts'
+import type { Deps } from './deps.ts'
+import { takeAgentPermission } from './policy.ts'
 
 const MAX_BODY = 65_536 // GitHub's limit, on the body as sent (UTF-16 units, never fewer than GitHub's characters)
 
 export const refused = (why: string) => new HostError(`refused: ${why}`)
 
-export function createActions(adapterFor: (repo: Repo) => Promise<HostAdapter>) {
+// Verdicts run one at a time per pull request, across every caller: two approvals cannot share an allowance.
+const queue = new Map<string, Promise<unknown>>()
+function oneAtATime<T>(ref: PullRequestRef, work: () => Promise<T>): Promise<T> {
+  const key = `${ref.host}/${ref.path.toLowerCase()}#${ref.number}`
+  const run = (queue.get(key) ?? Promise.resolve()).catch(() => {}).then(work)
+  queue.set(key, run)
+  run.finally(() => queue.get(key) === run && queue.delete(key)).catch(() => {})
+  return run
+}
+
+// The head the caller decided on, checked against the head just read from the host, whatever a screen showed.
+async function atHead(adapter: HostAdapter, ref: PullRequestRef, expectedHead: string) {
+  if (typeof expectedHead !== 'string' || expectedHead === '') throw refused('a verdict names the head it was decided on')
+  const pr = await adapter.pullRequest(ref)
+  if (pr.head.sha !== expectedHead) throw refused('the pull request changed since it was read. Read it again.')
+  return pr
+}
+
+// `deps` (storage and clock) is needed only for an agent's approval: without it, every agent approval is refused.
+export function createActions(adapterFor: (repo: Repo) => Promise<HostAdapter>, deps?: Pick<Deps, 'now' | 'storage'>) {
   return {
+    // The only caller of HostAdapter.approve. A person may add a typed body; an agent's note names the
+    // agent, the head and why it may approve.
+    approve(actor: Actor, ref: PullRequestRef, expectedHead: string, body?: string): Promise<void> {
+      return oneAtATime(ref, async () => {
+        const adapter = await adapterFor(ref)
+        const pr = await atHead(adapter, ref, expectedHead)
+        let note = actor.kind === 'person' && body?.trim() ? textOf(actor, body) : undefined
+        if (actor.kind === 'agent') {
+          const why = deps ? await takeAgentPermission(deps, { ref, pr }) : null
+          if (!why) throw refused('Only people approve here. Ask the user to allow it in Tandem.')
+          note = textOf(actor, { text: `Approved at ${expectedHead}: ${why}.` })
+        }
+        await adapter.approve(ref, expectedHead, note)
+      })
+    },
+
+    requestChanges(actor: Actor, ref: PullRequestRef, expectedHead: string, body: string | AgentText): Promise<void> {
+      return oneAtATime(ref, async () => {
+        if (actor.kind === 'person' && (typeof body !== 'string' || body.trim() === '')) throw refused('asking for changes needs text')
+        const text = textOf(actor, body)
+        const adapter = await adapterFor(ref)
+        await atHead(adapter, ref, expectedHead)
+        await adapter.requestChanges(ref, expectedHead, text)
+      })
+    },
+
     // A line comment (anchor) or a comment on the whole pull request (null). The anchor sent is built
     // here from the diff at the head the caller read, never taken as given. A person's body is the text
     // they typed; an agent's is plain text with code in its own fields, never Markdown (marker.ts).
@@ -19,11 +66,7 @@ export function createActions(adapterFor: (repo: Repo) => Promise<HostAdapter>) 
       if (anchor !== null && !shapeOk(anchor)) throw refused('not a line anchor')
       if (actor.kind === 'person' && (typeof body !== 'string' || body.trim() === '')) throw refused('a comment needs text')
       if (actor.kind === 'agent' && anchor === null && (body as AgentText)?.suggestion !== undefined) throw refused('a suggestion needs a line to replace')
-      // Measured on what is sent: making text safe makes it longer, and nothing is ever cut.
-      const typed = typeof body === 'string' ? body.length : Object.values(body ?? {}).join('').length
-      const text = typed > MAX_BODY ? null : actor.kind === 'agent' ? made(() => agentBody(body as AgentText, actor.name)) : personBody(body as string)
-      const length = text?.length ?? typed
-      if (text === null || length > MAX_BODY) throw refused(`the comment is too long to post: ${length} characters once made safe, and GitHub takes 65,536`)
+      const text = textOf(actor, body)
       const adapter = await adapterFor(ref)
       const sent = anchor === null ? null : await onDiff(adapter, ref, anchor)
       const comment = await adapter.comment(ref, sent, text)
@@ -34,6 +77,16 @@ export function createActions(adapterFor: (repo: Repo) => Promise<HostAdapter>) 
 }
 
 export type Actions = ReturnType<typeof createActions>
+
+// A person's typed body, or an agent's plain text made safe (marker.ts). Measured on what is sent: making
+// text safe makes it longer, and nothing is ever cut.
+function textOf(actor: Actor, body: string | AgentText): string {
+  const typed = typeof body === 'string' ? body.length : Object.values(body ?? {}).join('').length
+  const text = typed > MAX_BODY ? null : actor.kind === 'agent' ? made(() => agentBody(body as AgentText, actor.name)) : personBody(body as string)
+  const length = text?.length ?? typed
+  if (text === null || length > MAX_BODY) throw refused(`the text is too long to post: ${length} characters once made safe, and GitHub takes 65,536`)
+  return text
+}
 
 // marker.ts refuses with a plain Error; a refusal's reason must reach the caller, as a HostError's does.
 function made(build: () => string): string {
