@@ -69,11 +69,14 @@ export function agentProse(text: string): string {
 // Code, exactly as written (an applied suggestion commits it), in a fence no line of it can close: backticks,
 // one longer than the longest run in the code. The caller puts it at column 0 after a blank line, and escaped
 // prose opens nothing that lasts past one, so the host reads this fence where it stands.
+// The code is its lines: a final newline ends the last line and adds no blank one ('x' and 'x\n' are the
+// same line; '\n' is one blank line, '' is none). Line ends are sent as \n: a host reads CRLF, CR and LF
+// in a body as the same line end, and a CR left next to the \n added here would merge with it and lose a line.
 function fence(info: string, code: string): string {
   if (/\0|tandem:v1/i.test(code)) throw new Error('refused: code that holds a NUL character or "tandem:v1" cannot be posted unchanged')
   const lines = code.replace(/\r\n?/g, '\n')
   let longest = 2
   for (const run of lines.matchAll(/`+/g)) longest = Math.max(longest, run[0].length)
   const ticks = '`'.repeat(longest + 1)
-  return `${ticks}${info}\n${lines && `${lines}\n`}${ticks}`
+  return `${ticks}${info}\n${lines}${lines === '' || lines.endsWith('\n') ? '' : '\n'}${ticks}`
 }

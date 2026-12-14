@@ -257,7 +257,7 @@ const CODES = [
 
 const PLAIN = ['p', 'em', 'strong', 'del', 'code', 'pre', 'ul', 'ol', 'li', 'blockquote', 'br', 'hr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'table', 'thead', 'tbody', 'tr', 'th', 'td']
 const enc = (code: string) => code.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
-const block = (info: string, code: string) => `<pre><code${info && ` class="language-${info}"`}>${enc(code.replace(/\r\n?/g, '\n'))}\n</code></pre>\n`
+const block = (info: string, code: string) => `<pre><code${info && ` class="language-${info}"`}>${enc(code.replace(/\r\n?/g, '\n').replace(/([^\n])$/, '$1\n'))}</code></pre>\n`
 
 // One body, checked whole: the code and the suggestion are the last blocks before Tandem's line, byte for
 // byte, in a fence with the info string Tandem chose; everything before them is plain.
@@ -306,6 +306,26 @@ test(`code and suggestions come out of the renderer byte for byte, after any tex
     }
   }
   assert.equal(render(agentBody({ suggestion: '' }, 'claude')).split('<p>')[0], '<pre><code class="language-suggestion"></code></pre>\n')
+})
+
+const suggested = (suggestion: string) => /<code class="language-suggestion">([\s\S]*)<\/code>/.exec(render(agentBody({ suggestion }, 'claude')))![1]
+
+test('a final newline ends the last line and adds no blank one: Apply commits the lines given, no more', () => {
+  assert.equal(agentBody({ suggestion: 'x = 1\n' }, 'claude'), agentBody({ suggestion: 'x = 1' }, 'claude'))
+  assert.equal(agentBody({ suggestion: 'x = 1\n' }, 'claude'), `\`\`\`suggestion\nx = 1\n\`\`\`${FOOTER}`)
+  assert.equal(agentBody({ code: 'a\nb\n', lang: 'ts' }, 'claude'), `\`\`\`ts\na\nb\n\`\`\`${FOOTER}`)
+  // none, one, two; then a blank line alone, and nothing (which deletes the line)
+  assert.deepEqual(['x = 1', 'x = 1\n', 'x = 1\n\n', '\n', ''].map(suggested), ['x = 1\n', 'x = 1\n', 'x = 1\n\n', '\n', ''])
+})
+
+test('line ends in code are sent as LF, on purpose: a CR beside the newline Tandem adds would merge with it and lose a line', () => {
+  assert.equal(agentBody({ code: 'l1\r\nl2\r\n' }, 'claude'), agentBody({ code: 'l1\nl2\n' }, 'claude'))
+  assert.equal(agentBody({ suggestion: 'a\rb' }, 'claude'), agentBody({ suggestion: 'a\nb' }, 'claude'))
+  assert.equal(agentBody({ suggestion: 'x\r\n' }, 'claude'), agentBody({ suggestion: 'x' }, 'claude'))
+  assert.equal(agentBody({ suggestion: 'x\r\r' }, 'claude'), agentBody({ suggestion: 'x\n\n' }, 'claude'))
+  assert.deepEqual(['l1\r\nl2\r\n', 'a\rb', 'x\r\r'].map(suggested), ['l1\nl2\n', 'a\nb\n', 'x\n\n'])
+  // Sent as given, the CR that ends 'x\r' and the \n Tandem adds are one line end to a renderer: the line 'x\r' meant is gone.
+  assert.equal(render('```suggestion\nx\r\n```'), '<pre><code class="language-suggestion">x\r\n</code></pre>')
 })
 
 test('the info string is suggestion, a language on the fixed list, or nothing: no viewer, however it is spelled', () => {
