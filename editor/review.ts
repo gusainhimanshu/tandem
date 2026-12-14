@@ -103,11 +103,24 @@ const hits = (side: 'old' | 'new', line: number | undefined, row: Row) =>
   side === 'old' ? row.kind !== '+' && line === row.oldLine : row.kind !== '-' && line === row.newLine
 const onRow = (a: Anchor, file: ChangedFile, row: Row) => a.path === file.path && hits(a.side, a.side === 'old' ? a.oldLine : a.newLine, row)
 
-// A comment typed but not sent. Kept across a reload: put back on its line, or listed apart when the line is gone.
-export type Draft = { path: string; side: 'old' | 'new'; line: number; text: string }
+// A comment typed but not sent. Drafts live in one model per tab, never in the page, so a reload neither loses
+// nor repeats one. Each keeps the row it was typed on (file, side, both line numbers, the row's text) and leaves
+// the model exactly when its comment.post succeeds, or when the person cancels or discards it.
+export type Draft = { path: string; side: 'old' | 'new'; oldLine?: number; newLine?: number; row: string; text: string; sending?: boolean }
+const models = new WeakMap<Env, Set<Draft>>()
+const draftsOf = (env: Env) => models.get(env) ?? (models.set(env, new Set()), models.get(env)!)
+const sideOf = (r: Row): 'old' | 'new' => (r.kind === '-' ? 'old' : 'new')
+
+// Where a kept draft goes back after a reload, as a row index, or -1 to list it apart. It needs the same file,
+// side and row text: at the same line number, or, if the line moved, only when that text is on exactly one row
+// of that side in the file. A row whose text changed never gets it: the person did not write about that code.
+export function placeFor(d: Draft, path: string, rows: Row[]): number {
+  if (path !== d.path) return -1
+  const same = rows.flatMap((r, i) => (sideOf(r) === d.side && r.text === d.row ? [i] : []))
+  const at = same.find((i) => (d.side === 'old' ? rows[i]!.oldLine === d.oldLine : rows[i]!.newLine === d.newLine))
+  return at ?? (same.length === 1 ? same[0]! : -1)
+}
 let run = 0 // the current start(); an older one stops at its next await
-let live = new Set<{ path: string; side: 'old' | 'new'; line: number; area: HTMLTextAreaElement }>()
-const drafts = (): Draft[] => [...live].filter((d) => d.area.value.trim()).map(({ area, ...d }) => ({ ...d, text: area.value }))
 let uid = 0
 
 const MARKER = /\n?\[\/\/\]: # \(tandem:v1 [^\n]*\)\s*$/ // Tandem's marker line: hidden on screen, it is markdown's invisible comment
@@ -150,26 +163,36 @@ function ago(iso: string, now: number) {
 }
 
 // ---- The tab ----
-export async function start(env: Env, kept: Draft[] = []): Promise<void> {
+export async function start(env: Env): Promise<void> {
   D = env.doc
   const runId = ++run
-  live = new Set()
+  const drafts = draftsOf(env)
+  for (const d of drafts) if (!d.text.trim() && !d.sending) drafts.delete(d) // an empty box is not kept
   const now = env.now ?? Date.now
   const root = env.root
-  const reload = () => void start(env, drafts())
+  const reload = () => void start(env)
   const show = (...nodes: Child[]) => {
     root.replaceChildren()
     append(root, nodes)
   }
-  // A kept draft that is not on a line: its text in a box of its own, to copy or send again on the right line.
+  // A kept draft that is not on a line: its text in a box of its own, to copy, or to paste into a box the person
+  // opens on the row they mean. It has no Comment button: it is never sent to a row the person did not choose.
   const draftBox = (d: Draft, why: string) => {
     const id = `d${++uid}`
-    const area = h('textarea', { id, rows: 3 }) as HTMLTextAreaElement
+    const area = h('textarea', { id, rows: 3, oninput: () => (d.text = area.value) }) as HTMLTextAreaElement
     area.value = d.text
-    live.add({ path: d.path, side: d.side, line: d.line, area })
-    return h('div', { class: 'box draft' }, h('label', { for: id }, `Your comment for ${d.side} line ${d.line} of ${d.path}, not sent: ${why}`), area)
+    const line = d.side === 'old' ? d.oldLine : d.newLine
+    const box = h(
+      'div',
+      { class: 'box draft' },
+      h('label', { for: id }, `Your comment on ${d.side} line ${line} of ${d.path} (${d.row.trim() || 'a blank line'}), not sent: ${why}`),
+      area,
+      h('div', { class: 'acts' }, h('button', { class: 'btn btn-ghost', type: 'button', onclick: () => (drafts.delete(d), box.parentNode?.removeChild(box)) }, 'Discard')),
+    )
+    return box
   }
-  const keptNow = (why: string) => (kept.length ? h('section', { class: 'loose', 'aria-label': 'Comments not sent' }, ...kept.map((d) => draftBox(d, why))) : null)
+  const kept = () => [...drafts].filter((d) => d.text.trim())
+  const keptNow = (why: string) => (kept().length ? h('section', { class: 'loose', 'aria-label': 'Comments not sent' }, ...kept().map((d) => draftBox(d, why))) : null)
   const status = (title: string, text: string, action?: Node) =>
     show(h('div', { class: 'state', role: 'status' }, h('h1', {}, title), h('p', {}, text), action), keptNow('the pull request is not shown'))
 
@@ -211,7 +234,7 @@ export async function start(env: Env, kept: Draft[] = []): Promise<void> {
   // A comment: an agent's is the labelled teal band; anything else is a bubble with the account name.
   const note = (c: Comment) => {
     const when = h('span', { title: c.createdAt }, ago(c.createdAt, now()))
-    const body = h('p', { class: 'text' }, c.body.replace(MARKER, ''))
+    const body = h('p', { class: 'text' }, c.body) // a person's body as written: a marker-shaped line of theirs stays visible
     if (c.agent) {
       const parts = agentParts(c.body).map((p) =>
         p.kind === 'text' ? h('p', { class: 'text' }, p.text) : h('div', { class: 'code' }, p.kind === 'suggestion' ? h('p', { class: 'muted' }, 'Suggested change') : null, h('pre', { class: 'mono' }, p.text)),
@@ -285,7 +308,7 @@ export async function start(env: Env, kept: Draft[] = []): Promise<void> {
     return { f, art, mark }
   })
 
-  const placedDrafts = new Set<Draft>()
+  const placedDrafts = new Set<Draft>() // in this run; each draft is drawn once, on its row or apart
   for (const { f, art, mark } of articles) {
     let answer: PluginRequestOutput<'pr.file'>
     try {
@@ -310,8 +333,9 @@ export async function start(env: Env, kept: Draft[] = []): Promise<void> {
     append(art, [table(f, answer.rows)])
   }
   for (const t of threads) if (!placed.has(t)) loose.appendChild(h('div', { class: 'loose-item' }, t.anchor ? h('p', { class: 'mono muted' }, `${t.anchor.path}:${t.anchor.newLine ?? t.anchor.oldLine ?? ''}${t.outdated ? ' (outdated)' : ''}`) : null, thread(t)))
-  for (const d of kept) if (!placedDrafts.has(d)) loose.appendChild(draftBox(d, 'that line is not in the diff now'))
-  if (threads.some((t) => !placed.has(t)) || kept.some((d) => !placedDrafts.has(d))) loose.removeAttribute('hidden')
+  const apart = kept().filter((d) => !placedDrafts.has(d))
+  for (const d of apart) loose.appendChild(draftBox(d, 'that line changed or is gone since you wrote this'))
+  if (threads.some((t) => !placed.has(t)) || apart.length) loose.removeAttribute('hidden')
 
   // One file's diff: one tab stop; arrows move between lines; Enter, Space or a click opens a comment box.
   function table(f: ChangedFile, rows: Row[]) {
@@ -363,43 +387,47 @@ export async function start(env: Env, kept: Draft[] = []): Promise<void> {
       }
     }
     const boxes = new Map<HTMLElement, HTMLTextAreaElement>()
-    function open(tr: HTMLElement, r: Row, text?: string) {
+    // A box on a row, for a new draft or a kept one put back here (which then takes this row's place).
+    function open(tr: HTMLElement, r: Row, kept?: Draft) {
       const existing = boxes.get(tr)
       if (existing) return existing.focus()
       for (const t of trs) t.setAttribute('tabindex', t === tr ? '0' : '-1')
-      const side = r.kind === '-' ? 'old' : 'new'
-      const line = (side === 'old' ? r.oldLine : r.newLine)!
-      const where = `${side} line ${line} of ${f.path}`
+      const d: Draft = Object.assign(kept ?? { text: '' }, { path: f.path, side: sideOf(r), oldLine: r.oldLine, newLine: r.newLine, row: r.text })
+      drafts.add(d)
+      placedDrafts.add(d) // drawn here in this run, so never also listed apart
+      const where = `${d.side} line ${d.side === 'old' ? r.oldLine : r.newLine} of ${f.path}`
       const id = `c${++uid}`
-      const area = h('textarea', { id, rows: 3, placeholder: 'Leave a comment' }) as HTMLTextAreaElement
-      if (text !== undefined) area.value = text
-      const entry = { path: f.path, side: side as 'old' | 'new', line, area }
-      live.add(entry)
+      const area = h('textarea', { id, rows: 3, placeholder: 'Leave a comment', oninput: () => (d.text = area.value) }) as HTMLTextAreaElement
+      area.value = d.text
       const err = h('p', { class: 'err', role: 'alert' })
       const send = h('button', { class: 'btn btn-primary', type: 'submit' }, 'Comment') as HTMLButtonElement
       const close = () => {
         boxes.delete(tr)
-        live.delete(entry)
+        drafts.delete(d)
         body.removeChild(row)
         tr.focus()
       }
       const cancel = h('button', { class: 'btn btn-ghost', type: 'button', onclick: close }, 'Cancel')
       const submit = async (e?: Event) => {
         e?.preventDefault()
-        const text = area.value
-        if (!text.trim() || send.disabled) return
+        d.text = area.value
+        // One send at a time per draft, from any box of any run; a draft already sent has left the model.
+        if (!d.text.trim() || send.disabled || d.sending || !drafts.has(d)) return
         send.disabled = true
+        d.sending = true
         err.replaceChildren()
         try {
-          const c = (await env.request('comment.post', { ref, anchor: anchorFor(pr, f, r), body: text })) as Comment
+          const c = (await env.request('comment.post', { ref, anchor: anchorFor(pr, f, r), body: d.text })) as Comment
+          drafts.delete(d)
           boxes.delete(tr)
-          live.delete(entry)
-          body.replaceChild(h('tr', { class: 'cm' }, h('td', { colspan: 4 }, h('div', { class: 'thread' }, note({ ...c, agent: undefined, login: c.login || me })))), row)
+          if (row.parentNode) body.replaceChild(h('tr', { class: 'cm' }, h('td', { colspan: 4 }, h('div', { class: 'thread' }, note({ ...c, agent: undefined, login: c.login || me })))), row)
           tr.focus()
         } catch (x) {
           append(err, [`Not sent: ${message(x)} Your text is kept.`, ' '])
           err.appendChild(h('button', { class: 'link', type: 'button', onclick: reload }, 'Reload the pull request'))
           send.disabled = false
+        } finally {
+          d.sending = false
         }
       }
       area.addEventListener('keydown', (e) => {
@@ -413,16 +441,15 @@ export async function start(env: Env, kept: Draft[] = []): Promise<void> {
       let after: Node = tr
       while (after.nextSibling && (after.nextSibling as HTMLElement).getAttribute?.('class') === 'cm') after = after.nextSibling
       body.insertBefore(row, after.nextSibling)
-      if (text === undefined) area.focus()
+      if (!kept) area.focus()
     }
-    for (const d of kept)
-      if (d.path === f.path && !placedDrafts.has(d)) {
-        const i = rows.findIndex((r) => hits(d.side, d.line, r))
-        if (i >= 0) {
-          placedDrafts.add(d)
-          open(trs[i], rows[i], d.text)
-        }
+    for (const d of kept()) {
+      const i = placedDrafts.has(d) ? -1 : placeFor(d, f.path, rows)
+      if (i >= 0 && !boxes.has(trs[i]!)) {
+        placedDrafts.add(d)
+        open(trs[i]!, rows[i]!, d)
       }
+    }
     return h('div', { class: 'scroll' }, h('table', { class: 'diff', 'aria-label': `Diff of ${f.path}. Arrow keys move between lines; Enter opens a comment box.` }, body))
   }
 }

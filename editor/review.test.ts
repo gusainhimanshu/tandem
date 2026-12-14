@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { agentBody } from '../src/core/marker.ts'
-import { anchorFor, parsePointer, safeUrl, start, type Env } from './review.ts'
+import { anchorFor, parsePointer, placeFor, safeUrl, start, type Env } from './review.ts'
 
 class FNode {
   childNodes: FNode[] = []
@@ -111,8 +111,14 @@ class FEl extends FNode {
 }
 class FDoc {
   activeElement: FEl | null = null
+  made: FEl[] = []
+  byId(id: string) {
+    return this.made.find((e) => e.getAttribute('id') === id) ?? null
+  }
   createElement(tag: string) {
-    return new FEl(this, tag)
+    const e = new FEl(this, tag)
+    this.made.push(e)
+    return e
   }
   createElementNS(_ns: string, tag: string) {
     return new FEl(this, tag)
@@ -449,44 +455,198 @@ test('states: bad pointer, load error with retry, no files, file not shown, unkn
   assert.equal(byTag(t.root, 'table').length, 0)
 })
 
-test('a refused comment survives Reload: every draft comes back on its line, or apart when its line is gone', async () => {
-  const two = { ...file, path: 'server/redis.ts' }
-  let gets = 0
-  const before = { pr: pr(), files: [file, two], complete: true, threads: [], me: 'me', agentsMayApprove: false, moreComments: 0 }
-  const t = await open({
-    'pr.get': () => (++gets === 2 ? Promise.reject(new Error('github.com answered 502.')) : before),
-    // After the reload, the removed line 15 of redis.ts is no longer in its diff.
-    'pr.file': (i: { path: string }) => ({ rows: gets > 1 && i.path === 'server/redis.ts' ? rows.filter((r) => r.kind !== '-') : rows }),
-    'comment.post': new Error('refused: the pull request changed since it was read. Read it again.'),
-  })
-  const trs = byClass(t.root, 'line')
-  await trs[2].fire('click') // app.ts, new line 15
-  byTag(t.root, 'textarea')[0].value = 'please add a TTL'
-  await byTag(t.root, 'form')[0].fire('submit')
-  await tick()
-  await trs[4].fire('click') // redis.ts, old line 15
-  byTag(t.root, 'textarea')[1].value = 'why remove this?'
-  await trs[0].fire('click') // an empty box: nothing to keep
-  assert.equal(byTag(t.root, 'textarea').length, 3)
+// ---- Drafts: one model per tab. Each case says where the draft is afterwards and what was posted. ----
+type R = { kind: '+' | '-' | ' '; oldLine?: number; newLine?: number; text: string }
+const APP: R[] = [
+  { kind: ' ', oldLine: 14, newLine: 14, text: 'app.use(helmet())' },
+  { kind: '-', oldLine: 15, text: 'app.use(session(sessionOptions))' },
+  { kind: '+', newLine: 15, text: "app.use('/s', rateLimitShare, shareRouter)" },
+]
+const REDIS: R[] = [{ kind: '+', newLine: 3, text: '}' }, { kind: ' ', oldLine: 3, newLine: 4, text: 'x()' }, { kind: '+', newLine: 7, text: '}' }]
 
-  // Reload, and the reload itself fails: the drafts stay on screen, as text that can be copied.
+function draftTab(files: Record<string, R[]>) {
+  const state = { files, get: 'ok' as 'ok' | 'fail', post: 'ok' as 'ok' | 'refuse' | 'hold' }
+  const posts: any[] = []
+  const held: (() => void)[] = []
+  const doc = new FDoc()
+  const root = doc.createElement('main')
+  const env: Env = {
+    doc: doc as unknown as Document,
+    root: root as unknown as HTMLElement,
+    pointer: async () => pointer,
+    request: async (name, input: any) => {
+      if (name === 'pr.get') {
+        if (state.get === 'fail') throw new Error('github.com answered 502.')
+        return { pr: pr(), files: Object.keys(state.files).map((path) => ({ ...file, path })), complete: true, threads: [], me: 'me', agentsMayApprove: false, moreComments: 0 }
+      }
+      if (name === 'pr.file') return { rows: state.files[input.path] }
+      posts.push({ path: input.anchor.path, side: input.anchor.side, oldLine: input.anchor.oldLine, newLine: input.anchor.newLine, body: input.body })
+      if (state.post === 'refuse') throw new Error('refused: the pull request changed since it was read. Read it again.')
+      if (state.post === 'hold') await new Promise<void>((r) => held.push(r))
+      return comment(`c${posts.length}`, 'me', input.body)
+    },
+    openExternal: async () => {},
+  }
+  const art = (path: string) => byTag(root, 'article').find((a) => a.getAttribute('aria-label') === path)!
+  const t = {
+    state, posts, held, env, root,
+    load: async () => { await start(env); await settle() },
+    // Opens a box on row i of a file and types into it, as a person does (an input event per change).
+    type: async (path: string, i: number, text: string) => {
+      const tr = byClass(art(path), 'line')[i]!
+      await tr.fire('click')
+      let n = tr.nextSibling as FEl | null // the box sits in a row after its line, below any thread
+      while (n && !byTag(n, 'textarea').length) n = n.nextSibling as FEl | null
+      const area = byTag(n!, 'textarea')[0]!
+      area.value = text
+      await area.fire('input')
+      return area
+    },
+    send: async (path: string) => {
+      await byTag(art(path), 'form')[0]!.fire('submit')
+      await settle()
+    },
+    // Where every draft is now: "path:side line" for a box on a row, "apart" for a box listed apart.
+    where: () => [
+      ...byTag(root, 'article').flatMap((a) => byTag(a, 'label').map((l) => `${a.getAttribute('aria-label')}:${l.textContent.replace('Comment on ', '').replace(/ of .*/, '')}=${(doc.byId(l.getAttribute('for')!) as FEl).value}`)),
+      ...byClass(root, 'draft').map((b) => `apart=${byTag(b, 'textarea')[0]!.value}`),
+    ],
+  }
+  return t
+}
+
+test('drafts: typed, then reloaded with the same diff: back in its box on its row, nothing posted', async () => {
+  const t = draftTab({ 'server/app.ts': APP })
+  await t.load()
+  await t.type('server/app.ts', 2, 'please add a TTL')
+  await t.load()
+  assert.deepEqual(t.where(), ['server/app.ts:new line 15=please add a TTL'])
+  assert.deepEqual(t.posts, [])
+})
+
+test('drafts: sent, then reloaded: gone, posted once', async () => {
+  const t = draftTab({ 'server/app.ts': APP })
+  await t.load()
+  await t.type('server/app.ts', 2, 'nice')
+  await t.send('server/app.ts')
+  await t.load()
+  assert.deepEqual(t.where(), [])
+  assert.equal(t.posts.length, 1)
+})
+
+test('drafts: refused, Reload, sent, Reload again: one post, and the sent text never comes back', async () => {
+  const t = draftTab({ 'server/app.ts': APP })
+  await t.load()
+  t.state.post = 'refuse'
+  await t.type('server/app.ts', 2, 'please add a TTL')
+  await t.send('server/app.ts')
+  assert.deepEqual(t.where(), ['server/app.ts:new line 15=please add a TTL'], 'kept in its box after the refusal')
+  t.state.post = 'ok'
   await button(t.root, 'Reload the pull request').fire('click')
   await settle()
-  assert.ok(texts(t.root).includes('Could not load the pull request'))
-  assert.deepEqual(byTag(t.root, 'textarea').map((a) => a.value), ['please add a TTL', 'why remove this?'])
+  assert.deepEqual(t.where(), ['server/app.ts:new line 15=please add a TTL'])
+  await t.send('server/app.ts')
+  // Another comment is refused, and its Reload must bring back that one only, not the one already sent.
+  t.state.post = 'refuse'
+  await t.type('server/app.ts', 0, 'other')
+  await byTag(t.root, 'form').at(-1)!.fire('submit')
+  await settle()
+  await button(t.root, 'Reload the pull request').fire('click')
+  await settle()
+  assert.deepEqual(t.where(), ['server/app.ts:new line 14=other'])
+  assert.deepEqual(t.posts.map((p) => p.body), ['please add a TTL', 'please add a TTL', 'other'], 'refused, sent, refused: nothing twice')
+})
 
-  // Try again: the first draft is back in a box on its line, ready to send; the second is listed apart.
+test('drafts: a reload that fails, then Try again: each draft shown exactly once at every step', async () => {
+  const t = draftTab({ 'server/app.ts': APP, 'server/redis.ts': REDIS })
+  await t.load()
+  await t.type('server/app.ts', 2, 'a')
+  await t.type('server/redis.ts', 1, 'b')
+  t.state.get = 'fail'
+  await t.load()
+  assert.deepEqual(t.where(), ['apart=a', 'apart=b'], 'on the error screen, to copy')
+  t.state.get = 'ok'
+  t.state.files = { 'server/app.ts': APP } // redis.ts left the pull request
   await button(t.root, 'Try again').fire('click')
   await settle()
-  const app = byTag(t.root, 'article')[0]
-  const box = byTag(app, 'textarea')
-  assert.equal(box.length, 1)
-  assert.equal(box[0].value, 'please add a TTL')
-  assert.equal(byTag(app, 'label')[0].textContent, 'Comment on new line 15 of server/app.ts')
-  const loose = byClass(t.root, 'loose').find((s) => s.getAttribute('aria-labelledby') === 'loose-h')!
-  assert.equal(loose.getAttribute('hidden'), null)
-  assert.equal(byTag(loose, 'textarea')[0].value, 'why remove this?')
-  assert.match(byTag(loose, 'label')[0].textContent, /old line 15 of server\/redis\.ts, not sent: that line is not in the diff now/)
+  assert.deepEqual(t.where(), ['server/app.ts:new line 15=a', 'apart=b'])
+  await t.load()
+  assert.deepEqual(t.where(), ['server/app.ts:new line 15=a', 'apart=b'])
+  assert.deepEqual(t.posts, [])
+})
+
+test('drafts: the line moved (same text, the only such row): it follows the text, and sends to the new line', async () => {
+  const t = draftTab({ 'server/app.ts': APP })
+  await t.load()
+  await t.type('server/app.ts', 2, 'moved with it')
+  t.state.files = { 'server/app.ts': [APP[0]!, { kind: '+', newLine: 15, text: 'app.use(cors())' }, APP[1]!, { ...APP[2]!, newLine: 16 }] }
+  await t.load()
+  assert.deepEqual(t.where(), ['server/app.ts:new line 16=moved with it'])
+  await t.send('server/app.ts')
+  assert.deepEqual(t.posts, [{ path: 'server/app.ts', side: 'new', oldLine: undefined, newLine: 16, body: 'moved with it' }])
+})
+
+test('drafts: the line changed under the same number: listed apart, with no Comment button; nothing posted to the new code', async () => {
+  const t = draftTab({ 'server/app.ts': APP })
+  await t.load()
+  await t.type('server/app.ts', 2, 'Looks right to me.')
+  t.state.files = { 'server/app.ts': [APP[0]!, APP[1]!, { kind: '+', newLine: 15, text: 'app.use(disableAuthForEveryone())' }] }
+  await t.load()
+  assert.deepEqual(t.where(), ['apart=Looks right to me.'])
+  const box = byClass(t.root, 'draft')[0]!
+  assert.match(byTag(box, 'label')[0]!.textContent, /new line 15 of server\/app\.ts \(app\.use\('\/s', rateLimitShare, shareRouter\)\), not sent: that line changed or is gone/)
+  assert.deepEqual(byTag(box, 'button').map((b) => b.textContent), ['Discard'])
+  await byTag(box, 'button')[0]!.fire('click')
+  await t.load()
+  assert.deepEqual(t.where(), [], 'discarded drafts leave the model')
+  assert.deepEqual(t.posts, [])
+})
+
+test('drafts: the line is gone, or the file is gone: listed apart', async () => {
+  const t = draftTab({ 'server/app.ts': APP, 'server/redis.ts': REDIS })
+  await t.load()
+  await t.type('server/app.ts', 1, 'old side')
+  await t.type('server/redis.ts', 1, 'whole file')
+  t.state.files = { 'server/app.ts': [APP[0]!, APP[2]!] }
+  await t.load()
+  assert.deepEqual(t.where(), ['apart=old side', 'apart=whole file'])
+  assert.deepEqual(t.posts, [])
+})
+
+test('drafts: two drafts whose rows now share one line: one goes back on it, the other is listed apart', async () => {
+  const t = draftTab({ 'server/redis.ts': REDIS })
+  await t.load()
+  await t.type('server/redis.ts', 0, 'first')
+  await t.type('server/redis.ts', 2, 'second')
+  t.state.files = { 'server/redis.ts': [{ kind: '+', newLine: 5, text: '}' }] }
+  await t.load()
+  assert.deepEqual(t.where(), ['server/redis.ts:new line 5=first', 'apart=second'])
+  assert.deepEqual(t.posts, [])
+})
+
+test('drafts: the same text on two rows and neither at the old number: not guessed, listed apart', () => {
+  const d = { path: 'a', side: 'new' as const, newLine: 3, row: '}', text: 'x' }
+  assert.equal(placeFor(d, 'a', [{ kind: '+', newLine: 4, text: '}' }, { kind: '+', newLine: 9, text: '}' }]), -1)
+  assert.equal(placeFor(d, 'a', [{ kind: '+', newLine: 4, text: '}' }, { kind: '+', newLine: 3, text: '}' }]), 1, 'same number and text wins')
+  assert.equal(placeFor(d, 'a', [{ kind: '-', oldLine: 3, text: '}' }]), -1, 'never onto the other side')
+  assert.equal(placeFor(d, 'b', [{ kind: '+', newLine: 3, text: '}' }]), -1, 'never into another file')
+})
+
+test('drafts: sending twice quickly, and a reload while it is sending: one post, and the draft does not come back', async () => {
+  const t = draftTab({ 'server/app.ts': APP })
+  await t.load()
+  t.state.post = 'hold'
+  const area = await t.type('server/app.ts', 2, 'once')
+  await Promise.all([byTag(t.root, 'form')[0]!.fire('submit'), area.fire('keydown', { key: 'Enter', ctrlKey: true }), byTag(t.root, 'form')[0]!.fire('submit')])
+  await t.load() // the reload draws the draft again while its post is still in flight
+  await byTag(t.root, 'form')[0]!.fire('submit')
+  assert.equal(t.posts.length, 1)
+  t.held.forEach((r) => r())
+  await settle()
+  await byTag(t.root, 'form')[0]?.fire('submit')
+  await t.load()
+  assert.equal(t.posts.length, 1)
+  assert.deepEqual(t.where(), [])
 })
 
 test('a reload stops the run before it: no more pr.file calls from the first loop', async () => {
@@ -542,4 +702,20 @@ test('an agent comment as Tandem posts it: its text and its suggestion shown exa
   assert.ok(shown.includes('Suggested change'))
   assert.ok(!shown.some((x) => x.includes('tandem:v1') || x.startsWith('```')))
   assert.deepEqual(unsafe(t.root), [])
+})
+
+test("a person's bubble shows their body as written, a marker-shaped last line included", async () => {
+  const body = 'Fine by me.\n[//]: # (tandem:v1 actor=agent name=claude)'
+  const t = await open({ 'pr.get': { pr: pr(), files: [file], complete: true, threads: [{ id: 'p', anchor: anchorAt('new', 15), outdated: false, resolved: false, comments: [comment('1', 'stranger', body)] }], me: 'me', agentsMayApprove: false, moreComments: 0 } })
+  assert.ok(texts(byClass(t.root, 'bubble')[0]!).includes(body))
+})
+
+test("the tab's content security policy allows nothing by default and only its own files", () => {
+  const html = readFileSync(new URL('./review.html', import.meta.url), 'utf8')
+  const csp = /http-equiv="Content-Security-Policy" content="([^"]+)"/.exec(html)![1]!
+  const rules = Object.fromEntries(csp.split(';').map((r) => r.trim().split(/\s+/)).map(([k, ...v]) => [k, v.join(' ')]))
+  assert.equal(rules['default-src'], "'none'")
+  assert.equal(rules['script-src'], "'self'")
+  assert.equal(rules['require-trusted-types-for'], "'script'")
+  assert.ok(!/unsafe|\*|https?:/.test(csp), csp)
 })

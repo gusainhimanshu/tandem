@@ -111,40 +111,43 @@ export function createPulls(
       const all = (await deps.workspaces())
         .filter((w) => (w.hostId === null || w.hostId === 'local') && w.branch)
         .sort((x, y) => Number(y.id === first) - Number(x.id === first))
-      const found: (Row | null)[] = all.map(() => null)
+      // Each workspace ends in exactly one state: a row, no pull request, or (left undefined) not checked:
+      // a timeout, a host error, or still running at the deadline. Nothing arriving later changes the answer.
+      const found: (Row | null | undefined)[] = all.map(() => undefined)
 
       // One workspace: two local git calls; a host call only when its remote is on a host Tandem knows.
-      async function lookup(ws: Workspace, i: number) {
-        const remote = await deps.run('git', ['remote', 'get-url', 'origin'], { cwd: ws.path, timeoutMs: limits.EACH_MS })
+      async function lookup(ws: Workspace, ms: number): Promise<Row | null> {
+        const remote = await deps.run('git', ['remote', 'get-url', 'origin'], { cwd: ws.path, timeoutMs: ms })
         const repo = remote.code === 0 ? repoFromRemote(remote.stdout.trim(), gitlabHosts) : null
-        if (!repo) return
+        if (!repo) return null
         try {
-          const head = await deps.run('git', ['rev-parse', 'HEAD'], { cwd: ws.path, timeoutMs: limits.EACH_MS })
+          const head = await deps.run('git', ['rev-parse', 'HEAD'], { cwd: ws.path, timeoutMs: ms })
           const adapter = await adapterFor(repo)
           const ref = await adapter.pullRequestForBranch(repo, ws.branch!, head.code === 0 ? head.stdout.trim() : '')
-          if (!ref) return
+          if (!ref) return null
           const pr = await adapter.pullRequest(ref)
           // shortcut: the model carries no updated time, so a row shows when it was listed; upgrade if the panel sorts by it.
-          found[i] = { ref: pr.ref, title: pr.title, updatedAt: deps.now() }
+          return { ref: pr.ref, title: pr.title, updatedAt: deps.now() }
         } catch (error) {
-          // A HostError names the call and status only; anything else is not repeated.
-          deps.log(`prs.list: ${repo.host}/${repo.path} skipped: ${error instanceof HostError ? error.message : 'error'}`)
+          // A HostError names the call and status only; anything else is not repeated. Counted as not checked.
+          deps.log(`prs.list: ${repo.host}/${repo.path} not checked: ${error instanceof HostError ? error.message : 'error'}`)
+          throw error
         }
       }
 
       let next = 0
-      let checked = 0
       let due = false
       const worker = async () => {
         while (!due && next < all.length) {
           const i = next++
-          await within(limits.EACH_MS, lookup(all[i]!, i)).then(
-            () => checked++,
-            () => deps.log(`prs.list: a workspace timed out after ${limits.EACH_MS} ms`)
+          const ms = all[i]!.id === first ? limits.ALL_MS : limits.EACH_MS // the focused workspace may use the whole deadline
+          await within(ms, lookup(all[i]!, ms)).then(
+            (row) => void (due || (found[i] = row)),
+            () => deps.log(`prs.list: a workspace was not checked within ${ms} ms`)
           )
         }
       }
-      await within(limits.ALL_MS, Promise.all(Array.from({ length: Math.min(limits.LOOKUPS, all.length) }, worker))).catch(() => (due = true))
+      await within(limits.ALL_MS, Promise.all(Array.from({ length: Math.min(limits.LOOKUPS, all.length) }, worker))).catch(() => {})
       due = true
 
       const mine = new Map<string, Row>()
@@ -152,7 +155,7 @@ export function createPulls(
         const key = row && `${row.ref.host}/${row.ref.path}#${row.ref.number}`
         if (row && key && !mine.has(key)) mine.set(key, row)
       }
-      const unchecked = all.length - checked
+      const unchecked = found.filter((row) => row === undefined).length
       return { mine: [...mine.values()], waiting: [], nextCheckAt: 0, ...(unchecked > 0 ? { unchecked } : {}) }
     },
 

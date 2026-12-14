@@ -31,8 +31,6 @@ const KIND: Record<HostKind, { label: string; host: string; cli?: string }> = {
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 const signedIn = (h: Host) => h.source !== 'none' && !!h.login // a token the host refused has no login
-// shortcut: tokenStored is in HostStatus (src/hosts/auth.ts) but not yet in auth.status's declared output (src/handlers/auth.ts, not this task's file); read it here until that line is added.
-const tokenStored = (h: Host) => (h as Host & { tokenStored?: boolean }).tokenStored === true
 const target = (f: { kind: HostKind; host: string }) => `${f.kind}:${f.host}`
 const urlOf = (text: string) => {
   try {
@@ -338,7 +336,7 @@ function Hosts() {
   if (a.state === 'loading') return <Skeleton lines={2} label="Loading sign-in state" />
   if (a.state === 'error') return <Failed what="Could not read sign-in state" why={a.message} />
   const anySignedIn = a.value.some(signedIn)
-  const rows = a.value.filter((h) => signedIn(h) || h.needed || tokenStored(h))
+  const rows = a.value.filter((h) => signedIn(h) || h.needed || h.tokenStored)
   return (
     <Stack gap="sm">
       <Heading level={2}>Git hosts</Heading>
@@ -350,15 +348,15 @@ function Hosts() {
               icon={signedIn(h) ? 'check' : 'warning'}
               title={h.host}
               description={
-                !signedIn(h) ? (tokenStored(h) ? 'Not signed in.' : 'Not signed in. Press to connect.')
+                !signedIn(h) ? (h.tokenStored ? 'Not signed in.' : 'Not signed in. Press to connect.')
                 : h.source === 'cli' ? `Signed in with ${KIND[h.kind].cli} as ${h.login}`
                 : `Signed in with a token as ${h.login}`
               }
-              onPress={signedIn(h) || tokenStored(h) ? undefined : () => pickHost(h.kind, h.host)} // a pressable row cannot hold the Forget button
+              onPress={signedIn(h) || h.tokenStored ? undefined : () => pickHost(h.kind, h.host)} // a pressable row cannot hold the Forget button
             >
               {h.problem ? <Text tone="warning" size="xs">{h.problem}</Text> : null}
-              {!signedIn(h) && tokenStored(h) ? <Button size="xs" variant="outline" onPress={() => pickHost(h.kind, h.host)}>{`Connect ${h.host}`}</Button> : null}
-              {tokenStored(h) ? <ForgetToken host={h.host} /> : null}
+              {!signedIn(h) && h.tokenStored ? <Button size="xs" variant="outline" onPress={() => pickHost(h.kind, h.host)}>{`Connect ${h.host}`}</Button> : null}
+              {h.tokenStored ? <ForgetToken host={h.host} /> : null}
             </ListItem>
           ))}
         </List>
