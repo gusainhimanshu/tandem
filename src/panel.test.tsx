@@ -189,7 +189,7 @@ test('Forget pressed twice while its call runs sends auth.clearToken once', asyn
     host: host({ 'auth.status': hosts({ source: 'token', login: 'sample-reviewer' }), 'auth.clearToken': () => later(30, { ok: true }) }, calls),
   })
   await panel.press({ role: 'button', text: 'Forget token' })
-  const press = () => panel!.press({ role: 'button', text: /^(Forget|Forgetting…)$/ })
+  const press = () => panel!.press({ role: 'button', text: /^(Forget|Forgettingâ€¦)$/ })
   await Promise.all([press(), press()])
   await later(50, null)
   await panel.settled()

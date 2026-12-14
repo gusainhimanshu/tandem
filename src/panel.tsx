@@ -321,7 +321,7 @@ function ForgetToken({ host }: { host: string }) {
     <Stack gap="xs">
       <Text size="xs">{`Forget the token for ${host}? Tandem will ask for one again.`}</Text>
       <Row gap="sm">
-        <Button size="xs" variant="solid" tone="danger" disabled={busy} onPress={() => forget(host)}>{busy ? 'Forgetting…' : 'Forget'}</Button>
+        <Button size="xs" variant="solid" tone="danger" disabled={busy} onPress={() => forget(host)}>{busy ? 'Forgettingâ€¦' : 'Forget'}</Button>
         <Button size="xs" variant="ghost" disabled={busy} onPress={() => set(forgetting, '')}>Keep it</Button>
       </Row>
     </Stack>
