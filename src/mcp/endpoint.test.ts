@@ -7,11 +7,11 @@ import { test } from 'node:test'
 import type { Deps, Json, ToolEvent } from '../core/deps.ts'
 import { agentBody } from '../core/marker.ts'
 import type { Anchor, Comment, PullRequest, PullRequestRef } from '../core/model.ts'
-import { createTools, refFromUrl, register as registerTools, toolsOff } from '../handlers/tools.ts'
+import { createTools, refFromUrl, register as registerTools, toolsOff, TRIPWIRE_KEY } from '../handlers/tools.ts'
 import { register as registerPulls } from '../handlers/pulls.ts'
 import type { HostAdapter } from '../hosts/adapter.ts'
 import { createListener, HOST, listen, MAX_BODY } from './http.ts'
-import { clearTickets, createServer, MAX_TICKETS, NOT_FROM_ORCA, TICKET_MS, TRIPPED, type RunTool } from './server.ts'
+import { clearTickets, createServer, LATE, MAX_TICKETS, NOT_FINITE, NOT_FROM_ORCA, STALE_MS, TICKET_MS, TRIPPED, type RunTool } from './server.ts'
 import { close, record } from './tickets.ts'
 import { LANGS, TOOL_LIST } from './tools.ts'
 
@@ -33,7 +33,7 @@ function setup() {
     ran.push({ name, input, agent: ticket.agent, terminalId: ticket.terminalId })
     return { content: [{ type: 'text', text: 'ok' }] }
   }
-  const server = createServer({ now: () => clock, runTool, onTrip: () => trips++ })
+  const server = createServer({ now: () => clock, runTool, onTrip: () => trips++, waitMs: 20 })
   const call = (args: unknown, meta: Record<string, unknown> = { 'claudecode/toolUseId': 'toolu_1' }, name = 'tandem_get_diff') =>
     server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args, _meta: meta } }) as Promise<any>
   return { server, ran, call, trips: () => trips }
@@ -88,11 +88,6 @@ const refusals: [string, (s: ReturnType<typeof setup>) => Promise<any>][] = [
   ['a ticket closed by its after', (s) => {
     record(hook({ n: 1 }), deps)
     close(hook({ n: 1 }), deps)
-    return s.call({ n: 1 })
-  }],
-  ['a ticket 10 minutes old', (s) => {
-    record(hook({ n: 1 }), deps)
-    clock += TICKET_MS
     return s.call({ n: 1 })
   }],
   ['a different input', (s) => {
@@ -239,7 +234,7 @@ test('each of the four checks refuses alone, with a bare status', async () => {
 test('a correct-looking tools/call over HTTP with no announcement gets nothing and trips the wire', async () => {
   clearTickets()
   let trips = 0
-  const server = createServer({ now: () => 0, runTool: async () => assert.fail('ran'), onTrip: () => trips++ })
+  const server = createServer({ now: () => 0, runTool: async () => assert.fail('ran'), onTrip: () => trips++, waitMs: 0 })
   const { port, stop } = await onPort(server.handle)
   const answer = await post(port, good, JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'tandem_get_pull_request', arguments: { url: URL7 } } }))
   assert.equal(JSON.parse(answer.body).result.content[0].text, NOT_FROM_ORCA)
@@ -253,7 +248,7 @@ test('a second listener on a held port reports it taken', async () => {
   const states: string[] = []
   const stop = listen(http, (s) => states.push(s), 60_000, first.port)
   await new Promise((r) => http.once('error', r))
-  assert.deepEqual(states, ['taken'])
+  assert.deepEqual(states, ['EADDRINUSE'])
   stop()
   first.stop()
 })
@@ -346,22 +341,119 @@ test('tandem_comment lists exactly the lang values the comment action keeps', ()
   assert.ok(!agentBody({ code: 'x', lang: 'mermaid' }, 'a').includes('mermaid'))
 })
 
-test('prs.list carries toolsOff, and tools.resume clears the tripwire', async () => {
+function fakeWorker(store = new Map<string, unknown>()) {
   const handlers: Record<string, (input?: unknown) => any> = {}
+  const statuses: { text?: string; tooltip?: string }[] = []
   const orca = { panels: { handle: (name: string, h: any) => void (handlers[name] = h) }, host: { call: async () => ({}) } } as any
-  let shown!: () => void
-  const listened = new Promise<void>((r) => (shown = r))
-  const d = { now: () => 0, log() {}, post() {}, setStatus: async () => shown(), storage: { get: async () => null }, workspaces: async () => [] } as unknown as Deps
-  registerTools(orca, d)
-  registerPulls(orca, d)
-  await listened // listening, or taken
-  if (toolsOff().toolsOff === 'port') {
-    assert.equal((await handlers['prs.list']!()).toolsOff, 'port') // a dev-loaded Tandem holds 47811 on this machine
-    return
-  }
-  assert.equal((await handlers['prs.list']!()).toolsOff, undefined)
-  await post(47811, good, JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'tandem_get_diff', arguments: {} } }))
-  assert.equal((await handlers['prs.list']!()).toolsOff, 'tripwire')
-  assert.deepEqual(handlers['tools.resume']!(), { ok: true })
-  assert.equal((await handlers['prs.list']!()).toolsOff, undefined)
+  const d = {
+    now: () => 0, log() {}, post() {}, setStatus: async (p: any) => void statuses.push(p), workspaces: async () => [],
+    storage: { get: async (k: string) => store.get(k) ?? null, set: async (k: string, v: unknown) => void store.set(k, v), delete: async (k: string) => void store.delete(k) }
+  } as unknown as Deps
+  return { orca, d, handlers, statuses, store }
+}
+const noTicketCall = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'tandem_get_diff', arguments: {}, _meta: { callId: 'nobody' } } })
+const portOf = (http: import('node:http').Server) => (http.address() as AddressInfo).port
+
+test('prs.list carries toolsOff, and tools.resume clears the tripwire', async () => {
+  clearTickets()
+  const w = fakeWorker()
+  const http = await registerTools(w.orca, w.d, 0)
+  registerPulls(w.orca, w.d)
+  assert.equal((await w.handlers['prs.list']!()).toolsOff, undefined)
+  await post(portOf(http), good, noTicketCall)
+  assert.equal((await w.handlers['prs.list']!()).toolsOff, 'tripwire')
+  assert.deepEqual(await w.handlers['tools.resume']!(), { ok: true })
+  assert.equal((await w.handlers['prs.list']!()).toolsOff, undefined)
+  http.close()
+})
+
+test('a tripped wire survives a worker restart; only tools.resume clears it', async () => {
+  clearTickets()
+  const store = new Map<string, unknown>()
+  const first = fakeWorker(store)
+  const http1 = await registerTools(first.orca, first.d, 0)
+  await post(portOf(http1), good, noTicketCall)
+  http1.close()
+  assert.ok(store.has(TRIPWIRE_KEY))
+  // A new worker, as after a crash, an Orca restart or `orca plugin restart`.
+  const second = fakeWorker(store)
+  const http2 = await registerTools(second.orca, second.d, 0)
+  assert.equal(toolsOff().toolsOff, 'tripwire')
+  record(hook({ n: 1 }, { callId: 'real' }), deps)
+  const answer = await post(portOf(http2), good, JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'tandem_get_diff', arguments: { n: 1 }, _meta: { callId: 'real' } } }))
+  assert.equal(JSON.parse(answer.body).result.content[0].text, TRIPPED)
+  await second.handlers['tools.resume']!()
+  assert.ok(!store.has(TRIPWIRE_KEY))
+  assert.equal(toolsOff().toolsOff, undefined)
+  http2.close()
+})
+
+test('a store that cannot be read starts with the tools off', async () => {
+  const w = fakeWorker()
+  ;(w.d.storage as any).get = async () => { throw new Error('locked') }
+  const http = await registerTools(w.orca, w.d, 0)
+  assert.equal(toolsOff().toolsOff, 'tripwire')
+  http.close()
+})
+
+test('a listen error other than a taken port is named as what it is', async () => {
+  const w = fakeWorker()
+  const http = await registerTools(w.orca, w.d, 0)
+  http.emit('error', Object.assign(new Error('denied'), { code: 'EACCES' }))
+  assert.match(w.statuses.at(-1)!.tooltip!, /could not listen on 127\.0\.0\.1:47811 \(EACCES\)/)
+  assert.equal(toolsOff().toolsOff, 'port')
+  http.close()
+})
+
+test('a call approved more than 10 minutes late is refused as late and does not trip the wire', async () => {
+  const s = setup()
+  record(hook({ n: 1 }), deps)
+  clock += TICKET_MS
+  refusedWith(await s.call({ n: 1 }), LATE)
+  assert.equal(s.trips(), 0)
+  assert.equal(s.ran.length, 0)
+})
+
+test('a call that arrives before its hook waits for it, up to the bound', async () => {
+  const s = setup()
+  const pending = s.call({ n: 1 }, { callId: 'exec-early' })
+  setTimeout(() => record(hook({ n: 1 }, { agent: 'codex', callId: 'exec-early' }), deps), 5)
+  assert.equal((await pending).result.content[0].text, 'ok')
+  assert.equal(s.trips(), 0)
+  // Past the bound it is refused and trips the wire.
+  const late = s.call({ n: 2 }, { callId: 'exec-never' })
+  refusedWith(await late, NOT_FROM_ORCA)
+  assert.equal(s.trips(), 1)
+})
+
+test("a terminal's next hook ends its older tickets (a refused call fires no after); a parallel one stays", async () => {
+  const s = setup()
+  record(hook({ n: 1 }, { callId: 'refused' }), deps)
+  clock += STALE_MS
+  record(hook({ command: 'ls' }, { tool: 'Bash', callId: 'next' }), deps)
+  refusedWith(await s.call({ n: 1 }, { 'claudecode/toolUseId': 'refused' }), NOT_FROM_ORCA)
+  s.server.resume()
+  record(hook({ n: 2 }, { callId: 'a' }), deps)
+  clock += STALE_MS - 1
+  record(hook({ n: 3 }, { callId: 'b' }), deps)
+  record(hook({ n: 4 }, { callId: 'other', terminalId: 'term_2' }), deps)
+  await s.call({ n: 2 }, { 'claudecode/toolUseId': 'a' })
+  assert.equal(s.ran.length, 1)
+})
+
+test('a number that is not finite is refused outright', async () => {
+  const s = setup()
+  record(hook({ n: 1e300 * 10 }), deps) // Infinity: makes no ticket
+  const body = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tandem_get_diff","arguments":{"n":1e400},"_meta":{"claudecode/toolUseId":"toolu_1"}}}'
+  refusedWith(await s.server.handle(JSON.parse(body)), NOT_FINITE)
+  record(hook({ n: null }), deps)
+  refusedWith(await s.server.handle(JSON.parse(body)), NOT_FINITE) // never matches a null ticket
+  assert.equal(s.ran.length, 0)
+})
+
+test('a 5 MB body with Content-Length gets 413, not a reset', async () => {
+  const { port, stop } = await onPort()
+  const answer = await post(port, good, 'x'.repeat(5 * 1024 * 1024))
+  assert.equal(answer.status, 413)
+  stop()
 })

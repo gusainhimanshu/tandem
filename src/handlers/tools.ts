@@ -9,7 +9,8 @@ import type { Anchor, PullRequestRef, Repo } from '../core/model.ts'
 import { repoFromRemote } from '../core/repos.ts'
 import type { HostAdapter } from '../hosts/adapter.ts'
 import { authFor } from '../hosts/auth.ts'
-import { createListener, listen } from '../mcp/http.ts'
+import type { Server as HttpServer } from 'node:http'
+import { createListener, listen, PORT } from '../mcp/http.ts'
 import { createServer, type RunTool, type Server, type ToolResult } from '../mcp/server.ts'
 import { checkRef, createPulls } from './pulls.ts'
 
@@ -86,38 +87,65 @@ function anchorOf(i: Record<string, unknown>): Anchor | null {
   return { path: i.path, side, [side === 'new' ? 'newLine' : 'oldLine']: i.line as number, headSha: i.headSha, baseSha: '' }
 }
 
-// Why the tools are off, for prs.list: the port is held by another program, or the wire tripped.
-let state: { server?: Server; port: 'listening' | 'taken' | 'starting' } = { port: 'starting' }
+// Why the tools are off, for prs.list: the port could not be had, or the wire tripped.
+let state: { server?: Server; port: string } = { port: 'starting' }
 export function toolsOff(): { toolsOff?: 'port' | 'tripwire' } {
   if (state.server?.tripped) return { toolsOff: 'tripwire' }
-  return state.port === 'taken' ? { toolsOff: 'port' } : {}
+  return state.port === 'listening' || state.port === 'starting' ? {} : { toolsOff: 'port' }
 }
 
-export function register(orca: OrcaWorkerApi, deps: Deps): void {
+// The tripped wire is kept in storage, so a crash or a restart (which any agent can ask Orca for) does not
+// clear it: only tools.resume from the person's panel does.
+export const TRIPWIRE_KEY = 'tripwire'
+
+// Resolves once the listener has its first state, with the server (tests listen on port 0).
+export async function register(orca: OrcaWorkerApi, deps: Deps, port = PORT): Promise<HttpServer> {
   const tools = createTools(deps, (repo) => authFor(deps).adapter(repo))
   const show = () => {
     const off = toolsOff().toolsOff
     deps
       .setStatus(
         off === 'tripwire'
-          ? { text: 'Tandem: agent tools off', tone: 'danger', tooltip: 'A call came with no Orca announcement. Resume agent tools in the Tandem panel.' }
+          ? { text: 'Tandem: agent tools off', tone: 'danger', tooltip: 'A call came with no Orca announcement. See the Tandem panel.' }
           : off === 'port'
-            ? { text: 'Tandem: port taken', tone: 'danger', tooltip: 'Another program holds port 47811. Do not use agents with Tandem until it is gone.' }
+            ? state.port === 'EADDRINUSE'
+              ? { text: 'Tandem: port taken', tone: 'danger', tooltip: 'Another program holds port 47811. Do not use agents with Tandem until it is gone.' }
+              : { text: 'Tandem: agent tools off', tone: 'danger', tooltip: `Tandem could not listen on 127.0.0.1:47811 (${state.port}). It tries again every minute.` }
             : { text: 'Tandem', tone: 'neutral', tooltip: 'Tandem: pull request reviews with agents' }
       )
       .catch(() => {})
     deps.post('prs.changed', null)
   }
-  const server = createServer({ now: deps.now, runTool: tools.runTool, onTrip: show })
-  state = { server, port: 'starting' }
-  listen(createListener(server.handle), (port) => {
-    if (port === 'taken') deps.log('agent endpoint: port 47811 is taken; retrying every minute')
-    state.port = port
+  // Read before the listener takes anything. A store that cannot be read counts as tripped: the person resumes.
+  const tripped = await Promise.resolve().then(() => deps.storage.get(TRIPWIRE_KEY)).then(
+    (value) => value !== null,
+    () => true
+  )
+  const onTrip = () => {
+    Promise.resolve().then(() => deps.storage.set(TRIPWIRE_KEY, { at: deps.now() })).catch((error) => deps.log(`agent endpoint: could not store the tripwire: ${String(error)}`))
     show()
-  })
-  orca.panels.handle('tools.resume', () => {
+  }
+  const server = createServer({ now: deps.now, runTool: tools.runTool, onTrip, tripped })
+  state = { server, port: 'starting' }
+  orca.panels.handle('tools.resume', async () => {
+    await deps.storage.delete(TRIPWIRE_KEY)
     server.resume()
     show()
     return { ok: true as const }
   })
+  const http = createListener(server.handle)
+  await new Promise<void>((ready) =>
+    listen(
+      http,
+      (now) => {
+        if (now !== 'listening') deps.log(`agent endpoint: cannot listen on 127.0.0.1:${port} (${now}); trying again every minute`)
+        state.port = now
+        show()
+        ready()
+      },
+      60_000,
+      port
+    )
+  )
+  return http
 }

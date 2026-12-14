@@ -171,9 +171,10 @@ function ToolsOff({ why }: { why: 'port' | 'tripwire' }) {
       ) : (
         <Stack gap="xs">
           <Text>
-            Tandem got a call with no Orca announcement: something other than an agent in an Orca terminal called its tools.
+            Tandem got a call with no Orca announcement, so it turned its agent tools off. Another program on this computer
+            can cause this, and so can an agent's call that was waiting while Tandem or Orca restarted.
           </Text>
-          <Text>Find out what made that call before you resume.</Text>
+          <Text>Check what was running at the time before you resume.</Text>
           <Row gap="sm">
             <Button size="xs" variant="solid" disabled={busy} onPress={resume}>{busy ? 'Resuming…' : 'Resume agent tools'}</Button>
           </Row>

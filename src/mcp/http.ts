@@ -28,13 +28,17 @@ export function createListener(handle: Handle): HttpServer {
     const status = checkHeaders(req)
     if (status !== null) return void (bare(status), req.resume())
     const chunks: Buffer[] = []
-    let size = 0
+    let size = Number(req.headers['content-length'] ?? 0) // a declared size over the limit is refused before reading
+    // 413; the rest of the body is read and dropped, since closing mid-upload resets the socket and the
+    // client never sees the answer. Node's request timeout bounds a body that never ends.
+    const tooBig = () => res.writeHead(413).end()
+    if (size >= MAX_BODY) tooBig()
+    else size = 0
     req.on('data', (chunk: Buffer) => {
+      if (size >= MAX_BODY) return
       size += chunk.length
-      if (size >= MAX_BODY) {
-        bare(413)
-        req.destroy()
-      } else chunks.push(chunk)
+      if (size >= MAX_BODY) tooBig()
+      else chunks.push(chunk)
     })
     req.on('end', () => {
       if (size >= MAX_BODY) return
@@ -53,16 +57,17 @@ export function createListener(handle: Handle): HttpServer {
   })
 }
 
-// Listen on loopback only, exclusive. onState('listening' | 'taken'); a taken port is tried again every minute.
-export function listen(server: HttpServer, onState: (state: 'listening' | 'taken') => void, retryMs = 60_000, port = PORT): () => void {
+// Listen on loopback only, exclusive. onState('listening'), or the error's code ('EADDRINUSE' when another
+// program holds the port, else what it is, such as 'EACCES' for a reserved port); any error is tried again every minute.
+export function listen(server: HttpServer, onState: (state: string) => void, retryMs = 60_000, port = PORT): () => void {
   let timer: ReturnType<typeof setTimeout> | undefined
   let stopped = false
   // unref: the server lives as long as the worker, and never alone keeps a process (or a test run) open.
   const attempt = () => server.listen({ port, host: '127.0.0.1', exclusive: true }).unref()
   server.on('listening', () => onState('listening'))
   server.on('error', (error: NodeJS.ErrnoException) => {
-    onState('taken')
-    if (!stopped && error.code === 'EADDRINUSE') timer = setTimeout(attempt, retryMs).unref()
+    onState(error.code ?? 'error')
+    if (!stopped) timer = setTimeout(attempt, retryMs).unref()
   })
   attempt()
   return () => {
