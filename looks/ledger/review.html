@@ -96,7 +96,7 @@ document.getElementById('app').innerHTML = `
   </ul></nav>
   <section class="diffs" aria-label="Diff">
   ${hunks.map((h) => `<article class="file"><header><span class="mono">${h.file}</span><span class="meta">${(() => { const f = files.find((x) => x.path === h.file); return `+${f.add} −${f.del}` })()}</span></header>
-  ${renderHunk(h, { commentRows, lineClass: (hh, n) => (hh.risk.includes(n) ? 'risky' : '') })}</article>`).join('')}
+  ${renderHunk(h, { commentRows, lineClass: (hh, n) => (hh.risk.includes(n) ? 'risky' : ''), mark: (hh, n) => (hh.risk.includes(n) ? `${icons.risk}<span class="vh">Risky line</span>` : '') })}</article>`).join('')}
   </section>
 </div>`
 

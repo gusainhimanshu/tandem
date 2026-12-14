@@ -123,7 +123,7 @@ document.getElementById('app').innerHTML = `
   </nav>
   <section aria-label="Diff">
   ${[...hunks].reverse().map((h) => `<article class="file"><header><span class="mono">${h.file}</span><span class="tag">${icons.risk}Risky</span></header>
-  ${renderHunk(h, { commentRows, lineClass: (hh, n) => (hh.risk.includes(n) ? 'risky' : '') })}</article>`).join('')}
+  ${renderHunk(h, { commentRows, lineClass: (hh, n) => (hh.risk.includes(n) ? 'risky' : ''), mark: (hh, n) => (hh.risk.includes(n) ? `${icons.risk}<span class="vh">Risky line</span>` : '') })}</article>`).join('')}
   </section>
 </div>
 <div class="decide" role="region" aria-label="Decision">

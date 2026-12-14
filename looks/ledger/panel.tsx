@@ -1,4 +1,4 @@
-// Ledger sidebar: Orca's own list, no colour except the risky count.
+// Ledger sidebar: Orca's own list. The AI state has its own line; only a risky count takes a colour (Orca's warning text tone).
 import { Heading, List, ListItem, Row, Stack, Text, Button } from 'orca'
 
 // Same queue as shared/data.js (a components panel imports only 'orca').
@@ -32,8 +32,10 @@ export default function Panel() {
             icon={icon(q)}
             current={q.number === 214}
             title={`#${q.number} ${q.title}`}
-            description={`${q.repo} · ${q.ago} · ${state(q)}`}
-          />
+            description={`${q.repo} · ${q.ago}`}
+          >
+            <Text size="sm" muted={!q.risks} tone={q.risks ? 'warning' : undefined} weight={q.risks ? 'medium' : undefined}>{state(q)}</Text>
+          </ListItem>
         ))}
       </List>
       <Row justify="between" align="center">

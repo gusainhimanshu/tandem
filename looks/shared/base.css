@@ -50,7 +50,7 @@ code, .mono { font-family: var(--orca-font-mono, ui-monospace, monospace); font-
 /* Diff table, shared; each direction styles its comments. */
 .diff { width: 100%; border-collapse: collapse; font-family: var(--orca-font-mono, ui-monospace, monospace); font-size: 12px; line-height: 20px; }
 .diff td { padding: 0 10px; vertical-align: top; }
-.diff .no { width: 1%; min-width: 40px; text-align: right; color: var(--orca-muted-foreground); user-select: none; }
+.diff .no { width: 1%; min-width: 40px; white-space: nowrap; text-align: right; color: var(--orca-muted-foreground); user-select: none; }
 .diff .sign { width: 14px; padding: 0 0 0 6px; user-select: none; color: var(--orca-muted-foreground); }
 .diff .code { white-space: pre; width: 100%; }
 .diff tr.add td { background: var(--add-bg); }
@@ -58,4 +58,5 @@ code, .mono { font-family: var(--orca-font-mono, ui-monospace, monospace); font-
 .diff tr.add .sign { color: var(--add-ink); }
 .diff tr.del .sign { color: var(--del-ink); }
 .diff tr.line:hover .no { color: var(--orca-foreground); }
+.diff .no .ico { width: 12px; height: 12px; vertical-align: -1px; margin-right: 4px; color: var(--risk); }
 .diff .hunk td { color: var(--orca-muted-foreground); padding-block: 4px; background: var(--orca-muted); }

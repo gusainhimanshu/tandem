@@ -1,6 +1,6 @@
 // Risk first sidebar: the PR with risky parts is called out on top; each row carries a toned badge.
-// Orca's Callout and Badge tones are as close as the sidebar gets to the review tab's colour field.
-import { Badge, Button, Callout, Heading, List, ListItem, Row, Stack, Text } from 'orca'
+// A warning-bordered Box and Badge tones are as close as the sidebar gets to the review tab's colour field.
+import { Badge, Box, Button, Heading, List, ListItem, Row, Stack, Text } from 'orca'
 
 // Same queue as shared/data.js (a components panel imports only 'orca'), sorted risky first.
 const queue = [
@@ -22,10 +22,12 @@ export default function Panel() {
   return (
     <Stack gap="md">
       <Heading>Waiting for your review</Heading>
-      <Callout tone="warning" icon="warning" title="#214 has 2 risky parts">
+      {/* Not a warning Callout: Orca draws its title (and a default "Warning" one) in #ca8a04, 2.8:1 on light. Warning-tone Text is 5.0:1. */}
+      <Box border="warning" radius="md" padding="sm" gap="xs">
+        <Text tone="warning" weight="semibold">#214 has 2 risky parts</Text>
         <Text>Logged-in owners are counted as anonymous, and a Redis key never expires.</Text>
         <Row gap="sm"><Button size="xs" variant="solid">Open review</Button></Row>
-      </Callout>
+      </Box>
       <List label="Pull requests waiting for your review">
         {queue.map((q) => (
           <ListItem current={q.number === 214} title={`#${q.number} ${q.title}`} description={`${q.repo} · ${q.ago}`}>
