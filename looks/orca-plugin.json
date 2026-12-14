@@ -1,0 +1,23 @@
+{
+  "manifestVersion": 2,
+  "id": "tandem-looks",
+  "name": "Tandem looks (mock)",
+  "version": "0.0.1",
+  "description": "Static mocks of three look directions for Tandem. Not product code.",
+  "engines": { "orca": ">=1.4.276" },
+  "execution": "sandboxed-ui",
+  "pluginApi": 1,
+  "contributes": {
+    "panels": [
+      { "id": "ledger", "title": "Tandem: Ledger", "icon": "layers", "entry": "ledger/panel.tsx", "ui": "components" },
+      { "id": "risk-first", "title": "Tandem: Risk first", "icon": "warning", "entry": "risk-first/panel.tsx", "ui": "components" },
+      { "id": "margin", "title": "Tandem: Margin", "icon": "file-text", "entry": "margin/panel.tsx", "ui": "components" }
+    ],
+    "customEditors": [
+      { "id": "ledger", "title": "Tandem review: Ledger", "extensions": [".ledger-review"], "entry": "ledger/review.html" },
+      { "id": "risk-first", "title": "Tandem review: Risk first", "extensions": [".risk-review"], "entry": "risk-first/review.html" },
+      { "id": "margin", "title": "Tandem review: Margin", "extensions": [".margin-review"], "entry": "margin/review.html" }
+    ]
+  },
+  "capabilities": []
+}

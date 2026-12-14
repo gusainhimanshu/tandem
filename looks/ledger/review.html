@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark">
+<title>Tandem review: Ledger</title>
+<link rel="stylesheet" href="../shared/base.css">
+<style>
+/* Ledger: reads like Orca itself. No colour in the chrome; the risky rows are the only hue. */
+.page { max-width: 1190px; padding: 20px 24px 40px; }
+.top { display: flex; justify-content: space-between; gap: 24px; align-items: start; }
+h1 { font-size: 20px; line-height: 1.3; font-weight: 600; letter-spacing: -0.01em; }
+h1 .num { color: var(--orca-muted-foreground); font-weight: 400; }
+.meta { color: var(--orca-muted-foreground); margin-top: 4px; }
+.meta b { color: var(--orca-foreground); font-weight: 500; }
+.decide { display: grid; justify-items: end; gap: 8px; }
+.decide .row { display: flex; gap: 8px; }
+.verdict { color: var(--orca-muted-foreground); display: flex; gap: 6px; align-items: center; }
+.verdict .ico { color: var(--agent); }
+
+.summary { margin-top: 20px; border: 1px solid var(--orca-border); border-radius: var(--r); overflow: hidden; }
+.summary h2 { font-size: 13px; font-weight: 600; padding: 10px 14px; border-bottom: 1px solid var(--orca-border); display: flex; justify-content: space-between; }
+.summary h2 span { color: var(--orca-muted-foreground); font-weight: 400; }
+dl { margin: 0; display: grid; grid-template-columns: 108px 1fr auto; }
+dl > div { display: contents; }
+dt, dd { margin: 0; padding: 7px 14px; font-size: 14px; border-top: 1px solid var(--orca-border); }
+dl > div:first-child > * { border-top: 0; }
+dt { color: var(--orca-muted-foreground); }
+dd.where { color: var(--orca-muted-foreground); text-align: right; }
+.risk > * { background: var(--risk-bg); color: var(--risk-ink); font-weight: 500; }
+.risk dt { color: var(--risk); display: flex; gap: 6px; align-items: center; font-weight: 600; }
+.risk dd.where a { color: var(--risk); }
+.check dt { color: var(--orca-foreground); font-weight: 600; }
+a { color: inherit; text-underline-offset: 3px; }
+
+.work { margin-top: 20px; display: grid; grid-template-columns: 260px 1fr; gap: 20px; align-items: start; }
+.files h2, .diffs h2 { font-size: 13px; font-weight: 600; margin-bottom: 8px; }
+.files ul { list-style: none; margin: 0; padding: 0; }
+.files li a { display: grid; grid-template-columns: 1fr auto auto; gap: 8px; padding: 5px 8px; border-radius: var(--r); text-decoration: none; }
+.files li a:hover, .files li a[aria-current] { background: var(--orca-accent); }
+.files .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+.files .add { color: var(--add-ink); } .files .del { color: var(--del-ink); }
+.files .r { color: var(--risk); }
+.files .r .ico { width: 14px; height: 14px; vertical-align: -2px; }
+.file { border: 1px solid var(--orca-border); border-radius: var(--r); overflow: hidden; margin-bottom: 16px; }
+.file header { display: flex; justify-content: space-between; padding: 7px 12px; background: var(--orca-card); border-bottom: 1px solid var(--orca-border); }
+.file header .mono { color: var(--orca-foreground); }
+.diff tr.risky .no:nth-child(2) { color: var(--risk); font-weight: 700; }
+
+/* Comments: a person is a plain note; an agent is tinted and dashed, and says so in words. */
+.cm td { padding: 8px 12px 10px 104px; font-family: var(--orca-font-sans); font-size: 13px; line-height: 1.5; white-space: normal; }
+.note { border-radius: var(--r); padding: 10px 12px; max-width: 680px; }
+.note.person { background: var(--orca-card); border: 1px solid var(--orca-border); }
+.note.agent { background: var(--agent-bg); border: 1px dashed var(--agent); }
+.who { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+.who b { font-weight: 600; }
+.who .tag { font-size: 12px; padding: 0 6px; border-radius: 999px; border: 1px solid currentColor; }
+.who .ago { color: var(--orca-muted-foreground); margin-left: auto; }
+.av { width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font-size: 10px; font-weight: 600; background: var(--orca-secondary); }
+.agent .av { background: transparent; color: var(--agent); }
+.agent .tag { color: var(--agent); }
+.person .tag { color: var(--orca-muted-foreground); }
+.sugg { margin-top: 8px; border-radius: var(--r); background: var(--orca-background); padding: 6px 10px; white-space: pre; }
+.note .acts { margin-top: 8px; display: flex; gap: 8px; }
+.note .acts .btn { height: 26px; padding: 0 10px; }
+</style></head>
+<body><div class="page" id="app"></div>
+<script type="module">
+import { pr, summary, files, totals, hunks, comments, agentVerdict } from '../shared/data.js'
+import { icons, esc } from '../shared/icons.js'
+import { renderHunk } from '../shared/diff.js'
+
+const note = (c) => `<div class="note ${c.kind}">
+  <div class="who">${c.kind === 'agent' ? `<span class="av">${icons.agent}</span>` : `<span class="av" aria-hidden="true">${c.initials}</span>`}
+    <b>${esc(c.author)}</b><span class="tag">${c.kind === 'agent' ? 'Agent' : 'Person'}</span><span class="ago">${c.ago}</span></div>
+  <p>${esc(c.text)}</p>
+  ${c.suggestion ? `<div class="sugg mono">${esc(c.suggestion)}</div><div class="acts"><button class="btn btn-ghost">Apply suggestion</button><button class="btn btn-ghost">Reply</button></div>` : `<div class="acts"><button class="btn btn-ghost">Reply</button></div>`}
+</div>`
+
+const commentRows = (file, n) => comments.filter((c) => c.file === file && c.line === n).map((c) => `<tr class="cm"><td colspan="4">${note(c)}</td></tr>`).join('')
+
+document.getElementById('app').innerHTML = `
+<header class="top">
+  <div><h1>${esc(pr.title)} <span class="num">#${pr.number}</span></h1>
+  <p class="meta">${pr.repo} · ${pr.branch} into ${pr.base} · by <b>${pr.author.name}</b> · opened ${pr.openedAgo}</p></div>
+  <div class="decide">
+    <div class="row"><button class="btn btn-secondary">Ask for changes</button><button class="btn btn-primary">${icons.check}Approve</button></div>
+    <button class="btn btn-ghost">${icons.agent}Let the agent approve this PR</button>
+    <p class="verdict">${icons.agent}${agentVerdict.agent} recommends asking for changes</p>
+  </div>
+</header>
+<section class="summary" aria-labelledby="sum-h">
+  <h2 id="sum-h">Summary <span>written by Claude Code from the README, docs and the last 20 PRs</span></h2>
+  <dl>${summary.map((s) => `<div class="${s.kind}"><dt>${s.kind === 'risk' ? icons.risk : ''}${s.label}</dt><dd>${esc(s.text)}</dd><dd class="where">${s.where ? `<a href="#" class="mono">${s.where}</a>` : ''}</dd></div>`).join('')}</dl>
+</section>
+<div class="work">
+  <nav class="files" aria-labelledby="files-h"><h2 id="files-h">Changed files · ${files.length}</h2><ul>
+  ${files.map((f, i) => `<li><a href="#" ${i === 1 ? 'aria-current="true"' : ''} title="${f.path}"><span class="path">${f.risk ? `<span class="r" title="Risky">${icons.risk}</span> ` : ''}${f.path}</span><span class="add">+${f.add}</span><span class="del">−${f.del}</span></a></li>`).join('')}
+  </ul></nav>
+  <section class="diffs" aria-label="Diff">
+  ${hunks.map((h) => `<article class="file"><header><span class="mono">${h.file}</span><span class="meta">${(() => { const f = files.find((x) => x.path === h.file); return `+${f.add} −${f.del}` })()}</span></header>
+  ${renderHunk(h, { commentRows, lineClass: (hh, n) => (hh.risk.includes(n) ? 'risky' : '') })}</article>`).join('')}
+  </section>
+</div>`
+
+// The editor tab asks Orca for its document so the host knows it is ready; the mock ignores it.
+globalThis.orca?.document?.get().catch(() => {})
+</script></body></html>

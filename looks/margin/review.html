@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark">
+<title>Tandem review: Margin</title>
+<link rel="stylesheet" href="../shared/base.css">
+<style>
+/* Margin: the review reads like a marked-up document. The summary is a short briefing with the
+   risky sentences highlighted, and comments live in a margin beside the code, not inside it. */
+.page { max-width: 1190px; padding: 22px 24px 40px; }
+.top { display: grid; grid-template-columns: 1fr 320px; gap: 32px; align-items: start; }
+h1 { font-size: 22px; line-height: 1.25; font-weight: 600; letter-spacing: -0.015em; }
+h1 .num { color: var(--orca-muted-foreground); font-weight: 400; }
+.meta { color: var(--orca-muted-foreground); margin-top: 4px; }
+
+.briefing { margin-top: 18px; }
+.briefing h2 { font-size: 13px; font-weight: 600; color: var(--orca-muted-foreground); margin-bottom: 6px; }
+.briefing ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; max-width: 72ch; }
+.briefing li { font-size: 15px; line-height: 1.5; padding-left: 18px; position: relative; }
+.briefing li::before { content: ''; position: absolute; left: 4px; top: .7em; width: 5px; height: 5px; border-radius: 50%; background: var(--orca-muted-foreground); }
+.briefing b { font-weight: 600; }
+.briefing li.risk::before { background: var(--risk-strong); }
+mark { background: var(--risk-bg); color: var(--risk-ink); padding: 1px 4px; border-radius: 3px; box-decoration-break: clone; -webkit-box-decoration-break: clone; font-weight: 500; }
+mark b { color: var(--risk); }
+.briefing .where { font-size: 12px; color: var(--risk); margin-left: 6px; }
+
+.card { border: 1px solid var(--orca-border); background: var(--orca-card); border-radius: calc(var(--r) * 1.4); padding: 14px 16px; display: grid; gap: 10px; }
+.card h2 { font-size: 13px; font-weight: 600; }
+.verdict { display: grid; grid-template-columns: 22px 1fr; gap: 8px; padding: 8px 10px; background: var(--agent-bg); border-radius: var(--r); }
+.verdict .ico { color: var(--agent); margin-top: 2px; }
+.verdict small { display: block; color: var(--orca-muted-foreground); }
+.card .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.card .btn { justify-content: center; }
+.card .people { color: var(--orca-muted-foreground); font-size: 12px; }
+
+.chips { margin-top: 26px; display: flex; flex-wrap: wrap; gap: 6px; }
+.chips h2 { width: 100%; font-size: 13px; font-weight: 600; margin-bottom: 2px; }
+.chip { display: inline-flex; gap: 8px; align-items: center; height: 28px; padding: 0 10px; border-radius: 999px; background: var(--orca-muted); text-decoration: none; color: inherit; font-size: 12px; }
+.chip:hover { background: var(--orca-accent); }
+.chip[aria-current] { background: var(--orca-foreground); color: var(--orca-background); }
+.chip .n { opacity: .7; }
+.chip.risky { background: var(--risk-bg); color: var(--risk-ink); }
+.chip.risky .ico { width: 13px; height: 13px; color: var(--risk); }
+
+.sheet { margin-top: 14px; display: grid; grid-template-columns: 1fr 330px; gap: 0 18px; }
+.file { grid-column: 1; margin-bottom: 18px; border: 1px solid var(--orca-border); border-radius: var(--r); overflow: hidden; min-width: 0; }
+.file .diff { display: block; overflow-x: auto; }
+.file header { padding: 7px 12px; background: var(--orca-card); border-bottom: 1px solid var(--orca-border); display: flex; justify-content: space-between; }
+.diff tr.has-note td { box-shadow: inset 0 1px 0 var(--orca-ring), inset 0 -1px 0 var(--orca-ring); }
+.diff tr.risky .code { text-decoration: underline wavy var(--risk-strong) 1px; text-underline-offset: 4px; }
+.margin { grid-column: 2; grid-row: 1 / span 9; position: relative; }
+
+/* Margin notes. Person: plain paper with initials. Agent: its own tint, a robot mark and the word Agent. */
+.note { position: absolute; left: 0; right: 0; padding: 10px 12px; border-radius: calc(var(--r) * 1.2); font-size: 13px; }
+.note::before { content: ''; position: absolute; left: -18px; top: 14px; width: 18px; height: 1px; background: var(--orca-ring); }
+.note.person { background: var(--orca-card); border: 1px solid var(--orca-border); }
+.note.agent { background: var(--agent-bg); border: 1px solid color-mix(in oklch, var(--agent) 45%, transparent); }
+.who { display: flex; gap: 8px; align-items: center; margin-bottom: 4px; }
+.who b { font-weight: 600; }
+.who .kind { font-size: 12px; color: var(--orca-muted-foreground); }
+.agent .who .kind { color: var(--agent); font-weight: 600; }
+.who .at { margin-left: auto; font-size: 12px; color: var(--orca-muted-foreground); }
+.av { width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font-size: 10px; font-weight: 700; background: var(--orca-secondary); color: var(--orca-secondary-foreground); }
+.agent .av { background: var(--agent); color: var(--orca-background); }
+.agent .av .ico { width: 14px; height: 14px; }
+.sugg { margin-top: 8px; border-radius: var(--r); background: var(--orca-background); padding: 6px 8px; white-space: pre-wrap; font-size: 11px; }
+.acts { margin-top: 8px; display: flex; gap: 6px; }
+.acts .btn { height: 26px; padding: 0 10px; }
+</style></head>
+<body><div class="page" id="app"></div>
+<script type="module">
+import { pr, summary, files, hunks, comments, agentVerdict } from '../shared/data.js'
+import { icons, esc } from '../shared/icons.js'
+import { renderHunk } from '../shared/diff.js'
+
+const bullet = (s) => s.kind === 'risk'
+  ? `<li class="risk"><mark><b>Risky:</b> ${esc(s.text)}</mark><a href="#" class="where mono">${s.where}</a></li>`
+  : `<li><b>${s.label}:</b> ${esc(s.text)}</li>`
+const note = (c) => `<aside class="note ${c.kind}" data-file="${c.file}" data-line="${c.line}" aria-label="Comment on ${c.file} line ${c.line}">
+  <div class="who"><span class="av" aria-hidden="true">${c.kind === 'agent' ? icons.agent : c.initials}</span><b>${esc(c.author)}</b>
+  <span class="kind">${c.kind === 'agent' ? 'Agent' : 'Person'}</span><span class="at">line ${c.line} · ${c.ago}</span></div>
+  <p>${esc(c.text)}</p>
+  ${c.suggestion ? `<div class="sugg mono">${esc(c.suggestion)}</div><div class="acts"><button class="btn btn-ghost">Apply</button><button class="btn btn-ghost">Reply</button></div>` : `<div class="acts"><button class="btn btn-ghost">Reply</button></div>`}
+</aside>`
+const noted = (file, n) => comments.some((c) => c.file === file && c.line === n)
+
+document.getElementById('app').innerHTML = `
+<div class="top">
+  <div>
+    <h1>${esc(pr.title)} <span class="num">#${pr.number}</span></h1>
+    <p class="meta">${pr.repo} · ${pr.branch} into ${pr.base} · by ${pr.author.name} · opened ${pr.openedAgo}</p>
+    <section class="briefing" aria-labelledby="b-h"><h2 id="b-h">Briefing</h2><ul>${summary.map(bullet).join('')}</ul></section>
+  </div>
+  <section class="card" aria-labelledby="d-h">
+    <h2 id="d-h">Your decision</h2>
+    <p class="verdict">${icons.agent}<span>${agentVerdict.agent} recommends <b>asking for changes</b><small>${esc(agentVerdict.reason)}</small></span></p>
+    <div class="row"><button class="btn btn-secondary">Ask for changes</button><button class="btn btn-primary">${icons.check}Approve</button></div>
+    <button class="btn btn-ghost">${icons.agent}Let the agent approve this PR</button>
+    <p class="people">No person has approved yet; 1 approval needed.</p>
+  </section>
+</div>
+<nav class="chips" aria-labelledby="f-h"><h2 id="f-h">Changed files · ${files.length}</h2>
+  ${files.map((f, i) => `<a href="#" class="chip ${f.risk ? 'risky' : ''}" ${i === 1 ? 'aria-current="true"' : ''}>${f.risk ? icons.risk : ''}${f.path.split('/').pop()}<span class="n">+${f.add} −${f.del}</span></a>`).join('')}
+</nav>
+<div class="sheet" id="sheet">
+  ${hunks.map((h) => `<article class="file"><header><span class="mono">${h.file}</span><span class="meta">${(() => { const f = files.find((x) => x.path === h.file); return `+${f.add} −${f.del}` })()}</span></header>
+  ${renderHunk(h, { lineClass: (hh, n) => `${hh.risk.includes(n) ? 'risky' : ''} ${noted(hh.file, n) ? 'has-note' : ''}` })}</article>`).join('')}
+  <div class="margin" id="margin">${comments.map(note).join('')}</div>
+</div>`
+
+// Pin each margin note level with its line.
+const sheet = document.getElementById('sheet')
+for (const n of document.querySelectorAll('.note')) {
+  const table = [...document.querySelectorAll('.diff')].find((t) => t.getAttribute('aria-label').endsWith(n.dataset.file))
+  const row = table.querySelector(`tr[data-line="${n.dataset.line}"]`)
+  n.style.top = `${row.getBoundingClientRect().top - sheet.getBoundingClientRect().top - 4}px`
+}
+
+globalThis.orca?.document?.get().catch(() => {})
+</script></body></html>
