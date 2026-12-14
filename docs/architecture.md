@@ -94,7 +94,7 @@ type PullRequest = {
   ref: PullRequestRef; url: string; title: string; body: string; author: string
   state: 'open' | 'merged' | 'closed'; draft: boolean; fromFork: boolean   // true also when the source repository cannot be read
   head: { sha: string; branch: string }; base: { sha: string; branch: string }; startSha?: string
-  reviewers: { login: string; verdict: Verdict }[]
+  reviewers: { login: string; verdict: Verdict }[]; olderReviewsNotRead?: true   // set when older review pages were skipped (GitHub: 4 pages read, newest kept)
   size: { files: number; additions: number; deletions: number }
 }
 type Verdict = 'approved' | 'changes_requested' | 'none'

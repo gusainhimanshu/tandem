@@ -13,6 +13,11 @@ const MAX_FILES = 3000 // GET …/files stops here
 // octocat/Hello-World#1 comments: 3.5 s), so 8 pages (up to ~800 comments) take ~7 s and leave room for
 // slower links and the reads beside it. Eight calls per open is nothing against GitHub's 5,000 an hour.
 export const THREAD_PAGES = 8
+// pullRequest() reads the reviews (for the verdicts) beside threads() in the same pr.get. Through gh a page is
+// about 0.9 s and threads() takes up to 8 of them (~7 s), so the review pages must not be the longer chain:
+// the pull request plus 4 sequential review pages is ~4.5 s. octocat/Hello-World#1 has 16 pages of reviews,
+// which, read without a bound, took its whole pr.get to 17.6 s.
+export const REVIEW_PAGES = 4
 
 // Ids from the caller are checked before they become part of a path.
 const OWNER_REPO = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/
@@ -125,7 +130,18 @@ export const github: MakeAdapter = (transport: Transport): HostAdapter => {
     async pullRequest(ref): Promise<PullRequest> {
       const path = prPath(ref)
       const pr = await get(path)
-      const reviews = await all(`${path}/reviews?per_page=100`)
+      // Oldest first, as GitHub lists them: the first page, then at most REVIEW_PAGES - 1 of the newest, so
+      // each reviewer's latest verdict is read and only a gap in the middle is skipped.
+      const first = await send({ method: 'GET', path: `${path}/reviews?per_page=100` })
+      if (!Array.isArray(first.json)) throw new HostError('GitHub: a list that is not a list')
+      const last = Math.min(Number(/<[^>]*[?&]page=(\d+)[^>]*>;\s*rel="last"/.exec(first.link ?? '')?.[1] ?? 1), 100_000)
+      const from = Math.max(2, last - REVIEW_PAGES + 2)
+      const reviews = [...first.json]
+      for (let page = from; page <= last; page++) {
+        const { json } = await send({ method: 'GET', path: `${path}/reviews?per_page=100&page=${page}` })
+        if (!Array.isArray(json)) throw new HostError('GitHub: a list that is not a list')
+        reviews.push(...json)
+      }
       const verdicts = new Map<string, Verdict>()
       for (const r of reviews) {
         const verdict = VERDICTS[str(r?.state)]
@@ -148,7 +164,8 @@ export const github: MakeAdapter = (transport: Transport): HostAdapter => {
         head: { sha: str(pr.head?.sha), branch: str(pr.head?.ref) },
         base: { sha: str(pr.base?.sha), branch: str(pr.base?.ref) },
         reviewers: [...verdicts].map(([login, verdict]) => ({ login, verdict })),
-        size: { files: num(pr.changed_files), additions: num(pr.additions), deletions: num(pr.deletions) }
+        size: { files: num(pr.changed_files), additions: num(pr.additions), deletions: num(pr.deletions) },
+        ...(from > 2 ? { olderReviewsNotRead: true as const } : {})
       }
     },
 

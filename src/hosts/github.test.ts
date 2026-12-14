@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { Anchor } from '../core/model.ts'
-import { github, THREAD_PAGES } from './github.ts'
+import { github, REVIEW_PAGES, THREAD_PAGES } from './github.ts'
 import type { Request, Transport } from './transport.ts'
 
 const H = '1111111111111111111111111111111111111111'
@@ -130,4 +130,50 @@ test('threads: cut inside the line threads, the count is unknown (null), and the
   const { more } = await github(transport).threads(ref)
   assert.equal(sent.length, THREAD_PAGES)
   assert.equal(more, null)
+})
+
+// A pull request with `pages` pages of reviews, oldest first, as GitHub lists them. `extra` adds reviews by page.
+function manyReviews(pages: number, extra: Record<number, unknown[]> = {}): { transport: Transport; sent: Request[] } {
+  const sent: Request[] = []
+  const base = 'https://api.github.com/repos/fixture-owner/fixture-repo/pulls/7/reviews?per_page=100'
+  return {
+    sent,
+    transport: async (request) => {
+      sent.push(request)
+      if (!request.path.includes('/reviews')) return { status: 200, headers: {}, body: JSON.stringify(pull({ sha: H, repo: { id: 5 } }, { sha: B, repo: { id: 5 } })) }
+      const page = Number(/[?&]page=(\d+)/.exec(request.path)?.[1] ?? 1)
+      const filler = Array.from({ length: 100 - (extra[page]?.length ?? 0) }, (_, i) => ({ id: page * 1000 + i, user: { login: `r${page}-${i}` }, state: 'COMMENTED' }))
+      const links = page < pages ? `<${base}&page=${page + 1}>; rel="next", <${base}&page=${pages}>; rel="last"` : ''
+      return { status: 200, headers: (links ? { link: links } : {}) as Record<string, string>, body: JSON.stringify([...filler, ...(extra[page] ?? [])]) }
+    }
+  }
+}
+const reviewPages = (sent: Request[]) => sent.filter((r) => r.path.includes('/reviews')).map((r) => Number(/[?&]page=(\d+)/.exec(r.path)?.[1] ?? 1))
+
+test(`pullRequest: at most ${REVIEW_PAGES} pages of reviews; under and at the bound all are read`, async () => {
+  for (const pages of [REVIEW_PAGES - 1, REVIEW_PAGES]) {
+    const { transport, sent } = manyReviews(pages)
+    const pr = await github(transport).pullRequest(ref)
+    assert.deepEqual(reviewPages(sent), Array.from({ length: pages }, (_, i) => i + 1))
+    assert.equal(pr.olderReviewsNotRead, undefined)
+  }
+})
+
+test('pullRequest: over the bound, the first page and the newest pages are read, and the gap is flagged', async () => {
+  const { transport, sent } = manyReviews(16) // octocat/Hello-World#1 has 16 pages of reviews
+  const pr = await github(transport).pullRequest(ref)
+  assert.deepEqual(reviewPages(sent), [1, ...Array.from({ length: REVIEW_PAGES - 1 }, (_, i) => 16 - REVIEW_PAGES + 2 + i)])
+  assert.equal(pr.olderReviewsNotRead, true)
+})
+
+test("pullRequest: a reviewer's latest verdict wins when an older page was cut", async () => {
+  const review = (login: string, state: string) => ({ id: 1, user: { login }, state })
+  const { transport } = manyReviews(REVIEW_PAGES + 3, {
+    1: [review('alice', 'APPROVED')],
+    2: [review('alice', 'APPROVED'), review('bob', 'CHANGES_REQUESTED')], // cut
+    [REVIEW_PAGES + 3]: [review('alice', 'CHANGES_REQUESTED'), review('bob', 'APPROVED')]
+  })
+  const verdicts = Object.fromEntries((await github(transport).pullRequest(ref)).reviewers.map((r) => [r.login, r.verdict]))
+  assert.equal(verdicts.alice, 'changes_requested')
+  assert.equal(verdicts.bob, 'approved')
 })
