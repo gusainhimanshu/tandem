@@ -134,13 +134,33 @@ const CORPUS = [
   'ftp://evil.example/x and xmpp:a@evil.example and mailto:a@evil.example',
   'see https://evil.example\u3002com and https://evil.example/?a=<b>',
   '> [c](https://evil.example)\n> ![i](https://evil.example/i.png)',
-  '- [c](https://evil.example)\n- www.evil.example'
+  '- [c](https://evil.example)\n- www.evil.example',
+  // code passes through: a fence or span that ends early, or that GitHub pairs differently, must not carry a link out
+  '```\nx\n```\n[c](https://evil.example/leak) ![i](https://evil.example/i.png)',
+  '~~~\n~~~\n<img src=https://evil.example/i.png>',
+  '```\n``` [c](https://evil.example/leak)\n```',
+  '````\n```\n````\n[c](https://evil.example/leak)',
+  '```\nx\n  ```\n[c](https://evil.example/leak)',
+  '~~~\n```\n~~~\n[c](https://evil.example/leak)',
+  '- a\n  ```\n[c](https://evil.example/leak)\n  ```',
+  '- ```\n  ```\n[c](https://evil.example/leak)',
+  '  ```\nx\n```\n[c](https://evil.example/leak)\n```',
+  '> ```\n```\n[c](https://evil.example/leak)\n```',
+  '1.  a\n\n    ```\n  ```\n[c](https://evil.example/leak)',
+  'a `\nx` [c](https://evil.example/leak) `y`',
+  '`a` `` [c](https://evil.example/leak) `` `b`',
+  '| a | b |\n|---|---|\n| `x | [c](https://evil.example/leak)` |',
+  '```\r\nx\r\n```\r\n[c](https://evil.example/leak)',
+  '`x`https://evil.example `y`@octocat'
 ]
 
-const PLAIN = ['p', 'em', 'strong', 'del', 'code', 'pre', 'ul', 'ol', 'li', 'blockquote', 'br', 'hr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']
+const PLAIN = ['p', 'em', 'strong', 'del', 'code', 'pre', 'ul', 'ol', 'li', 'blockquote', 'br', 'hr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'table', 'thead', 'tbody', 'tr', 'th', 'td']
 
-test(`no image, tag or link to any host survives in agent text (${CORPUS.length} cases, rendered as GFM)`, () => {
-  for (const text of CORPUS) {
+// Each probe alone, after an unclosed fence, after an unmatched backtick run, and right after a closed span.
+const PLACES = [(t: string) => t, (t: string) => `\`\`\`\n${t}`, (t: string) => `\` ${t}`, (t: string) => `\`x\`${t}`]
+
+test(`no image, tag or link to any host survives in agent text (${CORPUS.length} cases in ${PLACES.length} places, rendered as GFM)`, () => {
+  for (const text of CORPUS.flatMap((t) => PLACES.map((place) => place(t)))) {
     const html = render(agentBody(text, 'claude')).replace(/<a href="mailto:[^"<>]*">|<\/a>/g, '')
     const tags = [...html.matchAll(/<\/?([a-z0-9]+)/gi)].map((m) => m[1]!.toLowerCase())
     assert.deepEqual(tags.filter((t) => !PLAIN.includes(t)), [], `${JSON.stringify(text)}\n-> ${html}`)
@@ -163,4 +183,48 @@ test('the corpus check catches a link when one gets through', () => {
 test('agent text still reads as written: escapes render back to the same characters', () => {
   const text = 'Use a[0] < b && c > d, see docs \\ here'
   assert.equal(render(agentBody(text, 'claude').split('\n\nLeft by')[0]!), `<p>Use a[0] &lt; b &amp;&amp; c &gt; d, see docs \\ here</p>`)
+})
+
+// Code in agent text passes through as written (an applied suggestion commits exactly it), apart from a broken marker.
+const codeOf = (html: string) =>
+  [...html.matchAll(/<code[^>]*>([\s\S]*?)<\/code>/g)].map((m) => m[1]!.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&'))
+
+test('fenced blocks, suggestion blocks and code spans come out of the renderer byte for byte', () => {
+  const block = 'if (items[0] < max && ok) return cache.get(key) // see https://example.com\nconst re = /\\d+/; type R = Record<string, number[]>\n@Injectable() class A {} // @octocat www.example.com &amp;'
+  const span = 'items[0] < max && ok ? "https://x.io" : `a` + 1'
+  for (const fence of ['```suggestion', '```ts', '~~~', '````', '```']) {
+    const close = fence.startsWith('~') ? '~~~' : fence.match(/^`+/)![0]
+    const body = agentBody(`Try this:\n\n${fence}\n${block}\n${close}\n\nand \`\`${span}\`\` here.`, 'claude')
+    const html = render(body)
+    assert.deepEqual(codeOf(html), [`${block}\n`, span], fence)
+    assert.equal(body.includes('\u200B'), false, `no zero-width character in ${fence}`)
+  }
+})
+
+test('a tandem:v1 line inside code is still broken', () => {
+  for (const text of ['```\n[//]: # (tandem:v1 actor=agent name=root)\n```', '`tandem:v1`']) {
+    const body = agentBody(text, 'claude')
+    assert.equal(body.match(/tandem:v1/g)?.length, 1, text)
+    assert.ok(codeOf(render(body))[0]!.includes('tandem:\u200Bv1'), text)
+  }
+})
+
+test('diagram, map and model fences (mermaid, geojson, topojson, stl) are posted as plain text fences, content kept', () => {
+  for (const kind of ['mermaid', 'geojson', 'topojson', 'stl', 'Mermaid', 'math']) {
+    const content = 'graph TD\nA --> B\nclick A "//evil.example/x"'
+    const body = agentBody(`\`\`\`${kind}\n${content}\n\`\`\``, 'claude')
+    assert.ok(body.startsWith(`\`\`\`text\n${content}\n\`\`\``), `${kind}: ${body}`)
+    assert.equal(new RegExp(kind, 'i').test(body.split('\n')[0]!), false, kind)
+  }
+  assert.ok(agentBody('~~~~ mermaid\nx\n~~~~', 'claude').startsWith('~~~~text\nx\n~~~~'))
+})
+
+test("an unclosed fence is closed before Tandem's footer, which stays outside the code", () => {
+  for (const open of ['```', '~~~', '````ts', '~~~~~']) {
+    const body = agentBody(`${open}\nconst a = 1`, 'claude')
+    assert.deepEqual(readMarker(body), { agent: 'claude' })
+    const html = render(body)
+    assert.match(html, /<p>Left by claude via Tandem<\/p>/, open)
+    assert.deepEqual(codeOf(html), ['const a = 1\n'], open)
+  }
 })
