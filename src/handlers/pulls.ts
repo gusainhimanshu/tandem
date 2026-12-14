@@ -13,7 +13,8 @@ import { HostError } from '../hosts/transport.ts'
 
 declare module 'orca' {
   interface PluginRequests {
-    'prs.list': { output: { mine: Row[]; waiting: Row[]; nextCheckAt: number; toolsOff?: 'port' | 'tripwire' } }
+    // unchecked: workspaces not looked at before the answer was due; the panel can say the list may be incomplete.
+    'prs.list': { output: { mine: Row[]; waiting: Row[]; nextCheckAt: number; toolsOff?: 'port' | 'tripwire'; unchecked?: number } }
     'review.open': { input: { ref: PullRequestRef }; output: { opened: true } }
     'pr.get': {
       input: { ref: PullRequestRef }
@@ -65,7 +66,23 @@ export function pointerName(ref: PullRequestRef): string {
   return name
 }
 
-export function createPulls(deps: Deps, adapterFor: (repo: Repo) => Promise<HostAdapter>) {
+// prs.list answers within ALL_MS (Orca gives a panel request 30 s): at most LOOKUPS workspaces at once, each
+// given EACH_MS, the focused workspace first.
+export const LIST_LIMITS = { LOOKUPS: 8, EACH_MS: 6_000, ALL_MS: 10_000 }
+
+// Rejects after ms; the work itself is not stopped (a gh call cannot be), its answer is just not waited for.
+function within<T>(ms: number, work: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const late = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new HostError('timed out')), ms)))
+  return Promise.race([work, late]).finally(() => clearTimeout(timer))
+}
+
+export function createPulls(
+  deps: Deps,
+  adapterFor: (repo: Repo) => Promise<HostAdapter>,
+  focused: () => Promise<string | undefined> = async () => undefined,
+  limits = LIST_LIMITS
+) {
   // Local workspaces with the repository their origin remote points at.
   async function localRepos(): Promise<{ ws: Workspace; repo: Repo | null }[]> {
     const added = await deps.storage.get('hosts')
@@ -86,26 +103,57 @@ export function createPulls(deps: Deps, adapterFor: (repo: Repo) => Promise<Host
 
   return {
     // The open pull request of each local workspace's branch. The waiting list is task 10's.
-    async list(): Promise<{ mine: Row[]; waiting: Row[]; nextCheckAt: number }> {
-      const mine = new Map<string, Row>()
-      for (const { ws, repo } of await localRepos()) {
-        if (!repo || !ws.branch) continue
+    async list(): Promise<{ mine: Row[]; waiting: Row[]; nextCheckAt: number; unchecked?: number }> {
+      const added = await deps.storage.get('hosts')
+      const gitlabHosts = (Array.isArray(added) ? added : []).flatMap((h: any) => (typeof h?.host === 'string' ? [h.host] : []))
+      const first = await focused().catch(() => undefined)
+      // On this machine only ('local' worktrees, null for a project-group folder), with a branch; the focused one first.
+      const all = (await deps.workspaces())
+        .filter((w) => (w.hostId === null || w.hostId === 'local') && w.branch)
+        .sort((x, y) => Number(y.id === first) - Number(x.id === first))
+      const found: (Row | null)[] = all.map(() => null)
+
+      // One workspace: two local git calls; a host call only when its remote is on a host Tandem knows.
+      async function lookup(ws: Workspace, i: number) {
+        const remote = await deps.run('git', ['remote', 'get-url', 'origin'], { cwd: ws.path, timeoutMs: limits.EACH_MS })
+        const repo = remote.code === 0 ? repoFromRemote(remote.stdout.trim(), gitlabHosts) : null
+        if (!repo) return
         try {
-          const head = await deps.run('git', ['rev-parse', 'HEAD'], { cwd: ws.path, timeoutMs: 10_000 })
+          const head = await deps.run('git', ['rev-parse', 'HEAD'], { cwd: ws.path, timeoutMs: limits.EACH_MS })
           const adapter = await adapterFor(repo)
-          const ref = await adapter.pullRequestForBranch(repo, ws.branch, head.code === 0 ? head.stdout.trim() : '')
-          if (!ref) continue
-          const key = `${ref.host}/${ref.path}#${ref.number}`
-          if (mine.has(key)) continue
+          const ref = await adapter.pullRequestForBranch(repo, ws.branch!, head.code === 0 ? head.stdout.trim() : '')
+          if (!ref) return
           const pr = await adapter.pullRequest(ref)
           // shortcut: the model carries no updated time, so a row shows when it was listed; upgrade if the panel sorts by it.
-          mine.set(key, { ref: pr.ref, title: pr.title, updatedAt: deps.now() })
+          found[i] = { ref: pr.ref, title: pr.title, updatedAt: deps.now() }
         } catch (error) {
           // A HostError names the call and status only; anything else is not repeated.
           deps.log(`prs.list: ${repo.host}/${repo.path} skipped: ${error instanceof HostError ? error.message : 'error'}`)
         }
       }
-      return { mine: [...mine.values()], waiting: [], nextCheckAt: 0 }
+
+      let next = 0
+      let checked = 0
+      let due = false
+      const worker = async () => {
+        while (!due && next < all.length) {
+          const i = next++
+          await within(limits.EACH_MS, lookup(all[i]!, i)).then(
+            () => checked++,
+            () => deps.log(`prs.list: a workspace timed out after ${limits.EACH_MS} ms`)
+          )
+        }
+      }
+      await within(limits.ALL_MS, Promise.all(Array.from({ length: Math.min(limits.LOOKUPS, all.length) }, worker))).catch(() => (due = true))
+      due = true
+
+      const mine = new Map<string, Row>()
+      for (const row of found) {
+        const key = row && `${row.ref.host}/${row.ref.path}#${row.ref.number}`
+        if (row && key && !mine.has(key)) mine.set(key, row)
+      }
+      const unchecked = all.length - checked
+      return { mine: [...mine.values()], waiting: [], nextCheckAt: 0, ...(unchecked > 0 ? { unchecked } : {}) }
     },
 
     async get(input: unknown) {
@@ -194,7 +242,8 @@ async function hideFromGit(deps: Deps, cwd: string): Promise<void> {
 }
 
 export function register(orca: OrcaWorkerApi, deps: Deps): void {
-  const pulls = createPulls(deps, (repo) => authFor(deps).adapter(repo))
+  const focused = async () => (await orca.host.call('workspace.readContext', {}))?.workspaceId
+  const pulls = createPulls(deps, (repo) => authFor(deps).adapter(repo), focused)
   orca.panels.handle('prs.list', () => pulls.list())
   orca.panels.handle('review.open', (input) => pulls.open(input))
   orca.panels.handle('pr.get', (input) => pulls.get(input))
