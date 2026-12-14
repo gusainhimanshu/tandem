@@ -1,3 +1,220 @@
-// Task 2: auth order per host (CLI first, else a stored token, else the Connect form).
-// Stub from task 1: nothing built yet.
-export {}
+// Auth order per host (docs/architecture.md, "Auth order per host"), checked when first needed and
+// again after a 401 or a new token:
+//   1. the host's CLI is signed in (gh for GitHub, glab for GitLab; Bitbucket has none) → CLI transport
+//   2. a token in the plugin's secrets under token:<scheme>://<host>:<port> → HTTPS transport
+//   3. nothing: the panel shows the Connect form.
+// A token is never returned, logged, stored outside secrets, or put in an error message.
+import type { Deps } from '../core/deps.ts'
+import type { HostKind, Repo } from '../core/model.ts'
+import { repoFromRemote } from '../core/repos.ts'
+import type { HostAdapter } from './adapter.ts'
+import { adapters } from './index.ts'
+import { cliTransport, HostError, httpsTransport, type Transport } from './transport.ts'
+
+type Entry = { host: string; kind: HostKind; web: string; api: string }
+type Source = 'cli' | 'token' | 'none'
+// needed: a remote of an open workspace points at the host, or the user added it.
+export type HostStatus = { host: string; kind: HostKind; source: Source; needed: boolean; login?: string; problem?: string }
+
+const BUILT_IN: Entry[] = [
+  { host: 'github.com', kind: 'github', web: 'https://github.com', api: 'https://api.github.com' },
+  { host: 'gitlab.com', kind: 'gitlab', web: 'https://gitlab.com', api: 'https://gitlab.com/api/v4' },
+  { host: 'bitbucket.org', kind: 'bitbucket', web: 'https://bitbucket.org', api: 'https://api.bitbucket.org/2.0' }
+]
+const CLI: Partial<Record<HostKind, 'gh' | 'glab'>> = { github: 'gh', gitlab: 'glab' }
+const KINDS: HostKind[] = ['github', 'gitlab', 'bitbucket']
+const NAMES: Record<HostKind, string> = { github: 'GitHub', gitlab: 'GitLab', bitbucket: 'Bitbucket' }
+export const IN_MEMORY = 'Kept in memory only: this computer has no keychain, so Tandem will ask for the token again after Orca restarts.'
+
+// The secrets key: scheme, host and port of the host's web address, so a token is found only there.
+export function tokenKey(web: string): string {
+  const url = new URL(web)
+  return `token:${url.protocol}//${url.hostname}:${url.port || '443'}`
+}
+
+const stored = (kind: HostKind, value: string): { token: string; email?: string } | null => {
+  try {
+    const v = JSON.parse(value)
+    return typeof v?.token === 'string' && (kind !== 'bitbucket' || typeof v.email === 'string') ? v : null
+  } catch {
+    return null
+  }
+}
+
+function authorization(kind: HostKind, token: string, email?: string): string {
+  return kind === 'bitbucket' ? `Basic ${Buffer.from(`${email}:${token}`).toString('base64')}` : `Bearer ${token}`
+}
+
+function makeAdapter(kind: HostKind, transport: Transport): HostAdapter {
+  try {
+    return adapters[kind](transport)
+  } catch (error) {
+    if (String((error as Error)?.message) === 'not built') throw new HostError(`${NAMES[kind]} is not supported yet`)
+    throw error
+  }
+}
+
+const safe = (error: unknown): string => (error instanceof HostError ? error.message : 'the host could not be reached')
+
+export function createAuth(deps: Deps) {
+  const memory = new Map<string, string>() // tokens where there is no keychain: this worker's life only
+  const resolved = new Map<string, Promise<{ source: Source; transport?: Transport }>>()
+
+  async function entries(): Promise<Entry[]> {
+    const added = await deps.storage.get('hosts')
+    const list = Array.isArray(added) ? added : []
+    const own = list.flatMap((h: any): Entry[] =>
+      typeof h?.host === 'string' && typeof h?.web === 'string' ? [{ host: h.host, kind: 'gitlab', web: h.web, api: `${h.web}/api/v4` }] : []
+    )
+    return [...BUILT_IN, ...own]
+  }
+
+  async function find(host: unknown): Promise<Entry | undefined> {
+    return typeof host === 'string' ? (await entries()).find((e) => e.host === host) : undefined
+  }
+
+  async function readToken(entry: Entry): Promise<{ token: string; email?: string } | null> {
+    const key = tokenKey(entry.web)
+    const value = memory.get(key) ?? (await deps.secrets.get(key).catch(() => null))
+    return value ? stored(entry.kind, value) : null
+  }
+
+  async function resolve(entry: Entry): Promise<{ source: Source; transport?: Transport }> {
+    const cmd = CLI[entry.kind]
+    if (cmd) {
+      const signedIn = await deps.run(cmd, ['auth', 'status', '--hostname', entry.host], { timeoutMs: 15_000 })
+      if (signedIn.code === 0) return { source: 'cli', transport: watch(entry, cliTransport(deps.run, cmd, entry.host)) }
+    }
+    const saved = await readToken(entry)
+    if (saved) return { source: 'token', transport: watch(entry, httpsTransport(deps.fetch, entry.api, authorization(entry.kind, saved.token, saved.email))) }
+    return { source: 'none' }
+  }
+
+  // A 401 from any call (a revoked or rejected token) means the order is checked again on the next call.
+  function watch(entry: Entry, transport: Transport): Transport {
+    return async (request) => {
+      const response = await transport(request)
+      if (response.status === 401) resolved.delete(entry.host)
+      return response
+    }
+  }
+
+  // Hosts a remote of an open local workspace points at (`git remote get-url origin`).
+  async function inUse(list: Entry[]): Promise<Set<string>> {
+    const gitlabHosts = list.filter((e) => !BUILT_IN.includes(e)).map((e) => e.host)
+    const local = (await deps.workspaces().catch(() => [])).filter((w) => w.hostId === null)
+    const remotes = await Promise.all(local.map((w) => deps.run('git', ['remote', 'get-url', 'origin'], { cwd: w.path, timeoutMs: 10_000 })))
+    return new Set(remotes.flatMap((r) => (r.code === 0 ? [repoFromRemote(r.stdout.trim(), gitlabHosts)?.host ?? ''] : [])))
+  }
+
+  function resolveCached(entry: Entry) {
+    let p = resolved.get(entry.host)
+    if (!p) {
+      p = resolve(entry)
+      resolved.set(entry.host, p)
+      p.catch(() => resolved.delete(entry.host))
+    }
+    return p
+  }
+
+  return {
+    async status(): Promise<HostStatus[]> {
+      const out: HostStatus[] = []
+      const list = await entries()
+      const used = await inUse(list)
+      for (const entry of list) {
+        const row: HostStatus = { host: entry.host, kind: entry.kind, source: 'none', needed: used.has(entry.host) || !BUILT_IN.includes(entry) }
+        try {
+          const { source, transport } = await resolveCached(entry)
+          row.source = source
+          if (transport) row.login = await makeAdapter(entry.kind, transport).me()
+          if (source === 'token' && memory.has(tokenKey(entry.web))) row.problem = IN_MEMORY
+        } catch (error) {
+          row.problem = safe(error)
+          if ((error as HostError).status === 401) {
+            row.source = 'none' // a revoked or rejected sign-in is no sign-in
+            delete row.login
+            row.problem = `${entry.host} refused the sign-in (401): connect again.`
+          }
+        }
+        out.push(row)
+      }
+      return out
+    },
+
+    // The token is checked with me() before it is kept.
+    async setToken(input: unknown): Promise<{ ok: true }> {
+      const { host, kind, token, email } = (input ?? {}) as Record<string, unknown>
+      if (typeof kind !== 'string' || !KINDS.includes(kind as HostKind)) throw new HostError('refused: not a host kind')
+      const entry = await find(host)
+      if (!entry || entry.kind !== kind) throw new HostError(`refused: ${typeof host === 'string' ? host : 'that host'} is not a ${NAMES[kind as HostKind]} host you added`)
+      if (typeof token !== 'string' || !/^[\x21-\x7e]{1,1024}$/.test(token)) throw new HostError('refused: that does not look like a token')
+      if (kind === 'bitbucket' && (typeof email !== 'string' || !/^[^\s:@]+@[^\s:@]+$/.test(email))) throw new HostError('refused: Bitbucket needs your Atlassian account email')
+      const value = JSON.stringify(kind === 'bitbucket' ? { token, email } : { token })
+      await makeAdapter(entry.kind, httpsTransport(deps.fetch, entry.api, authorization(entry.kind, token, email as string))).me()
+      const key = tokenKey(entry.web)
+      if ((await deps.secrets.protection()) === 'unavailable') memory.set(key, value)
+      else {
+        await deps.secrets.set(key, value)
+        memory.delete(key)
+      }
+      resolved.delete(entry.host)
+      return { ok: true }
+    },
+
+    async clearToken(input: unknown): Promise<{ ok: true }> {
+      const entry = await find((input as Record<string, unknown> | null)?.host)
+      if (!entry) throw new HostError('refused: not a host Tandem knows')
+      const key = tokenKey(entry.web)
+      memory.delete(key)
+      await deps.secrets.delete(key).catch(() => {}) // none stored, or no keychain
+      resolved.delete(entry.host)
+      return { ok: true }
+    },
+
+    // A self-hosted GitLab, by its web address (it may carry a path).
+    // shortcut: not confirmed with GET <url>/api/v4/version here (that needs a token); setToken's me() confirms it. Upgrade with task 11.
+    async addHost(input: unknown): Promise<{ host: string }> {
+      const webUrl = (input as Record<string, unknown> | null)?.webUrl
+      let url: URL
+      try {
+        if (typeof webUrl !== 'string' || webUrl.length > 2048) throw new Error()
+        url = new URL(webUrl)
+      } catch {
+        throw new HostError('refused: not a web address')
+      }
+      if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) throw new HostError('refused: give the https address of the GitLab, with nothing after the path')
+      const hostname = url.hostname.replace(/\.$/, '')
+      // A DNS name only: no IP address, no single label (localhost), no punycode look-alike.
+      if (!/^(?!-)[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z][a-z0-9-]*$/.test(hostname) || hostname.split('.').some((l) => l.startsWith('xn--')))
+        throw new HostError('refused: give the GitLab by its DNS name')
+      if (BUILT_IN.some((e) => hostname === e.host || hostname.endsWith(`.${e.host}`))) throw new HostError(`refused: ${hostname} belongs to a host Tandem already knows`)
+      const host = url.port ? `${hostname}:${url.port}` : hostname
+      const web = `https://${host}${url.pathname.replace(/\/+$/, '')}`
+      const current = await deps.storage.get('hosts')
+      const list = (Array.isArray(current) ? current : []).filter((h: any) => h?.host !== host)
+      await deps.storage.set('hosts', [...list, { host, web }])
+      resolved.delete(host)
+      return { host }
+    },
+
+    // The adapter for a repository, through the first source in the auth order.
+    async adapter(repo: Repo): Promise<HostAdapter> {
+      const entry = await find(repo.host)
+      if (!entry || entry.kind !== repo.kind) throw new HostError(`refused: ${repo.host} is not a host Tandem knows`)
+      const { transport } = await resolveCached(entry)
+      if (!transport) throw new HostError(`Not signed in to ${entry.host}`, 401)
+      return makeAdapter(entry.kind, transport)
+    }
+  }
+}
+
+export type Auth = ReturnType<typeof createAuth>
+
+const instances = new WeakMap<Deps, Auth>()
+// One per worker: the handlers and every other area share it (and its in-memory tokens).
+export function authFor(deps: Deps): Auth {
+  let auth = instances.get(deps)
+  if (!auth) instances.set(deps, (auth = createAuth(deps)))
+  return auth
+}

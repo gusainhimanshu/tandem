@@ -400,7 +400,8 @@ One task is one pull request and costs three worker starts: a builder, a tester 
 Requests between screens and worker. Task 1 declares each one, with these types, in the stub of the handler file that owns it (declaration merging, so there is no shared protocol file), and screens build against them with mocked answers:
 
 ```ts
-'auth.status':     () => { hosts: { host: string; kind: HostKind; source: 'cli' | 'token' | 'none'; login?: string; problem?: string }[] }
+'auth.status':     () => { hosts: { host: string; kind: HostKind; source: 'cli' | 'token' | 'none'; needed: boolean; login?: string; problem?: string }[] }
+                   // every built-in host is listed; needed = an open workspace's remote points at it, or the user added it
 'auth.setToken':   (i: { host: string; kind: HostKind; token: string; email?: string }) => { ok: true }   // never returns the token
 'auth.clearToken': (i: { host: string }) => { ok: true }
 'hosts.add':       (i: { webUrl: string }) => { host: string }

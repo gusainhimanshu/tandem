@@ -1,0 +1,10 @@
+[
+  {
+    "filename": "docs/new.md",
+    "previous_filename": "docs/old.md",
+    "status": "renamed",
+    "additions": 2,
+    "deletions": 2,
+    "patch": "@@ -3,2 +3,2 @@\n-old line\n+new line"
+  }
+]

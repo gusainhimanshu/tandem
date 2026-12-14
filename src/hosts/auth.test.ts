@@ -1,0 +1,241 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import type { Deps, Json, RunResult } from '../core/deps.ts'
+import { register } from '../handlers/auth.ts'
+import { createAuth, IN_MEMORY, tokenKey } from './auth.ts'
+
+const TOKEN = 'fixture-token-not-real-123'
+const WRONG = 'fixture-token-wrong-456'
+
+type Options = { gh?: 'in' | 'out' | 'missing'; glab?: 'in' | 'out' | 'missing'; protection?: 'os-keyring' | 'unavailable'; secrets?: Record<string, string>
+  remotes?: Record<string, string> } // workspace folder: its origin URL
+
+function fakeDeps(o: Options = {}) {
+  const runs: { cmd: string; args: string[]; input?: string }[] = []
+  const fetches: { url: string; headers: Record<string, string> }[] = []
+  const logs: string[] = []
+  const posts: Json[] = []
+  const secrets = new Map(Object.entries(o.secrets ?? {}))
+  const secretSets: string[] = []
+  const storage = new Map<string, Json>()
+  const cli = (state: Options['gh']): RunResult =>
+    state === 'in' ? { code: 0, stdout: '', stderr: '' } : state === 'out' ? { code: 1, stdout: '', stderr: 'not logged in' } : { code: 'ENOENT', stdout: '', stderr: '' }
+  const deps = {
+    now: () => 0,
+    log: (m: string) => logs.push(m),
+    storage: {
+      get: async (k: string) => storage.get(k) ?? null,
+      set: async (k: string, v: Json) => void storage.set(k, v),
+      delete: async (k: string) => void storage.delete(k),
+      keys: async () => [...storage.keys()]
+    },
+    secrets: {
+      get: async (k: string) => secrets.get(k) ?? null,
+      set: async (k: string, v: string) => {
+        secretSets.push(k)
+        if ((o.protection ?? 'os-keyring') === 'unavailable') throw new Error('no keychain')
+        secrets.set(k, v)
+      },
+      delete: async (k: string) => void secrets.delete(k),
+      protection: async () => o.protection ?? 'os-keyring'
+    },
+    settings: { get: async () => undefined },
+    run: async (cmd: string, args: string[], options: { input?: string } = {}) => {
+      runs.push({ cmd, args, input: options.input })
+      if (args[0] === 'auth') return cli(cmd === 'gh' ? o.gh : o.glab)
+      if (cmd === 'git') {
+        const url = o.remotes?.[(options as { cwd?: string }).cwd ?? '']
+        return url ? { code: 0, stdout: `${url}\n`, stderr: '' } : { code: 2, stdout: '', stderr: '' }
+      }
+      if (cmd === 'gh' && args.at(-1) === '/user') return { code: 0, stdout: 'HTTP/2.0 200 OK\n\n{"login":"cli-fixture"}', stderr: '' }
+      return { code: 'ENOENT', stdout: '', stderr: '' }
+    },
+    fetch: (async (input: URL, init: RequestInit) => {
+      const headers = init.headers as Record<string, string>
+      fetches.push({ url: String(input), headers })
+      return headers.Authorization === `Bearer ${TOKEN}` ? new Response('{"login":"token-fixture"}') : new Response('{"message":"Bad credentials"}', { status: 401 })
+    }) as typeof fetch,
+    workspaces: async () => [
+      ...Object.keys(o.remotes ?? {}).map((path) => ({ id: path, kind: 'worktree' as const, path, branch: 'main', hostId: null })),
+      { id: 'remote-machine', kind: 'worktree' as const, path: '/srv/x', branch: 'main', hostId: 'ssh-box' }
+    ],
+    terminals: async () => [],
+    launchAgent: async () => ({ terminalId: '' }),
+    openEditor: async () => {},
+    setStatus: async () => {},
+    post: (_e: string, p: Json) => void posts.push(p)
+  } satisfies Deps
+  return { deps, runs, fetches, logs, posts, secrets, secretSets, storage }
+}
+
+const row = async (deps: Deps, host: string) => (await createAuth(deps).status()).find((r) => r.host === host)!
+
+test('GitHub: a signed-in gh comes first, even with a token stored', async () => {
+  const f = fakeDeps({ gh: 'in', secrets: { [tokenKey('https://github.com')]: JSON.stringify({ token: TOKEN }) } })
+  assert.deepEqual(await row(f.deps, 'github.com'), { host: 'github.com', kind: 'github', source: 'cli', needed: false, login: 'cli-fixture' })
+  assert.equal(f.fetches.length, 0)
+  assert.deepEqual(f.runs[0]!.args, ['auth', 'status', '--hostname', 'github.com'])
+})
+
+test('GitHub: gh signed out or missing → the stored token → none', async () => {
+  for (const gh of ['out', 'missing'] as const) {
+    const f = fakeDeps({ gh, secrets: { [tokenKey('https://github.com')]: JSON.stringify({ token: TOKEN }) } })
+    assert.deepEqual(await row(f.deps, 'github.com'), { host: 'github.com', kind: 'github', source: 'token', needed: false, login: 'token-fixture' })
+    assert.equal(f.fetches[0]!.url, 'https://api.github.com/user')
+    assert.equal(f.fetches[0]!.headers.Authorization, `Bearer ${TOKEN}`)
+    assert.equal((await row(fakeDeps({ gh }).deps, 'github.com')).source, 'none')
+  }
+})
+
+test('GitLab: a signed-in glab first, then a stored token, then none', async () => {
+  const key = tokenKey('https://gitlab.com')
+  assert.equal((await row(fakeDeps({ glab: 'in' }).deps, 'gitlab.com')).source, 'cli')
+  const f = fakeDeps({ glab: 'missing', secrets: { [key]: JSON.stringify({ token: TOKEN }) } })
+  const r = await row(f.deps, 'gitlab.com')
+  assert.equal(r.source, 'token')
+  assert.equal(r.problem, 'GitLab is not supported yet') // the adapter is task 11's
+  assert.equal((await row(fakeDeps({ glab: 'out' }).deps, 'gitlab.com')).source, 'none')
+  assert.ok(fakeDeps().runs.every((x) => x.cmd !== 'glab' || x.args.includes('gitlab.com')))
+})
+
+test('Bitbucket: no CLI step; a stored token, else none', async () => {
+  const f = fakeDeps({ gh: 'in', glab: 'in', secrets: { [tokenKey('https://bitbucket.org')]: JSON.stringify({ token: TOKEN, email: 'a@fixture.test' }) } })
+  const auth = createAuth(f.deps)
+  const before = f.runs.length
+  assert.equal((await auth.status()).find((r) => r.host === 'bitbucket.org')!.source, 'token')
+  assert.ok(f.runs.slice(before).every((x) => !x.args.includes('bitbucket.org')))
+  assert.equal((await row(fakeDeps().deps, 'bitbucket.org')).source, 'none')
+})
+
+test('a token is refused for a host the user did not add, or of another kind; nothing is sent', async () => {
+  const f = fakeDeps()
+  const auth = createAuth(f.deps)
+  await assert.rejects(auth.setToken({ host: 'git.fixture.test', kind: 'gitlab', token: TOKEN }), /not a GitLab host you added/)
+  await assert.rejects(auth.setToken({ host: 'gitlab.com', kind: 'github', token: TOKEN }), /not a GitHub host you added/)
+  await assert.rejects(auth.setToken({ host: 'github.com.evil.example', kind: 'github', token: TOKEN }), /not a GitHub host you added/)
+  await assert.rejects(auth.setToken({ host: 'github.com', kind: 'nope', token: TOKEN }), /not a host kind/)
+  await assert.rejects(auth.setToken({ host: 'github.com', kind: 'github', token: 'has space' }), /does not look like a token/)
+  assert.equal(f.fetches.length, 0)
+  assert.equal(f.secretSets.length, 0)
+  // Once added, the host is known (and the GitLab adapter, not built yet, refuses).
+  assert.deepEqual(await auth.addHost({ webUrl: 'https://git.fixture.test/' }), { host: 'git.fixture.test' })
+  await assert.rejects(auth.setToken({ host: 'git.fixture.test', kind: 'gitlab', token: TOKEN }), /GitLab is not supported yet/)
+  assert.equal(f.secretSets.length, 0)
+})
+
+test('hosts.add takes only an https web address that is not a built-in host', async () => {
+  const auth = createAuth(fakeDeps().deps)
+  for (const webUrl of [
+    'http://git.fixture.test', 'https://u:p@git.fixture.test', 'https://git.fixture.test/?x=1', 'not a url', 'https://GitHub.com./', 42,
+    'https://api.github.com', 'https://gitlab.com.:443', 'https://127.0.0.1:47811', 'https://localhost', 'https://[::1]/',
+    'https://xn--gthub-n4a.com', 'https://g\u0131thub.com', 'https://' + 'a'.repeat(2050) + '.test', { toString: () => 'https://git.fixture.test' }
+  ]) {
+    await assert.rejects(auth.addHost({ webUrl }))
+  }
+  assert.deepEqual(await auth.addHost({ webUrl: 'https://Git.Fixture.test:8443/gitlab/' }), { host: 'git.fixture.test:8443' })
+  assert.deepEqual(await auth.addHost({ webUrl: 'https://git2.fixture.test.:8443' }), { host: 'git2.fixture.test:8443' })
+})
+
+test('a token is checked with me(); a refused one is not kept', async () => {
+  const f = fakeDeps({ gh: 'out' })
+  const auth = createAuth(f.deps)
+  await assert.rejects(auth.setToken({ host: 'github.com', kind: 'github', token: WRONG }), /answered 401/)
+  assert.equal(f.secrets.size, 0)
+  assert.deepEqual(await auth.setToken({ host: 'github.com', kind: 'github', token: TOKEN }), { ok: true })
+  assert.deepEqual([...f.secrets.keys()], ['token:https://github.com:443'])
+  assert.equal((await auth.status()).find((r) => r.host === 'github.com')!.source, 'token')
+  await auth.clearToken({ host: 'github.com' })
+  assert.equal(f.secrets.size, 0)
+  assert.equal((await auth.status()).find((r) => r.host === 'github.com')!.source, 'none')
+})
+
+test('with no keychain the token is kept in memory only, never stored, and status says it will be asked for again', async () => {
+  const f = fakeDeps({ gh: 'missing', protection: 'unavailable' })
+  const auth = createAuth(f.deps)
+  await auth.setToken({ host: 'github.com', kind: 'github', token: TOKEN })
+  assert.deepEqual(f.secretSets, [])
+  assert.equal(f.secrets.size, 0)
+  assert.ok(!JSON.stringify([...f.storage]).includes(TOKEN))
+  assert.deepEqual((await auth.status()).find((r) => r.host === 'github.com'), {
+    host: 'github.com', kind: 'github', source: 'token', needed: false, login: 'token-fixture', problem: IN_MEMORY
+  })
+  assert.equal((await row(f.deps, 'github.com')).source, 'none') // a new worker (Orca restarted) has it no more
+})
+
+test('a token is found only under its own scheme, host and port', async () => {
+  assert.equal(tokenKey('https://git.fixture.test/gitlab'), 'token:https://git.fixture.test:443')
+  assert.equal(tokenKey('https://git.fixture.test:8443'), 'token:https://git.fixture.test:8443')
+  const f = fakeDeps({
+    glab: 'missing',
+    secrets: {
+      'token:https://git.fixture.test:8443': JSON.stringify({ token: TOKEN }),
+      'token:http://git.fixture.test:443': JSON.stringify({ token: TOKEN }),
+      'token:https://fixture.test:443': JSON.stringify({ token: TOKEN })
+    }
+  })
+  const auth = createAuth(f.deps)
+  await auth.addHost({ webUrl: 'https://git.fixture.test' })
+  assert.equal((await auth.status()).find((r) => r.host === 'git.fixture.test')!.source, 'none')
+  assert.equal(f.fetches.length, 0)
+})
+
+test('no handler returns a token, and nothing logs one or puts one in an argument, an error or storage', async () => {
+  const f = fakeDeps({ gh: 'out', protection: 'unavailable' })
+  const handlers: Record<string, (input: unknown) => unknown> = {}
+  register({ panels: { handle: (name: string, h: any) => void (handlers[name] = h) } } as any, f.deps)
+  const outputs: unknown[] = []
+  const call = async (name: string, input?: unknown) => {
+    try {
+      outputs.push(await handlers[name]!(input))
+    } catch (error) {
+      outputs.push(String(error), (error as Error).stack)
+    }
+  }
+  await call('auth.setToken', { host: 'github.com', kind: 'github', token: WRONG })
+  await call('auth.setToken', { host: 'gitlab.com', kind: 'gitlab', token: WRONG })
+  await call('auth.setToken', { host: 'bitbucket.org', kind: 'bitbucket', token: WRONG, email: 'a@fixture.test' })
+  await call('auth.setToken', { host: 'nowhere.fixture.test', kind: 'gitlab', token: WRONG })
+  await call('auth.setToken', { host: 'github.com', kind: 'github', token: TOKEN })
+  await call('auth.status')
+  await call('hosts.add', { webUrl: 'https://git.fixture.test' })
+  await call('auth.clearToken', { host: 'github.com' })
+  await call('auth.status')
+  const everything = JSON.stringify({ outputs, logs: f.logs, posts: f.posts, storage: [...f.storage], runs: f.runs })
+  for (const token of [TOKEN, WRONG, Buffer.from(`a@fixture.test:${WRONG}`).toString('base64')]) {
+    assert.ok(!everything.includes(token), 'a token leaked')
+  }
+  assert.ok(outputs.some((o) => JSON.stringify(o)?.includes('token-fixture')), 'the token was used')
+})
+
+test('needed: a host an open workspace\'s remote points at, or one the user added; every built-in host is still listed', async () => {
+  const f = fakeDeps({ remotes: { '/w/one': 'git@github.com:fixture-owner/fixture-repo.git', '/w/two': 'ssh://git@git.fixture.test:2222/g/p', '/w/three': 'not a remote' } })
+  const auth = createAuth(f.deps)
+  await auth.addHost({ webUrl: 'https://git.fixture.test:8443' })
+  await auth.addHost({ webUrl: 'https://unused.fixture.test' })
+  const needed = Object.fromEntries((await auth.status()).map((r) => [r.host, r.needed]))
+  assert.deepEqual(needed, { 'github.com': true, 'gitlab.com': false, 'bitbucket.org': false, 'git.fixture.test:8443': true, 'unused.fixture.test': true })
+  assert.ok(!f.runs.some((r) => r.cmd === 'git' && r.args.includes('/srv/x'))) // not run for a workspace on another machine
+})
+
+test('a revoked or rejected stored token shows as not signed in', async () => {
+  const f = fakeDeps({ gh: 'out', secrets: { [tokenKey('https://github.com')]: JSON.stringify({ token: WRONG }) } })
+  const r = await row(f.deps, 'github.com')
+  assert.equal(r.source, 'none')
+  assert.equal(r.login, undefined)
+  assert.match(r.problem!, /refused the sign-in \(401\)/)
+})
+
+test('a 401 from any call checks the auth order again on the next call, not only through status', async () => {
+  const key = tokenKey('https://github.com')
+  const repo = { kind: 'github' as const, host: 'github.com', path: 'fixture-owner/fixture-repo' }
+  const revoked = fakeDeps({ gh: 'out', secrets: { [key]: JSON.stringify({ token: WRONG }) } })
+  const auth2 = createAuth(revoked.deps)
+  await assert.rejects((await auth2.adapter(repo)).me(), /answered 401/)
+  revoked.secrets.delete(key)
+  await assert.rejects(auth2.adapter(repo), /Not signed in/) // after the 401 the order was checked again
+})
+
+test('a stored Bitbucket token without its email is not used', async () => {
+  const f = fakeDeps({ secrets: { [tokenKey('https://bitbucket.org')]: JSON.stringify({ token: TOKEN }) } })
+  assert.equal((await row(f.deps, 'bitbucket.org')).source, 'none')
+})

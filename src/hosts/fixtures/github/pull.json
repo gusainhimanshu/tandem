@@ -1,0 +1,36 @@
+{
+  "number": 7,
+  "html_url": "https://github.com/fixture-owner/fixture-repo/pull/7",
+  "title": "Add widget sorting",
+  "body": "Sorts widgets by name.\n\nFixes nothing real.",
+  "state": "open",
+  "draft": false,
+  "merged_at": null,
+  "user": {
+    "login": "bob-fixture"
+  },
+  "head": {
+    "sha": "1111111111111111111111111111111111111111",
+    "ref": "feature/widgets",
+    "repo": {
+      "id": 500,
+      "full_name": "fixture-owner/fixture-repo"
+    }
+  },
+  "base": {
+    "sha": "2222222222222222222222222222222222222222",
+    "ref": "main",
+    "repo": {
+      "id": 500,
+      "full_name": "fixture-owner/fixture-repo"
+    }
+  },
+  "requested_reviewers": [
+    {
+      "login": "carol-fixture"
+    }
+  ],
+  "changed_files": 3,
+  "additions": 12,
+  "deletions": 4
+}

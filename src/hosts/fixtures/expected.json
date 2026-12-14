@@ -1,0 +1,150 @@
+{
+  "me": "alice-fixture",
+  "branchNumber": 7,
+  "pullRequest": {
+    "title": "Add widget sorting",
+    "body": "Sorts widgets by name.\n\nFixes nothing real.",
+    "author": "bob-fixture",
+    "state": "open",
+    "draft": false,
+    "fromFork": false,
+    "head": {
+      "sha": "1111111111111111111111111111111111111111",
+      "branch": "feature/widgets"
+    },
+    "base": {
+      "sha": "2222222222222222222222222222222222222222",
+      "branch": "main"
+    },
+    "reviewers": [
+      {
+        "login": "dave-fixture",
+        "verdict": "approved"
+      },
+      {
+        "login": "carol-fixture",
+        "verdict": "none"
+      }
+    ],
+    "size": {
+      "files": 3,
+      "additions": 12,
+      "deletions": 4
+    }
+  },
+  "files": {
+    "complete": true,
+    "files": [
+      {
+        "path": "src/sort.ts",
+        "status": "modified",
+        "additions": 10,
+        "deletions": 2,
+        "patch": "@@ -1,4 +1,5 @@\n import { a } from './a'\n-const x = 1\n+const x = 2\n+const y = 3\n export { x }"
+      },
+      {
+        "path": "assets/logo.png",
+        "status": "added",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "docs/new.md",
+        "oldPath": "docs/old.md",
+        "status": "renamed",
+        "additions": 2,
+        "deletions": 2,
+        "patch": "@@ -3,2 +3,2 @@\n-old line\n+new line"
+      }
+    ]
+  },
+  "threads": [
+    {
+      "anchor": {
+        "path": "src/sort.ts",
+        "side": "new",
+        "newLine": 3,
+        "headSha": "1111111111111111111111111111111111111111",
+        "baseSha": "2222222222222222222222222222222222222222"
+      },
+      "outdated": false,
+      "resolved": false,
+      "comments": [
+        {
+          "login": "alice-fixture",
+          "body": "Why change x?",
+          "createdAt": "2026-01-02T10:01:00Z"
+        },
+        {
+          "login": "bob-fixture",
+          "body": "Tests need it.",
+          "createdAt": "2026-01-02T10:05:00Z"
+        }
+      ]
+    },
+    {
+      "anchor": {
+        "path": "src/sort.ts",
+        "side": "old",
+        "oldLine": 2,
+        "headSha": "4444444444444444444444444444444444444444",
+        "baseSha": "2222222222222222222222222222222222222222"
+      },
+      "outdated": true,
+      "resolved": true,
+      "comments": [
+        {
+          "login": "ghost",
+          "body": "Old remark.",
+          "createdAt": "2026-01-01T09:00:00Z"
+        }
+      ]
+    },
+    {
+      "outdated": false,
+      "resolved": false,
+      "comments": [
+        {
+          "login": "carol-fixture",
+          "body": "Thanks for this.",
+          "createdAt": "2026-01-03T08:00:00Z"
+        }
+      ]
+    },
+    {
+      "outdated": false,
+      "resolved": false,
+      "comments": [
+        {
+          "login": "alice-fixture",
+          "body": "Looks close.",
+          "createdAt": "2026-01-02T10:00:00Z"
+        }
+      ]
+    }
+  ],
+  "lineComment": {
+    "anchor": {
+      "path": "src/sort.ts",
+      "side": "new",
+      "oldLine": 3,
+      "newLine": 4,
+      "headSha": "1111111111111111111111111111111111111111",
+      "baseSha": "2222222222222222222222222222222222222222"
+    },
+    "body": "Nit: name this.",
+    "result": {
+      "login": "alice-fixture",
+      "body": "Nit: name this.",
+      "createdAt": "2026-01-04T08:00:00Z"
+    }
+  },
+  "prComment": {
+    "body": "A note for the whole change.",
+    "result": {
+      "login": "alice-fixture",
+      "body": "A note for the whole change.",
+      "createdAt": "2026-01-04T08:01:00Z"
+    }
+  }
+}
