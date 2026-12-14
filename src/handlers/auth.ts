@@ -7,7 +7,8 @@ import { authFor } from '../hosts/auth.ts'
 declare module 'orca' {
   interface PluginRequests {
     'auth.status': {
-      output: { hosts: { host: string; kind: HostKind; source: 'cli' | 'token' | 'none'; login?: string; problem?: string }[] }
+      // needed: a remote of an open workspace points at the host, or the user added it. Every built-in host is listed.
+      output: { hosts: { host: string; kind: HostKind; source: 'cli' | 'token' | 'none'; needed: boolean; login?: string; problem?: string }[] }
     }
     'auth.setToken': { input: { host: string; kind: HostKind; token: string; email?: string }; output: { ok: true } } // never returns the token
     'auth.clearToken': { input: { host: string }; output: { ok: true } }

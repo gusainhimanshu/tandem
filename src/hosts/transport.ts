@@ -2,7 +2,7 @@
 // deps.run, which is execFile and never a shell) and HTTPS (fetch, redirects handled by hand).
 import type { Json, Run } from '../core/deps.ts'
 
-export type Request = { method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE'; path: string; body?: Json; accept?: string }
+export type Request = { method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE'; path: string; body?: Json }
 export type Response = { status: number; headers: Record<string, string>; body: string }
 export type Transport = (request: Request) => Promise<Response>
 
@@ -16,16 +16,10 @@ export class HostError extends Error {
   }
 }
 
-const ACCEPTS = new Set(['application/vnd.github+json', 'application/json'])
-
 // A path is built from checked ids. It starts with '/', so it cannot read as a flag, and holds only
 // printable ASCII without spaces, so it stays one argument.
 function checkPath(path: string): void {
   if (typeof path !== 'string' || !/^\/[\x21-\x7e]*$/.test(path)) throw new HostError('refused: a request path that is not a plain API path')
-}
-
-function checkAccept(accept: string | undefined): void {
-  if (accept !== undefined && !ACCEPTS.has(accept)) throw new HostError('refused: an Accept header Tandem does not use')
 }
 
 // `gh api` / `glab api`, signed in by the CLI itself: Tandem never sees its token. The body goes on
@@ -34,9 +28,7 @@ export function cliTransport(run: Run, cmd: 'gh' | 'glab', host: string): Transp
   if (!/^[a-z0-9][a-z0-9.-]*(:\d+)?$/.test(host)) throw new HostError('refused: not a host name')
   return async (request) => {
     checkPath(request.path)
-    checkAccept(request.accept)
     const args = ['api', '--hostname', host, '--include', '-X', request.method]
-    if (request.accept) args.push('-H', `Accept: ${request.accept}`)
     if (request.body !== undefined) args.push('--input', '-')
     args.push(request.path)
     const result = await run(cmd, args, request.body === undefined ? {} : { input: JSON.stringify(request.body) })
@@ -70,13 +62,12 @@ export function httpsTransport(fetchFn: typeof fetch, base: string, authorizatio
   if (!base.startsWith('https://') || base.endsWith('/')) throw new HostError('refused: an API root that is not https')
   return async (request) => {
     checkPath(request.path)
-    checkAccept(request.accept)
     let url = new URL(base + request.path)
     let method: string = request.method
     let body = request.body === undefined ? undefined : JSON.stringify(request.body)
     for (let hop = 0; ; hop++) {
       if (url.protocol !== 'https:' || url.origin !== origin) throw new HostError('refused: a request to another origin')
-      const headers: Record<string, string> = { Authorization: authorization, Accept: request.accept ?? 'application/json', 'User-Agent': 'tandem' }
+      const headers: Record<string, string> = { Authorization: authorization, Accept: 'application/json', 'User-Agent': 'tandem' }
       if (body !== undefined) headers['Content-Type'] = 'application/json'
       let response: globalThis.Response
       try {

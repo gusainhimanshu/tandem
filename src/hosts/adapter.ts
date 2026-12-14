@@ -4,6 +4,9 @@ import type { Anchor, ChangedFile, Comment, PullRequest, PullRequestRef, Repo, T
 import type { Transport } from './transport.ts'
 
 export interface HostAdapter {
+  // me(), Comment.login and reviewers[].login are the same kind of identifier on a host (GitHub and
+  // GitLab: the username; Bitbucket: pick one, such as account_id, and use it in all three), so T9 can
+  // compare a comment's author with me().
   me(): Promise<string>
   pullRequestForBranch(repo: Repo, branch: string, headSha: string): Promise<PullRequestRef | null>
   awaitingMyReview(repos: Repo[]): Promise<PullRequestRef[]> // GitHub and GitLab: one call for every repository; `repos` is used by Bitbucket only

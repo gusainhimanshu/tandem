@@ -1,12 +1,16 @@
 // The diff parser: one file's unified-diff patch (as a host gives it) into the rows the review tab
-// shows. No patch means the host did not send this file's diff: "not shown", never "empty".
+// shows. No patch means the host did not send this file's diff: "not shown", never "empty". An empty
+// patch is a real empty diff only when the file has no changed lines (a rename or a mode change);
+// on a file with changed lines it is "not shown" too.
+import type { ChangedFile } from './model.ts'
 
 export type DiffRow = { kind: '+' | '-' | ' '; oldLine?: number; newLine?: number; text: string }
 
-export const NOT_SHOWN = 'Not shown: the host sent no diff for this file (too large or binary). Open it on the host.'
+export const NOT_SHOWN = 'Not shown: the host sent no diff for this file (binary, too large, or renamed with no line changes). Open it on the host.'
 
-export function parsePatch(patch: string | undefined): { rows: DiffRow[]; notShown?: string } {
-  if (typeof patch !== 'string') return { rows: [], notShown: NOT_SHOWN }
+export function parsePatch(file: Pick<ChangedFile, 'patch' | 'additions' | 'deletions'>): { rows: DiffRow[]; notShown?: string } {
+  const patch = file.patch
+  if (typeof patch !== 'string' || (patch === '' && file.additions + file.deletions > 0)) return { rows: [], notShown: NOT_SHOWN }
   const rows: DiffRow[] = []
   let oldLine = 0
   let newLine = 0

@@ -6,13 +6,15 @@
 // A token is never returned, logged, stored outside secrets, or put in an error message.
 import type { Deps } from '../core/deps.ts'
 import type { HostKind, Repo } from '../core/model.ts'
+import { repoFromRemote } from '../core/repos.ts'
 import type { HostAdapter } from './adapter.ts'
 import { adapters } from './index.ts'
 import { cliTransport, HostError, httpsTransport, type Transport } from './transport.ts'
 
 type Entry = { host: string; kind: HostKind; web: string; api: string }
 type Source = 'cli' | 'token' | 'none'
-export type HostStatus = { host: string; kind: HostKind; source: Source; login?: string; problem?: string }
+// needed: a remote of an open workspace points at the host, or the user added it.
+export type HostStatus = { host: string; kind: HostKind; source: Source; needed: boolean; login?: string; problem?: string }
 
 const BUILT_IN: Entry[] = [
   { host: 'github.com', kind: 'github', web: 'https://github.com', api: 'https://api.github.com' },
@@ -30,10 +32,10 @@ export function tokenKey(web: string): string {
   return `token:${url.protocol}//${url.hostname}:${url.port || '443'}`
 }
 
-const stored = (value: string): { token: string; email?: string } | null => {
+const stored = (kind: HostKind, value: string): { token: string; email?: string } | null => {
   try {
     const v = JSON.parse(value)
-    return typeof v?.token === 'string' ? v : null
+    return typeof v?.token === 'string' && (kind !== 'bitbucket' || typeof v.email === 'string') ? v : null
   } catch {
     return null
   }
@@ -74,18 +76,35 @@ export function createAuth(deps: Deps) {
   async function readToken(entry: Entry): Promise<{ token: string; email?: string } | null> {
     const key = tokenKey(entry.web)
     const value = memory.get(key) ?? (await deps.secrets.get(key).catch(() => null))
-    return value ? stored(value) : null
+    return value ? stored(entry.kind, value) : null
   }
 
   async function resolve(entry: Entry): Promise<{ source: Source; transport?: Transport }> {
     const cmd = CLI[entry.kind]
     if (cmd) {
       const signedIn = await deps.run(cmd, ['auth', 'status', '--hostname', entry.host], { timeoutMs: 15_000 })
-      if (signedIn.code === 0) return { source: 'cli', transport: cliTransport(deps.run, cmd, entry.host) }
+      if (signedIn.code === 0) return { source: 'cli', transport: watch(entry, cliTransport(deps.run, cmd, entry.host)) }
     }
     const saved = await readToken(entry)
-    if (saved) return { source: 'token', transport: httpsTransport(deps.fetch, entry.api, authorization(entry.kind, saved.token, saved.email)) }
+    if (saved) return { source: 'token', transport: watch(entry, httpsTransport(deps.fetch, entry.api, authorization(entry.kind, saved.token, saved.email))) }
     return { source: 'none' }
+  }
+
+  // A 401 from any call (a revoked or rejected token) means the order is checked again on the next call.
+  function watch(entry: Entry, transport: Transport): Transport {
+    return async (request) => {
+      const response = await transport(request)
+      if (response.status === 401) resolved.delete(entry.host)
+      return response
+    }
+  }
+
+  // Hosts a remote of an open local workspace points at (`git remote get-url origin`).
+  async function inUse(list: Entry[]): Promise<Set<string>> {
+    const gitlabHosts = list.filter((e) => !BUILT_IN.includes(e)).map((e) => e.host)
+    const local = (await deps.workspaces().catch(() => [])).filter((w) => w.hostId === null)
+    const remotes = await Promise.all(local.map((w) => deps.run('git', ['remote', 'get-url', 'origin'], { cwd: w.path, timeoutMs: 10_000 })))
+    return new Set(remotes.flatMap((r) => (r.code === 0 ? [repoFromRemote(r.stdout.trim(), gitlabHosts)?.host ?? ''] : [])))
   }
 
   function resolveCached(entry: Entry) {
@@ -101,8 +120,10 @@ export function createAuth(deps: Deps) {
   return {
     async status(): Promise<HostStatus[]> {
       const out: HostStatus[] = []
-      for (const entry of await entries()) {
-        const row: HostStatus = { host: entry.host, kind: entry.kind, source: 'none' }
+      const list = await entries()
+      const used = await inUse(list)
+      for (const entry of list) {
+        const row: HostStatus = { host: entry.host, kind: entry.kind, source: 'none', needed: used.has(entry.host) || !BUILT_IN.includes(entry) }
         try {
           const { source, transport } = await resolveCached(entry)
           row.source = source
@@ -110,7 +131,11 @@ export function createAuth(deps: Deps) {
           if (source === 'token' && memory.has(tokenKey(entry.web))) row.problem = IN_MEMORY
         } catch (error) {
           row.problem = safe(error)
-          if ((error as HostError).status === 401) resolved.delete(entry.host)
+          if ((error as HostError).status === 401) {
+            row.source = 'none' // a revoked or rejected sign-in is no sign-in
+            delete row.login
+            row.problem = `${entry.host} refused the sign-in (401): connect again.`
+          }
         }
         out.push(row)
       }
@@ -153,17 +178,23 @@ export function createAuth(deps: Deps) {
       const webUrl = (input as Record<string, unknown> | null)?.webUrl
       let url: URL
       try {
-        url = new URL(String(webUrl))
+        if (typeof webUrl !== 'string' || webUrl.length > 2048) throw new Error()
+        url = new URL(webUrl)
       } catch {
         throw new HostError('refused: not a web address')
       }
       if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) throw new HostError('refused: give the https address of the GitLab, with nothing after the path')
-      const host = url.host.replace(/\.$/, '')
-      if (BUILT_IN.some((e) => e.host === url.hostname.replace(/\.$/, ''))) throw new HostError(`refused: ${host} is already known`)
-      const web = `${url.protocol}//${host}${url.pathname.replace(/\/+$/, '')}`
+      const hostname = url.hostname.replace(/\.$/, '')
+      // A DNS name only: no IP address, no single label (localhost), no punycode look-alike.
+      if (!/^(?!-)[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z][a-z0-9-]*$/.test(hostname) || hostname.split('.').some((l) => l.startsWith('xn--')))
+        throw new HostError('refused: give the GitLab by its DNS name')
+      if (BUILT_IN.some((e) => hostname === e.host || hostname.endsWith(`.${e.host}`))) throw new HostError(`refused: ${hostname} belongs to a host Tandem already knows`)
+      const host = url.port ? `${hostname}:${url.port}` : hostname
+      const web = `https://${host}${url.pathname.replace(/\/+$/, '')}`
       const current = await deps.storage.get('hosts')
       const list = (Array.isArray(current) ? current : []).filter((h: any) => h?.host !== host)
       await deps.storage.set('hosts', [...list, { host, web }])
+      resolved.delete(host)
       return { host }
     },
 
@@ -174,11 +205,6 @@ export function createAuth(deps: Deps) {
       const { transport } = await resolveCached(entry)
       if (!transport) throw new HostError(`Not signed in to ${entry.host}`, 401)
       return makeAdapter(entry.kind, transport)
-    },
-
-    // After a 401: check the order again on the next call.
-    forget(host: string): void {
-      resolved.delete(host)
     }
   }
 }

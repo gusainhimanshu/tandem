@@ -1,5 +1,6 @@
 // The GitHub adapter (tasks 2, 7, 9, 10). Built here: me, pullRequestForBranch, pullRequest, files,
 // threads, comment. The rest throw "not built" until their task. Calls are the ones docs/domain.md names.
+import type { Json } from '../core/deps.ts'
 import type { Anchor, ChangedFile, Comment, PullRequest, PullRequestRef, Repo, Thread, Verdict } from '../core/model.ts'
 import { notBuilt, type HostAdapter, type MakeAdapter } from './adapter.ts'
 import { HostError, type Request, type Transport } from './transport.ts'
@@ -31,11 +32,14 @@ const login = (user: any): string => str(user?.login) || 'ghost'
 const VERDICTS: Record<string, Verdict> = { APPROVED: 'approved', CHANGES_REQUESTED: 'changes_requested', DISMISSED: 'none' }
 const STATUSES: Record<string, ChangedFile['status']> = { added: 'added', copied: 'added', removed: 'deleted', renamed: 'renamed' }
 
+const COMMENT_FIELDS = 'databaseId author{login} body createdAt url commit{oid} originalCommit{oid}'
 const THREADS_QUERY = `query($owner:String!,$name:String!,$number:Int!,$cursor:String){
   repository(owner:$owner,name:$name){pullRequest(number:$number){baseRefOid
     reviewThreads(first:100,after:$cursor){pageInfo{hasNextPage endCursor}
       nodes{id isResolved isOutdated path line originalLine diffSide
-        comments(first:100){nodes{databaseId author{login} body createdAt url commit{oid} originalCommit{oid}}}}}}}}`
+        comments(first:100){pageInfo{hasNextPage endCursor}nodes{${COMMENT_FIELDS}}}}}}}}`
+const MORE_COMMENTS_QUERY = `query($id:ID!,$cursor:String){node(id:$id){...on PullRequestReviewThread{
+  comments(first:100,after:$cursor){pageInfo{hasNextPage endCursor}nodes{${COMMENT_FIELDS}}}}}}`
 
 // A `Link: <…>; rel="next"` URL, as a path on the API. Any other origin is refused.
 export function nextPath(link: string | undefined): string | null {
@@ -58,6 +62,13 @@ export const github: MakeAdapter = (transport: Transport): HostAdapter => {
       throw new HostError(`GitHub ${request.method} ${request.path.split('?')[0]} answered with no JSON`, response.status)
     }
     return { json, link: response.headers['link'] }
+  }
+
+  // Ids and cursors go in the body, never in the path.
+  async function graphql(query: string, variables: Json): Promise<any> {
+    const { json } = await send({ method: 'POST', path: '/graphql', body: { query, variables } })
+    if (json?.errors || !json?.data) throw new HostError('GitHub GraphQL answered with errors')
+    return json.data
   }
 
   const get = async (path: string) => (await send({ method: 'GET', path })).json
@@ -96,7 +107,9 @@ export const github: MakeAdapter = (transport: Transport): HostAdapter => {
       const owner = repo.path.split('/')[0]!
       const pulls = await all(`${repoPath(repo)}/pulls?head=${encodeURIComponent(`${owner}:${branch}`)}&state=open&per_page=100`)
       // shortcut: a fork's branch is looked up in the fork itself, not its parent; upgrade when prs.list needs forks.
-      // The one whose head is what was pushed; failing that, the only one there is.
+      // The one whose head is what was pushed; failing that, the only one there is. That fallback can pick a
+      // pull request the user did not push (same branch name, other remote): automatic runs (task 10) must
+      // accept only a head SHA match, never this fallback.
       const pick = pulls.find((p) => p?.head?.sha === headSha) ?? (pulls.length === 1 ? pulls[0] : undefined)
       if (!pick || !Number.isSafeInteger(pick.number)) return null
       return { kind: 'github', host: 'github.com', path: repo.path, number: pick.number }
@@ -123,8 +136,8 @@ export const github: MakeAdapter = (transport: Transport): HostAdapter => {
         author: login(pr.user),
         state: pr.merged_at ? 'merged' : pr.state === 'open' ? 'open' : 'closed',
         draft: pr.draft === true,
-        // A missing head repository (a deleted fork) counts as a fork.
-        fromFork: !headRepo || headRepo.id !== pr.base?.repo?.id,
+        // A missing or unknown head repository (a deleted fork, no ids) counts as a fork.
+        fromFork: typeof headRepo?.id !== 'number' || headRepo.id !== pr.base?.repo?.id,
         head: { sha: str(pr.head?.sha), branch: str(pr.head?.ref) },
         base: { sha: str(pr.base?.sha), branch: str(pr.base?.ref) },
         reviewers: [...verdicts].map(([login, verdict]) => ({ login, verdict })),
@@ -155,13 +168,16 @@ export const github: MakeAdapter = (transport: Transport): HostAdapter => {
       let cursor: string | null = null
       for (let page = 0; ; page++) {
         if (page >= MAX_PAGES) throw new HostError('GitHub: too many pages')
-        // Ids and the cursor go in the body, never in the path.
-        const { json } = await send({ method: 'POST', path: '/graphql', body: { query: THREADS_QUERY, variables: { owner: owner!, name: name!, number: ref.number, cursor } } })
-        if (json?.errors) throw new HostError('GitHub GraphQL answered with errors')
-        const pr = json?.data?.repository?.pullRequest
+        const pr = (await graphql(THREADS_QUERY, { owner: owner!, name: name!, number: ref.number, cursor })).repository?.pullRequest
         if (!pr) throw new HostError('GitHub GraphQL: no such pull request', 404)
         for (const t of pr.reviewThreads.nodes) {
-          const comments = t.comments.nodes
+          const comments = [...t.comments.nodes]
+          for (let info = t.comments.pageInfo, page = 1; info?.hasNextPage; page++) {
+            if (page >= MAX_PAGES) throw new HostError('GitHub: too many pages')
+            const more = await graphql(MORE_COMMENTS_QUERY, { id: str(t.id), cursor: str(info.endCursor) })
+            comments.push(...more.node.comments.nodes)
+            info = more.node.comments.pageInfo
+          }
           const first = comments[0]
           const line = t.isOutdated || t.line == null ? t.originalLine : t.line
           let anchor: Anchor | undefined
@@ -192,7 +208,8 @@ export const github: MakeAdapter = (transport: Transport): HostAdapter => {
         threads.push({ id: `issuecomment-${c.id}`, outdated: false, resolved: false, comments: [toComment(c, c.id)] })
       }
       for (const r of await all(`${path}/reviews?per_page=100`)) {
-        if (str(r.body) !== '') threads.push({ id: `review-${r.id}`, outdated: false, resolved: false, comments: [toComment(r, r.id)] })
+        // Your own PENDING review is a draft, not something posted.
+        if (str(r.body) !== '' && r.state !== 'PENDING') threads.push({ id: `review-${r.id}`, outdated: false, resolved: false, comments: [toComment(r, r.id)] })
       }
       return threads
     },

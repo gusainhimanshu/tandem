@@ -25,7 +25,8 @@ export function fixtureTransport(kind: HostKind): { transport: Transport; sent: 
   return { transport, sent }
 }
 
-// Ids and urls differ by host: each must be a non-empty string, then it is left out.
+// Ids and urls differ by host: each must be a non-empty string, then it is left out. startSha is GitLab's
+// alone, so it is left out too.
 function neutral(value: any): any {
   if (Array.isArray(value)) return value.map(neutral)
   if (value === null || typeof value !== 'object') return value
@@ -35,7 +36,7 @@ function neutral(value: any): any {
       assert.ok(typeof v === 'string' && v !== '', `${key} is a non-empty string`)
       continue
     }
-    if (v !== undefined) out[key] = neutral(v)
+    if (v !== undefined && key !== 'startSha') out[key] = neutral(v)
   }
   return out
 }
