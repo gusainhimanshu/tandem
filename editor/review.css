@@ -77,8 +77,9 @@ button { cursor: pointer; }
 .field h2 { font-size: 22px; line-height: 1.2; font-weight: 700; display: flex; gap: 10px; align-items: center; color: var(--risk); }
 .field h2 .ico { width: 24px; height: 24px; }
 .risks { list-style: none; margin: 14px 0 0; padding: 0; display: grid; gap: 10px; }
-.risks li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 16px; align-items: baseline; font-size: 16px; font-weight: 500; line-height: 1.4; }
-.where { color: var(--risk); font-size: 12px; background: none; border: 0; padding: 0; overflow-wrap: anywhere; text-align: right; }
+.risks li { font-size: 16px; font-weight: 500; line-height: 1.4; } /* its sentence, then its link under it: never side by side */
+.risks li > p + p { margin-top: 2px; }
+.where { color: var(--risk); font-size: 12px; background: none; border: 0; padding: 0; max-width: 100%; overflow-wrap: anywhere; text-align: left; }
 button.where { text-decoration: underline; text-underline-offset: 3px; }
 .checks { margin: 18px 0 0; padding: 14px 0 0; border: 0; border-top: 1px solid color-mix(in oklch, var(--risk) 30%, transparent); min-width: 0; }
 .checks legend { float: left; width: 100%; padding: 0; font-weight: 600; }
@@ -92,12 +93,9 @@ button.where { text-decoration: underline; text-underline-offset: 3px; }
 .unread .ico { width: 18px; height: 18px; }
 .unlisted { display: flex; gap: 8px; align-items: center; margin-top: 12px; font-weight: 600; color: var(--risk); }
 .unlisted .ico { width: 18px; height: 18px; flex: none; }
-/* Text Tandem did not write (a summary's, a host's, an agent's) stays in its own box: marks stacked on a letter must not
-   draw over the risk block, a button or the line beside it. Already clipped by their own rules: .desc p, .files .path,
-   .agent. The boxes clipped here hold no control whose focus ring would be cut, except the three given a margin below. */
-.head h1, .meta, .does, .risks li > .text, .risks li > .where, .check label, .context dd, .notice, .failed, .rec, .once .muted, .at, .result,
-.state p, .file > header h3, .diff .code, .bubble, .av, .loose-item > p, .box label, .box .err { overflow: clip; }
-.meta, .notice, .box .err { overflow-clip-margin: 4px; } /* room for the focus ring of the link inside */
+/* A summary's own sentences stay in their box. The margin is room for the marks a script really uses (a Tibetan stack,
+   two dots under a letter): a clip at the box's edge cut them. No other box clips. */
+.does, .risks li > .text, .check label, .context dd, .rec { overflow: clip; overflow-clip-margin: 0.5em; }
 .clear-box .checks { border-top-color: var(--orca-border); margin-top: 12px; padding-top: 10px; }
 .clear-box .check input { accent-color: var(--orca-primary); }
 .context { border: 1px solid var(--orca-border); border-radius: calc(var(--r) * 1.6); padding: 14px 16px; display: grid; gap: 12px; align-content: start; min-width: 0; }
@@ -198,8 +196,6 @@ button.where { text-decoration: underline; text-underline-offset: 3px; }
   .cm td { padding-left: 12px; }
   .cm td > * { max-width: calc(100vw - 64px); }
   .grid { grid-template-columns: minmax(0, 1fr); }
-  .risks li { grid-template-columns: minmax(0, 1fr); gap: 2px; }
-  .where { text-align: left; }
   .decide { margin: auto -12px -24px; padding: 10px 12px; }
   .decide > .acts { margin-left: 0; }
   html { scroll-padding-bottom: 200px; } /* the bar wraps to more lines here */

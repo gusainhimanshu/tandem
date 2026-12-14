@@ -262,9 +262,16 @@ function briefBlock(
           return h('div', { class: 'check' }, box, h('label', { for: id }, c.text))
         }))
     : null
-  const where = (b: Bullet) =>
-    b.where ? (fresh ? h('button', { class: 'where mono', type: 'button', onclick: () => io.goTo(b.where!.path, b.where!.line) }, `${b.where.path}:${b.where.line}`) : h('span', { class: 'where mono' }, `${b.where.path}:${b.where.line}`)) : null
-  const item = (b: Bullet) => h('li', {}, h('span', { class: 'text' }, b.text), where(b))
+  // A long path is shortened in the middle, so its start, its file name and the line stay readable; the title holds all of it.
+  const where = ({ path, line }: NonNullable<Bullet['where']>) => {
+    const chars = [...path]
+    const label = chars.length > 60 ? `${chars.slice(0, 24).join('')}…${chars.slice(-35).join('')}:${line}` : `${path}:${line}`
+    return fresh
+      ? h('button', { class: 'where mono', type: 'button', title: `${path}:${line}`, onclick: () => io.goTo(path, line) }, label)
+      : h('span', { class: 'where mono', title: `${path}:${line}` }, label)
+  }
+  // Two blocks, the sentence and then its link: a path beside the sentence would take the width and leave the sentence none.
+  const item = (b: Bullet) => h('li', {}, h('p', { class: 'text' }, b.text), b.where ? h('p', {}, where(b.where)) : null)
   const list = h('ul', { class: 'risks' }, ...risks.slice(0, RISKS_SHOWN).map(item))
   const rest = risks.length - RISKS_SHOWN
   const more: HTMLElement | null = rest > 0

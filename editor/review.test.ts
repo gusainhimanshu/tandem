@@ -1019,19 +1019,46 @@ test("the change bullets in the header are labelled as the agent's, and left out
   assert.equal(byClass(t.root, 'does').length, 0)
 })
 
-test('every box that shows text from a summary, a host or an agent clips what overflows it', () => {
-  const css = readFileSync(new URL('./review.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
-  const clipped = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter((m) => /overflow(-x)?:\s*(clip|hidden|auto)/.test(m[2]!)).flatMap((m) => m[1]!.split(',').map((x) => x.trim()))
-  const boxes = [
-    '.head h1', '.meta', '.desc p', // the title, the line under it, the description
-    '.does', '.risks li > .text', '.risks li > .where', '.check label', '.context dd', // the summary
-    '.notice', '.failed', '.state p', // the reason a summary could not be read, a file or a run that failed, a load error
-    '.rec', '.once .muted', '.at', '.result', // the decision bar: the agent's name, the head, the host's refusal
-    '.files .path', '.file > header h3', '.diff .code', // file names and diff lines
-    '.bubble', '.av', '.agent', '.loose-item > p', // comments
-    '.box label', '.box .err', // a comment box: the place it is for, the host's error
-  ]
-  for (const box of boxes) assert.ok(clipped.includes(box), `${box} is not clipped: ${clipped.join(' | ')}`)
+const rules = () =>
+  [...readFileSync(new URL('./review.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .flatMap((m) => m[1]!.split(',').map((sel) => ({ sel: sel.trim(), body: m[2]! })))
+
+test("only a summary's own sentences are clipped, with room for the marks a script really uses", () => {
+  const clip = rules().filter((r) => /overflow:\s*clip/.test(r.body))
+  assert.deepEqual(clip.map((r) => r.sel).sort(), ['.check label', '.context dd', '.does', '.rec', '.risks li > .text'])
+  for (const r of clip) assert.match(r.body, /overflow-clip-margin:\s*0\.5em/, `${r.sel} leaves room for marks`)
+})
+
+test("a risk's sentence is never squeezed by its link: the sentence is a block, the link is in its own block after it", async () => {
+  const path = `a/${'deep/'.repeat(38)}index.ts` // 200 characters
+  assert.equal(path.length, 200)
+  const risky = (over: Record<string, unknown> = {}) => summary({ bullets: [B('risk', 'Share routes now run before the session.', { path, line: 15 }), B('risk', 'No link on this one.'), ...plain()], ...over })
+  for (const [name, s, tag] of [['this head', risky(), 'button'], ['another head', risky({ headSha: 'a'.repeat(40) }), 'span']] as const) {
+    const t = await open({ 'pr.get': get({ summary: s }) })
+    const [first, second] = byTag(byClass(t.root, 'risks')[0]!, 'li')
+    assert.deepEqual(first!.childNodes.map((c) => (c as FEl).tagName), ['p', 'p'], `${name}: two blocks`)
+    const [sentence, under] = first!.childNodes as FEl[]
+    assert.equal(sentence!.getAttribute('class'), 'text')
+    assert.equal(sentence!.textContent, 'Share routes now run before the session.', `${name}: the sentence alone in the first block`)
+    assert.equal(under!.childNodes.length, 1)
+    const link = under!.childNodes[0] as FEl
+    assert.equal(link.tagName, tag, name)
+    assert.equal(link.getAttribute('class'), 'where mono')
+    assert.equal(link.getAttribute('title'), `${path}:15`, `${name}: the whole path is in the title`)
+    assert.equal(link.textContent, `${path.slice(0, 24)}…${path.slice(-35)}:15`, `${name}: shortened in the middle`)
+    assert.ok(link.textContent.length <= 64 && link.textContent.endsWith('index.ts:15'))
+    assert.deepEqual(second!.childNodes.map((c) => (c as FEl).tagName), ['p'], `${name}: a risk with no link is its sentence only`)
+  }
+  // A short path is shown whole. An astral character is never cut in half.
+  let t = await open({ 'pr.get': get({ summary: summary() }) })
+  assert.equal(byClass(t.root, 'where')[0]!.textContent, 'server/app.ts:15')
+  t = await open({ 'pr.get': get({ summary: summary({ bullets: [B('risk', 'Emoji path.', { path: '😀'.repeat(100), line: 1 }), ...plain()] }) }) })
+  assert.equal(byClass(t.root, 'where')[0]!.textContent, `${'😀'.repeat(24)}…${'😀'.repeat(35)}:1`)
+  // The stylesheet lays the item out as blocks: no grid or flex row, at any width, and the link never wider than the item.
+  const li = rules().filter((r) => r.sel === '.risks li')
+  assert.equal(li.length, 1, 'one rule, none in a media query')
+  assert.doesNotMatch(li[0]!.body, /display|grid|flex|float/)
+  assert.match(rules().find((r) => r.sel === '.where')!.body, /max-width:\s*100%/)
 })
 
 test('an unknown key of a summary is never shown: the reason says where, in Tandem\'s words', async () => {
@@ -1055,7 +1082,8 @@ test("an agent's summary is untrusted text: hostile bullets stay text, and no ri
   assert.deepEqual(unsafe(t.root), [])
   const shown = texts(t.root)
   for (let i = 0; i < 9; i++) assert.ok(shown.includes(`${HOSTILE} ${i}`), String(i))
-  assert.ok(shown.includes(`${HOSTILE}:1`) && shown.includes(HOSTILE))
+  assert.ok(shown.includes(HOSTILE))
+  assert.ok(byClass(t.root, 'where').length === 4 && byClass(t.root, 'where').every((w) => w.getAttribute('title') === `${HOSTILE}:1` && w.textContent.includes('…')), 'a long hostile path is shortened as text, whole in the title')
   assert.equal(byTag(byClass(t.root, 'risks')[0]!, 'li').length, 4)
   assert.equal(byClass(t.root, 'check').length, 5)
   assert.equal(verdicts(t).length, 0)
