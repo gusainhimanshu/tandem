@@ -1,0 +1,9 @@
+{
+  "id": 905,
+  "user": {
+    "login": "alice-fixture"
+  },
+  "body": "Nit: name this.",
+  "created_at": "2026-01-04T08:00:00Z",
+  "html_url": "https://github.com/fixture-owner/fixture-repo/pull/7#discussion_r905"
+}

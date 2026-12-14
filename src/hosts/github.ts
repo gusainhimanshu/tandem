@@ -1,3 +1,225 @@
-// Tasks 2, 7, 9, 10: the GitHub adapter.
-// Stub from task 1: nothing built yet.
-export {}
+// The GitHub adapter (tasks 2, 7, 9, 10). Built here: me, pullRequestForBranch, pullRequest, files,
+// threads, comment. The rest throw "not built" until their task. Calls are the ones docs/domain.md names.
+import type { Anchor, ChangedFile, Comment, PullRequest, PullRequestRef, Repo, Thread, Verdict } from '../core/model.ts'
+import { notBuilt, type HostAdapter, type MakeAdapter } from './adapter.ts'
+import { HostError, type Request, type Transport } from './transport.ts'
+
+const API = 'https://api.github.com'
+const MAX_PAGES = 100
+const MAX_FILES = 3000 // GET …/files stops here
+
+// Ids from the caller are checked before they become part of a path.
+const OWNER_REPO = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/
+const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
+
+function repoPath(repo: Repo): string {
+  const name = repo.path.split('/')[1]
+  if (repo.kind !== 'github' || repo.host !== 'github.com' || !OWNER_REPO.test(repo.path) || name === '.' || name === '..')
+    throw new HostError('refused: not a GitHub repository')
+  return `/repos/${repo.path}`
+}
+
+function prPath(ref: PullRequestRef): string {
+  if (!Number.isSafeInteger(ref.number) || ref.number <= 0) throw new HostError('refused: not a pull request number')
+  return `${repoPath(ref)}/pulls/${ref.number}`
+}
+
+const str = (x: unknown): string => (typeof x === 'string' ? x : '')
+const num = (x: unknown): number => (typeof x === 'number' && Number.isFinite(x) ? x : 0)
+const login = (user: any): string => str(user?.login) || 'ghost'
+
+const VERDICTS: Record<string, Verdict> = { APPROVED: 'approved', CHANGES_REQUESTED: 'changes_requested', DISMISSED: 'none' }
+const STATUSES: Record<string, ChangedFile['status']> = { added: 'added', copied: 'added', removed: 'deleted', renamed: 'renamed' }
+
+const THREADS_QUERY = `query($owner:String!,$name:String!,$number:Int!,$cursor:String){
+  repository(owner:$owner,name:$name){pullRequest(number:$number){baseRefOid
+    reviewThreads(first:100,after:$cursor){pageInfo{hasNextPage endCursor}
+      nodes{id isResolved isOutdated path line originalLine diffSide
+        comments(first:100){nodes{databaseId author{login} body createdAt url commit{oid} originalCommit{oid}}}}}}}}`
+
+// A `Link: <…>; rel="next"` URL, as a path on the API. Any other origin is refused.
+export function nextPath(link: string | undefined): string | null {
+  const match = /<([^>]+)>;\s*rel="next"/.exec(link ?? '')
+  if (!match) return null
+  if (!match[1]!.startsWith(`${API}/`)) throw new HostError('refused: a next page on another origin')
+  return match[1]!.slice(API.length)
+}
+
+export const github: MakeAdapter = (transport: Transport): HostAdapter => {
+  async function send(request: Request): Promise<{ json: any; link?: string }> {
+    const response = await transport(request)
+    if (response.status < 200 || response.status > 299) {
+      throw new HostError(`GitHub ${request.method} ${request.path.split('?')[0]} answered ${response.status}`, response.status)
+    }
+    let json: any
+    try {
+      json = response.body === '' ? null : JSON.parse(response.body)
+    } catch {
+      throw new HostError(`GitHub ${request.method} ${request.path.split('?')[0]} answered with no JSON`, response.status)
+    }
+    return { json, link: response.headers['link'] }
+  }
+
+  const get = async (path: string) => (await send({ method: 'GET', path })).json
+
+  async function all(path: string): Promise<any[]> {
+    const out: any[] = []
+    let next: string | null = path
+    for (let page = 0; next !== null; page++) {
+      if (page >= MAX_PAGES) throw new HostError('GitHub: too many pages')
+      const { json, link } = await send({ method: 'GET', path: next })
+      if (!Array.isArray(json)) throw new HostError('GitHub: a list that is not a list')
+      out.push(...json)
+      next = nextPath(link)
+    }
+    return out
+  }
+
+  const toComment = (c: any, id: unknown): Comment => ({
+    id: String(id),
+    login: login(c.user ?? c.author),
+    body: str(c.body),
+    createdAt: str(c.created_at ?? c.createdAt ?? c.submitted_at),
+    url: str(c.html_url ?? c.url)
+  })
+
+  return {
+    async me() {
+      const user = await get('/user')
+      const name = str(user?.login)
+      if (!name) throw new HostError('GitHub /user gave no login')
+      return name
+    },
+
+    async pullRequestForBranch(repo, branch, headSha) {
+      if (typeof branch !== 'string' || branch === '' || /[\x00-\x20\x7f]/.test(branch)) throw new HostError('refused: not a branch name')
+      const owner = repo.path.split('/')[0]!
+      const pulls = await all(`${repoPath(repo)}/pulls?head=${encodeURIComponent(`${owner}:${branch}`)}&state=open&per_page=100`)
+      // shortcut: a fork's branch is looked up in the fork itself, not its parent; upgrade when prs.list needs forks.
+      // The one whose head is what was pushed; failing that, the only one there is.
+      const pick = pulls.find((p) => p?.head?.sha === headSha) ?? (pulls.length === 1 ? pulls[0] : undefined)
+      if (!pick || !Number.isSafeInteger(pick.number)) return null
+      return { kind: 'github', host: 'github.com', path: repo.path, number: pick.number }
+    },
+
+    async pullRequest(ref): Promise<PullRequest> {
+      const path = prPath(ref)
+      const pr = await get(path)
+      const reviews = await all(`${path}/reviews?per_page=100`)
+      const verdicts = new Map<string, Verdict>()
+      for (const r of reviews) {
+        const verdict = VERDICTS[str(r?.state)]
+        if (verdict) verdicts.set(login(r.user), verdict)
+      }
+      for (const u of Array.isArray(pr.requested_reviewers) ? pr.requested_reviewers : []) {
+        if (!verdicts.has(login(u))) verdicts.set(login(u), 'none')
+      }
+      const headRepo = pr.head?.repo
+      return {
+        ref: { kind: 'github', host: 'github.com', path: ref.path, number: ref.number },
+        url: str(pr.html_url),
+        title: str(pr.title),
+        body: str(pr.body),
+        author: login(pr.user),
+        state: pr.merged_at ? 'merged' : pr.state === 'open' ? 'open' : 'closed',
+        draft: pr.draft === true,
+        // A missing head repository (a deleted fork) counts as a fork.
+        fromFork: !headRepo || headRepo.id !== pr.base?.repo?.id,
+        head: { sha: str(pr.head?.sha), branch: str(pr.head?.ref) },
+        base: { sha: str(pr.base?.sha), branch: str(pr.base?.ref) },
+        reviewers: [...verdicts].map(([login, verdict]) => ({ login, verdict })),
+        size: { files: num(pr.changed_files), additions: num(pr.additions), deletions: num(pr.deletions) }
+      }
+    },
+
+    async files(ref) {
+      const list = await all(`${prPath(ref)}/files?per_page=100`)
+      const files = list.map((f): ChangedFile => {
+        const file: ChangedFile = {
+          path: str(f.filename),
+          status: STATUSES[str(f.status)] ?? 'modified',
+          additions: num(f.additions),
+          deletions: num(f.deletions)
+        }
+        if (f.status === 'renamed' && f.previous_filename) file.oldPath = str(f.previous_filename)
+        if (typeof f.patch === 'string') file.patch = f.patch // missing = not shown
+        return file
+      })
+      return { files, complete: files.length < MAX_FILES }
+    },
+
+    async threads(ref) {
+      const path = prPath(ref)
+      const [owner, name] = ref.path.split('/')
+      const threads: Thread[] = []
+      let cursor: string | null = null
+      for (let page = 0; ; page++) {
+        if (page >= MAX_PAGES) throw new HostError('GitHub: too many pages')
+        // Ids and the cursor go in the body, never in the path.
+        const { json } = await send({ method: 'POST', path: '/graphql', body: { query: THREADS_QUERY, variables: { owner: owner!, name: name!, number: ref.number, cursor } } })
+        if (json?.errors) throw new HostError('GitHub GraphQL answered with errors')
+        const pr = json?.data?.repository?.pullRequest
+        if (!pr) throw new HostError('GitHub GraphQL: no such pull request', 404)
+        for (const t of pr.reviewThreads.nodes) {
+          const comments = t.comments.nodes
+          const first = comments[0]
+          const line = t.isOutdated || t.line == null ? t.originalLine : t.line
+          let anchor: Anchor | undefined
+          // shortcut: a file-level thread (no line) has no anchor; upgrade when the tab shows file comments.
+          if (Number.isSafeInteger(line) && line > 0) {
+            const side = t.diffSide === 'LEFT' ? 'old' : 'new'
+            anchor = {
+              path: str(t.path),
+              side,
+              ...(side === 'new' ? { newLine: line } : { oldLine: line }),
+              headSha: str((t.isOutdated ? first?.originalCommit : first?.commit)?.oid),
+              baseSha: str(pr.baseRefOid) // the base now: GitHub keeps no base per comment
+            }
+          }
+          threads.push({
+            id: str(t.id),
+            anchor,
+            outdated: t.isOutdated === true,
+            resolved: t.isResolved === true,
+            comments: comments.map((c: any) => toComment(c, c.databaseId))
+          })
+        }
+        if (!pr.reviewThreads.pageInfo.hasNextPage) break
+        cursor = str(pr.reviewThreads.pageInfo.endCursor)
+      }
+      // Pull-request-level comments and review bodies: one thread each, with no anchor.
+      for (const c of await all(`${repoPath(ref)}/issues/${ref.number}/comments?per_page=100`)) {
+        threads.push({ id: `issuecomment-${c.id}`, outdated: false, resolved: false, comments: [toComment(c, c.id)] })
+      }
+      for (const r of await all(`${path}/reviews?per_page=100`)) {
+        if (str(r.body) !== '') threads.push({ id: `review-${r.id}`, outdated: false, resolved: false, comments: [toComment(r, r.id)] })
+      }
+      return threads
+    },
+
+    async comment(ref, anchor, body) {
+      const path = prPath(ref)
+      if (typeof body !== 'string' || body.trim() === '') throw new HostError('refused: an empty comment')
+      if (anchor === null) {
+        const { json } = await send({ method: 'POST', path: `${repoPath(ref)}/issues/${ref.number}/comments`, body: { body } })
+        return toComment(json, json.id)
+      }
+      const line = anchor.side === 'new' ? anchor.newLine : anchor.oldLine
+      if (!SHA.test(anchor.headSha)) throw new HostError('refused: not a commit SHA')
+      if (!Number.isSafeInteger(line) || line! <= 0) throw new HostError('refused: not a line number')
+      if (typeof anchor.path !== 'string' || anchor.path === '' || /[\x00-\x1f]/.test(anchor.path)) throw new HostError('refused: not a file path')
+      const { json } = await send({
+        method: 'POST',
+        path: `${path}/comments`,
+        body: { body, commit_id: anchor.headSha, path: anchor.path, line: line!, side: anchor.side === 'new' ? 'RIGHT' : 'LEFT' }
+      })
+      return toComment(json, json.id)
+    },
+
+    awaitingMyReview: notBuilt,
+    editComment: notBuilt,
+    approve: notBuilt,
+    requestChanges: notBuilt,
+    context: notBuilt
+  }
+}

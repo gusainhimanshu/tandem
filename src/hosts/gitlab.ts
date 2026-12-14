@@ -1,3 +1,5 @@
-// Task 11: the GitLab adapter, self-hosted included. Until then its stub throws "not built".
-// Stub from task 1: nothing built yet.
-export {}
+// Task 11: the GitLab adapter, self-hosted included. Until then it throws "not built", and the
+// contract suite skips it.
+import { notBuilt, type MakeAdapter } from './adapter.ts'
+
+export const gitlab: MakeAdapter = notBuilt

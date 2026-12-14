@@ -1,0 +1,9 @@
+{
+  "repo": {
+    "kind": "github",
+    "host": "github.com",
+    "path": "fixture-owner/fixture-repo"
+  },
+  "number": 7,
+  "branch": "feature/widgets"
+}

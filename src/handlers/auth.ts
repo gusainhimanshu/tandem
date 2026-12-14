@@ -1,7 +1,8 @@
-// Task 2: sign-in per host and self-hosted GitLab hosts. Stub from task 1: every request throws "not built".
+// Sign-in per host and self-hosted GitLab hosts. The logic is in src/hosts/auth.ts; no answer carries a token.
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { Deps } from '../core/deps.ts'
 import type { HostKind } from '../core/model.ts'
+import { authFor } from '../hosts/auth.ts'
 
 declare module 'orca' {
   interface PluginRequests {
@@ -14,13 +15,10 @@ declare module 'orca' {
   }
 }
 
-const notBuilt = (): never => {
-  throw new Error('not built')
-}
-
-export function register(orca: OrcaWorkerApi, _deps: Deps): void {
-  orca.panels.handle('auth.status', notBuilt)
-  orca.panels.handle('auth.setToken', notBuilt)
-  orca.panels.handle('auth.clearToken', notBuilt)
-  orca.panels.handle('hosts.add', notBuilt)
+export function register(orca: OrcaWorkerApi, deps: Deps): void {
+  const auth = authFor(deps)
+  orca.panels.handle('auth.status', async () => ({ hosts: await auth.status() }))
+  orca.panels.handle('auth.setToken', (input) => auth.setToken(input))
+  orca.panels.handle('auth.clearToken', (input) => auth.clearToken(input))
+  orca.panels.handle('hosts.add', (input) => auth.addHost(input))
 }
