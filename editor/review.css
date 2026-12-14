@@ -92,6 +92,8 @@ button.where { text-decoration: underline; text-underline-offset: 3px; }
 .unread .ico { width: 18px; height: 18px; }
 .unlisted { display: flex; gap: 8px; align-items: center; margin-top: 12px; font-weight: 600; color: var(--risk); }
 .unlisted .ico { width: 18px; height: 18px; flex: none; }
+/* An agent's text stays in its own box: marks stacked on a letter must not draw over the risk block or the line beside it. */
+.does, .risks li > .text, .check label, .context dd, .rec { overflow: clip; }
 .clear-box .checks { border-top-color: var(--orca-border); margin-top: 12px; padding-top: 10px; }
 .clear-box .check input { accent-color: var(--orca-primary); }
 .context { border: 1px solid var(--orca-border); border-radius: calc(var(--r) * 1.6); padding: 14px 16px; display: grid; gap: 12px; align-content: start; min-width: 0; }

@@ -724,6 +724,7 @@ test("the tab's content security policy allows nothing by default and only its o
 // ---- Task 8: the summary, the risk block and the decision bar. ----
 const H = 'h'.repeat(40)
 const B = (topic: string, text: string, where?: { path: string; line: number }) => ({ topic, text, ...(where ? { where } : {}) })
+const plain = () => [B('change', 'Fixes a typo.'), B('size', '1 file.')] // the least a valid summary says
 const summary = (over: Record<string, unknown> = {}) => ({
   headSha: H,
   agent: 'Claude Code',
@@ -779,7 +780,7 @@ test("the host's refusal is shown as it is, and Approve works again after it", a
 })
 
 test('a summary with zero risks draws the green line and no risk block', async () => {
-  const t = await open({ 'pr.get': get({ summary: summary({ bullets: [B('change', 'Fixes a typo.'), B('size', '1 file.')] }) }) })
+  const t = await open({ 'pr.get': get({ summary: summary({ bullets: plain() }) }) })
   await settle()
   assert.ok(texts(t.root).includes('Nothing risky found'))
   assert.equal(byClass(t.root, 'field').length, 0)
@@ -930,10 +931,10 @@ test('a risk at position 20 of 30 bullets is shown, and no green line is drawn',
 })
 
 test('zero risks: the green line only for a summary of this head; another head says it is not for this one', async () => {
-  let t = await open({ 'pr.get': get({ summary: summary({ bullets: [B('size', '1 file.')] }) }) })
+  let t = await open({ 'pr.get': get({ summary: summary({ bullets: [...plain()] }) }) })
   await settle()
   assert.ok(texts(t.root).includes('Nothing risky found'))
-  t = await open({ 'pr.get': get({ summary: summary({ headSha: 'a'.repeat(40), bullets: [B('size', '1 file.')] }) }) })
+  t = await open({ 'pr.get': get({ summary: summary({ headSha: 'a'.repeat(40), bullets: [...plain()] }) }) })
   await settle()
   assert.ok(!texts(t.root).includes('Nothing risky found'))
   assert.ok(texts(t.root).some((x) => x.startsWith('No AI summary for this head')))
@@ -1018,6 +1019,12 @@ test("the change bullets in the header are labelled as the agent's, and left out
   assert.equal(byClass(t.root, 'does').length, 0)
 })
 
+test("an agent's text is clipped to its own box in the summary and the risk block", () => {
+  const css = readFileSync(new URL('./review.css', import.meta.url), 'utf8')
+  const clipped = /^(\.[^{}\n]+)\{\s*overflow:\s*clip;?\s*\}/m.exec(css)?.[1]?.split(',').map((x) => x.trim()) ?? []
+  for (const box of ['.does', '.risks li > .text', '.check label', '.context dd', '.rec']) assert.ok(clipped.includes(box), `${box}: ${clipped}`)
+})
+
 test('the decision bar never hides a row moved to by keyboard: scroll padding at least its height', () => {
   const css = readFileSync(new URL('./review.css', import.meta.url), 'utf8')
   const pads = [...css.matchAll(/scroll-padding-bottom:\s*(\d+)px/g)].map((m) => Number(m[1]))
@@ -1041,16 +1048,25 @@ test("an agent's summary is untrusted text: hostile bullets stay text, and no ri
 test('a summary of this head that could not be read in full never draws the green line: it warns that risks may be missing', async () => {
   const cases: Record<string, unknown> = {
     'bullets not an array': summary({ bullets: 'Share routes run before the session.' }),
-    'a topic spelled "Risk"': summary({ bullets: [{ topic: 'Risk', text: 'Share routes run before the session.' }, B('size', '1 file.')] }),
-    'a risk whose text is not a string': summary({ bullets: [{ topic: 'risk', text: 42 }, B('size', '1 file.')] }),
-    'an unknown topic': summary({ bullets: [{ topic: 'danger', text: 'Share routes run before the session.' }, B('size', '1 file.')] }),
+    'a topic spelled "Risk"': summary({ bullets: [{ topic: 'Risk', text: 'Share routes run before the session.' }, ...plain()] }),
+    'a risk whose text is not a string': summary({ bullets: [{ topic: 'risk', text: 42 }, ...plain()] }),
+    'an unknown topic': summary({ bullets: [{ topic: 'danger', text: 'Share routes run before the session.' }, ...plain()] }),
     'an empty object': {},
     // The tester's open case at 36cc39e, and what the sweep found beside it.
-    'a number in notRead': summary({ notRead: [5], bullets: [B('size', '1 file.')] }),
-    'an unknown key': { ...summary({ bullets: [B('size', '1 file.')] }), risks: [] },
+    'a number in notRead': summary({ notRead: [5], bullets: [...plain()] }),
+    'an unknown key': { ...summary({ bullets: [...plain()] }), risks: [] },
     'eight bullets, none a risk': summary({ bullets: Array.from({ length: 8 }, (_, i) => B('check', `Check ${i}`)) }),
-    'a bullet with empty text': summary({ bullets: [B('change', '')] }),
-    'two change bullets': summary({ bullets: [B('change', 'Fixes a typo.'), B('change', 'Adds a route.')] }),
+    'a bullet with empty text': summary({ bullets: [B('check', ''), ...plain()] }),
+    'two change bullets': summary({ bullets: [B('change', 'Adds a route.'), ...plain()] }),
+    // The reviewer's and security's asks at 40bfffd.
+    'no bullets at all': summary({ bullets: [] }),
+    'no change bullet': summary({ bullets: [B('size', '1 file.'), B('check', 'The order.')] }),
+    'no size bullet': summary({ bullets: [B('change', 'Fixes a typo.'), B('check', 'The order.')] }),
+    'a bullet of spaces': summary({ bullets: [B('check', ' \t\n '), ...plain()] }),
+    'a bullet of invisible characters': summary({ bullets: [B('check', '\u200b\u2060'), ...plain()] }),
+    'a bullet of 241 characters': summary({ bullets: [B('check', 'x'.repeat(241)), ...plain()] }),
+    'five combining marks in a row': summary({ bullets: [B('check', 'Za\u0301\u0301\u0301\u0301\u0301lgo'), ...plain()] }),
+    'stacked marks in a file not read': summary({ notRead: ['a' + '\u0336'.repeat(500)], bullets: plain() }),
   }
   for (const [name, s] of Object.entries(cases)) {
     const t = await open({ 'pr.get': get({ summary: s }) })
@@ -1094,6 +1110,9 @@ const WRONG: Record<string, (old: unknown) => unknown> = {
   'a string': () => 'x',
   'an empty string': () => '',
   'a huge string': () => HUGE,
+  spaces: () => ' \t\n ',
+  'a 241-character string': () => 'x'.repeat(241), // one past a bullet's limit
+  'five combining marks in a row': () => 'a' + '\u0301'.repeat(5),
   'an array': () => ['x'],
   'an empty array': () => [],
   'a huge array': (old) => Array.from({ length: 2000 }, () => (Array.isArray(old) && old.length ? old[0] : 'x')), // of its own valid items
@@ -1104,7 +1123,9 @@ const WRONG: Record<string, (old: unknown) => unknown> = {
 const STILL_VALID = new Set([
   'headSha: a string', // valid, but for another head: no green line either
   'agent: a string', 'bullets.*.text: a string', 'notRead.*: a string', 'bullets.*.where.path: a string',
-  'notRead: an array', 'notRead: an empty array', 'bullets: an empty array', 'notRead.*: missing', 'bullets.*: missing',
+  'notRead.*: a 241-character string', 'bullets.*.where.path: a 241-character string', // a path may be 300 long
+  'notRead: an array', 'notRead: an empty array', 'notRead.*: missing',
+  'bullets.*: missing', // unless it is the change or the size bullet: wrongSummaries says so
   'bullets.*.where: missing', 'bullets.*.where.line: a number', 'bullets.*.where.line: a hundred',
   'moreRisks: zero', 'moreRisks: a number', // 5 more risky parts: valid, and no green line
 ])
@@ -1126,14 +1147,15 @@ function* wrongSummaries(base: Record<string, unknown>): Generator<{ name: strin
     const all: [string, ((old: unknown) => unknown) | undefined][] = [['missing', undefined], ...Object.entries(WRONG)]
     for (const [what, make] of all) {
       const s = changed(base, at, (p, k) => (make ? (p[k] = make(old)) : Array.isArray(p) ? p.splice(k as number, 1) : delete p[k]))
-      yield { name: `${at.join('.')}: ${what}`, s, stillValid: STILL_VALID.has(`${name}: ${what}`) }
+      const required = !make && at.length === 2 && at[0] === 'bullets' && ['change', 'size'].includes(old.topic) // every summary needs these two
+      yield { name: `${at.join('.')}: ${what}`, s, stillValid: !required && STILL_VALID.has(`${name}: ${what}`) }
     }
   }
   for (const at of objects(base)) yield { name: `${at.join('.') || 'the summary'}: an unknown extra key`, s: changed(base, [...at, 'extra'], (p, k) => (p[k] = 1)), stillValid: false }
   for (const [what, make] of Object.entries(WRONG)) yield { name: `the summary itself: ${what}`, s: make(base), stillValid: false }
 }
 const noRisk = () => summary({ notRead: ['docs/big.md'], bullets: summary().bullets.filter((b) => b.topic !== 'risk') })
-const SWEPT = 994 // wrong summaries the sweep draws; a change to the fixtures or to WRONG changes it
+const SWEPT = 1169 // wrong summaries the sweep draws; a change to the fixtures or to WRONG changes it
 const green = (t: { root: FNode }) => texts(t.root).includes('Nothing risky found') || byClass(t.root, 'clear').length > 0
 
 test('the sweep: no wrong value in any field of a summary ever draws the green line', async () => {
@@ -1157,15 +1179,20 @@ test('the sweep: no wrong value in any field of a summary ever draws the green l
       if (s !== null && !byClass(t.root, 'field').length) assert.equal(byClass(t.root, 'unread').length, 1, `${label}, ${name}: the warning is drawn`)
     }
   }
-  for (const what of ['missing', 'a negative number', 'a fraction', 'a string', 'a hundred'])
-    assert.ok([...wrongSummaries(noRisk())].some((w) => w.name === `moreRisks: ${what}` && !w.stillValid), `moreRisks ${what} is swept as wrong`)
+  const wrong = new Set([...wrongSummaries(noRisk())].filter((w) => !w.stillValid).map((w) => w.name))
+  for (const what of ['missing', 'a negative number', 'a fraction', 'a string', 'a hundred']) assert.ok(wrong.has(`moreRisks: ${what}`), `moreRisks ${what} is swept as wrong`)
+  // noRisk's bullets are product, recent, change, check, check, size: an empty list, and the change or the size bullet gone.
+  for (const name of ['bullets: an empty array', 'bullets.2: missing', 'bullets.5: missing']) assert.ok(wrong.has(name), `${name} is swept as wrong`)
+  for (const what of ['spaces', 'a 241-character string', 'five combining marks in a row', 'an empty string'])
+    for (const i of [0, 2, 3, 5]) assert.ok(wrong.has(`bullets.${i}.text: ${what}`), `bullets.${i}.text: ${what} is swept as wrong`)
+  for (const where of ['agent', 'headSha', 'notRead.0']) for (const what of ['spaces', 'five combining marks in a row']) assert.ok(wrong.has(`${where}: ${what}`), `${where}: ${what} is swept as wrong`)
   assert.deepEqual(drew, [], 'these drew the green line')
   assert.equal(swept, SWEPT)
 })
 
 test('moreRisks: risky parts the agent did not list are counted and said in the warning tone, and never leave a green line', async () => {
   // Three listed and two more: the heading counts five, the line says where the other two are, the checks are as they were.
-  const three = [B('risk', 'One', { path: 'server/app.ts', line: 15 }), B('risk', 'Two'), B('risk', 'Three'), B('check', 'A'), B('check', 'B')]
+  const three = [B('risk', 'One', { path: 'server/app.ts', line: 15 }), B('risk', 'Two'), B('risk', 'Three'), B('check', 'A'), B('check', 'B'), ...plain()]
   let t = await open({ 'pr.get': get({ summary: summary({ bullets: three, moreRisks: 2 }) }) })
   let field = byClass(t.root, 'field')[0]!
   assert.equal(byTag(field, 'h2')[0]!.textContent, '5 risky parts')
@@ -1176,7 +1203,7 @@ test('moreRisks: risky parts the agent did not list are counted and said in the 
   assert.equal(byClass(t.root, 'unread').length, 0, 'a valid summary: no "could not be read"')
 
   // None listed and one more: still the risk block, never the green line.
-  t = await open({ 'pr.get': get({ summary: summary({ bullets: [B('change', 'Fixes a typo.'), B('check', 'A')], moreRisks: 1 }) }) })
+  t = await open({ 'pr.get': get({ summary: summary({ bullets: [B('check', 'A'), ...plain()], moreRisks: 1 }) }) })
   field = byClass(t.root, 'field')[0]!
   assert.equal(byTag(field, 'h2')[0]!.textContent, '1 risky part')
   assert.equal(byClass(field, 'unlisted')[0]!.textContent, '1 risky part in the line comments')
@@ -1191,7 +1218,7 @@ test('moreRisks: risky parts the agent did not list are counted and said in the 
 
   // Not a count the definition allows: no green line, the warning instead.
   for (const bad of [undefined, -1, 0.5, '0', 100, null]) {
-    const s: Record<string, unknown> = summary({ bullets: [B('size', '1 file.')], moreRisks: bad })
+    const s: Record<string, unknown> = summary({ bullets: [...plain()], moreRisks: bad })
     if (bad === undefined) delete s.moreRisks
     t = await open({ 'pr.get': get({ summary: s }) })
     assert.ok(!green(t), `moreRisks ${bad}`)

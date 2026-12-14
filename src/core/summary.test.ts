@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { LIMITS, RECOMMENDATIONS, summaryProblem, TOPIC_MAX } from './summary.ts'
+import { LIMITS, RECOMMENDATIONS, summaryProblem, TOPIC_MAX, TOPIC_REQUIRED } from './summary.ts'
 
 const valid = () => ({
   headSha: 'a'.repeat(40),
@@ -24,9 +24,11 @@ const why = (change: (s: any) => void) => {
   return summaryProblem(s)
 }
 
-test('a valid summary has no problem: full, empty, and every recommendation', () => {
+const least = () => [{ topic: 'change', text: 'Fixes a typo.' }, { topic: 'size', text: '1 file.' }]
+
+test('a valid summary has no problem: full, the least one, and every recommendation', () => {
   assert.equal(summaryProblem(valid()), null)
-  assert.equal(why((s) => ((s.bullets = []), (s.notRead = []))), null, 'zero bullets and nothing unread is a valid answer')
+  assert.equal(why((s) => ((s.bullets = least()), (s.notRead = []))), null, 'what changed, how big, and nothing unread is a valid answer')
   for (const r of RECOMMENDATIONS) assert.equal(why((s) => (s.recommendation = r)), null, r)
 })
 
@@ -50,10 +52,39 @@ test('each limit holds at its edge: the value at the limit is valid, one past it
   assert.equal(valid().bullets.length, LIMITS.bullets)
   assert.equal(why((s) => s.bullets.push({ topic: 'check', text: 'One more.' })), `bullets has more than ${LIMITS.bullets} items`)
   for (const [topic, max] of Object.entries(TOPIC_MAX)) {
-    const of = (n: number) => why((s) => (s.bullets = Array.from({ length: n }, () => ({ topic, text: 'x' }))))
+    const of = (n: number) => why((s) => (s.bullets = [...least().filter((b) => b.topic !== topic), ...Array.from({ length: n }, () => ({ topic, text: 'x' }))]))
     assert.equal(of(max), null, `${max} of ${topic}`)
     assert.equal(of(max + 1), `bullets has more than ${max} of topic ${topic}`)
   }
+})
+
+test('a summary says what changed and how big: exactly one change and one size bullet', () => {
+  assert.deepEqual(TOPIC_REQUIRED, ['change', 'size'])
+  assert.equal(why((s) => (s.bullets = [])), 'bullets has no change bullet')
+  assert.equal(why((s) => (s.bullets = [least()[1]])), 'bullets has no change bullet')
+  assert.equal(why((s) => (s.bullets = [least()[0]])), 'bullets has no size bullet')
+  assert.equal(why((s) => (s.bullets = s.bullets.filter((b: any) => b.topic !== 'size'))), 'bullets has no size bullet')
+  assert.equal(why((s) => (s.bullets = [...least(), least()[0]])), 'bullets has more than 1 of topic change')
+  assert.equal(why((s) => (s.bullets = s.bullets.filter((b: any) => b.topic !== 'product' && b.topic !== 'recent'))), null, 'product and recent may be left out')
+})
+
+test('every string says something and stacks no more than 4 combining marks', () => {
+  const places: [string, (s: any, v: string) => void][] = [
+    ['headSha', (s, v) => (s.headSha = v)],
+    ['agent', (s, v) => (s.agent = v)],
+    ['bullets[0].text', (s, v) => (s.bullets[0].text = v)],
+    ['bullets[4].where.path', (s, v) => (s.bullets[4].where.path = v)],
+    ['notRead[0]', (s, v) => (s.notRead[0] = v)],
+  ]
+  const mark = '\u0301'
+  for (const [name, set] of places) {
+    for (const blank of ['', ' ', ' \t\n ', '\u00a0\u3000', '\u200b\u2060\ufeff', mark.repeat(3)]) assert.equal(why((s) => set(s, blank)), `${name} is blank`, JSON.stringify(blank))
+    assert.equal(why((s) => set(s, `e${mark.repeat(LIMITS.marks)} e${mark.repeat(LIMITS.marks)}`)), null, `${name}: 4 marks in a row, twice`)
+    assert.equal(why((s) => set(s, `e${mark.repeat(LIMITS.marks + 1)}`)), `${name} has more than 4 combining marks in a row`)
+    assert.equal(why((s) => set(s, 'a\u0336\u0489\u20dd\ufe0f\u0301')), `${name} has more than 4 combining marks in a row`, 'marks of every kind count')
+    for (const fine of [' padded ', 'テスト', 'नमस्ते', '🙂', '-']) assert.equal(why((s) => set(s, fine)), null, `${name}: ${fine}`)
+  }
+  assert.equal(LIMITS.text, 240)
 })
 
 test('the reason names the field, in words an agent can act on', () => {
