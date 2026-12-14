@@ -73,7 +73,7 @@ const row = async (deps: Deps, host: string) => (await createAuth(deps).status()
 
 test('GitHub: a signed-in gh comes first, even with a token stored', async () => {
   const f = fakeDeps({ gh: 'in', secrets: { [tokenKey('https://github.com')]: JSON.stringify({ token: TOKEN }) } })
-  assert.deepEqual(await row(f.deps, 'github.com'), { host: 'github.com', kind: 'github', source: 'cli', needed: false, login: 'cli-fixture' })
+  assert.deepEqual(await row(f.deps, 'github.com'), { host: 'github.com', kind: 'github', source: 'cli', needed: false, tokenStored: true, login: 'cli-fixture' })
   assert.equal(f.fetches.length, 0)
   assert.deepEqual(f.runs[0]!.args, ['auth', 'status', '--hostname', 'github.com'])
 })
@@ -81,7 +81,7 @@ test('GitHub: a signed-in gh comes first, even with a token stored', async () =>
 test('GitHub: gh signed out or missing → the stored token → none', async () => {
   for (const gh of ['out', 'missing'] as const) {
     const f = fakeDeps({ gh, secrets: { [tokenKey('https://github.com')]: JSON.stringify({ token: TOKEN }) } })
-    assert.deepEqual(await row(f.deps, 'github.com'), { host: 'github.com', kind: 'github', source: 'token', needed: false, login: 'token-fixture' })
+    assert.deepEqual(await row(f.deps, 'github.com'), { host: 'github.com', kind: 'github', source: 'token', needed: false, tokenStored: true, login: 'token-fixture' })
     assert.equal(f.fetches[0]!.url, 'https://api.github.com/user')
     assert.equal(f.fetches[0]!.headers.Authorization, `Bearer ${TOKEN}`)
     assert.equal((await row(fakeDeps({ gh }).deps, 'github.com')).source, 'none')
@@ -158,7 +158,7 @@ test('with no keychain the token is kept in memory only, never stored, and statu
   assert.equal(f.secrets.size, 0)
   assert.ok(!JSON.stringify([...f.storage]).includes(TOKEN))
   assert.deepEqual((await auth.status()).find((r) => r.host === 'github.com'), {
-    host: 'github.com', kind: 'github', source: 'token', needed: false, login: 'token-fixture', problem: IN_MEMORY
+    host: 'github.com', kind: 'github', source: 'token', needed: false, tokenStored: true, login: 'token-fixture', problem: IN_MEMORY
   })
   assert.equal((await row(f.deps, 'github.com')).source, 'none') // a new worker (Orca restarted) has it no more
 })
@@ -224,6 +224,14 @@ test('a revoked or rejected stored token shows as not signed in', async () => {
   assert.equal(r.source, 'none')
   assert.equal(r.login, undefined)
   assert.match(r.problem!, /refused the sign-in \(401\)/)
+  assert.equal(r.tokenStored, true, 'so the panel can still forget it')
+})
+
+test('tokenStored: true with gh signed in and a token kept, false with none kept', async () => {
+  const key = tokenKey('https://github.com')
+  assert.equal((await row(fakeDeps({ gh: 'in', secrets: { [key]: JSON.stringify({ token: TOKEN }) } }).deps, 'github.com')).tokenStored, true)
+  assert.equal((await row(fakeDeps({ gh: 'in' }).deps, 'github.com')).tokenStored, false)
+  assert.equal((await row(fakeDeps({ gh: 'out' }).deps, 'gitlab.com')).tokenStored, false)
 })
 
 test('a 401 from any call checks the auth order again on the next call, not only through status', async () => {

@@ -1,0 +1,137 @@
+/* The review tab, Risk first. Tokens from looks/shared/base.css; layout from looks/risk-first/review.html.
+   Orca puts a light or dark class on <html>; color-scheme follows it so light-dark() works. */
+:root { color-scheme: light; }
+html.dark { color-scheme: dark; }
+:root {
+  --risk: light-dark(oklch(50% 0.15 45), oklch(82% 0.14 70));
+  --risk-bg: light-dark(oklch(96.5% 0.045 80), oklch(31% 0.06 62));
+  --risk-ink: light-dark(oklch(30% 0.07 50), oklch(95% 0.04 80));
+  --agent: light-dark(oklch(47% 0.09 205), oklch(80% 0.09 195));
+  --agent-bg: light-dark(oklch(96.5% 0.022 205), oklch(28% 0.035 210));
+  --add-bg: light-dark(oklch(95% 0.05 150), oklch(32% 0.06 150));
+  --del-bg: light-dark(oklch(95% 0.04 25), oklch(32% 0.07 25));
+  --add-ink: light-dark(oklch(45% 0.13 150), oklch(80% 0.13 150));
+  --del-ink: light-dark(oklch(50% 0.17 25), oklch(78% 0.13 25));
+  --danger: light-dark(oklch(50% 0.17 25), oklch(78% 0.13 25));
+  --r: var(--orca-radius, 6px);
+  scrollbar-color: var(--orca-border) transparent;
+  accent-color: var(--orca-primary);
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  font: 13px/1.5 var(--orca-font-sans, system-ui);
+  background: var(--orca-background);
+  color: var(--orca-foreground);
+  -webkit-font-smoothing: antialiased;
+  font-variant-numeric: tabular-nums;
+}
+:focus-visible { outline: 2px solid var(--orca-ring); outline-offset: 2px; border-radius: 3px; }
+h1, h2, h3, p { margin: 0; }
+button, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+.mono, .diff { font-family: var(--orca-font-mono, ui-monospace, monospace); font-size: 12px; }
+.ico { width: 16px; height: 16px; flex: none; vertical-align: -3px; }
+.vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.muted { color: var(--orca-muted-foreground); }
+.text { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.btn { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px; border-radius: var(--r); border: 1px solid transparent; font-weight: 500; white-space: nowrap; }
+.btn:hover { filter: brightness(1.08); }
+.btn:disabled { opacity: .6; cursor: default; }
+.btn-primary { background: var(--orca-primary); color: var(--orca-primary-foreground); }
+.btn-secondary { background: var(--orca-secondary); color: var(--orca-secondary-foreground); }
+.btn-ghost { background: transparent; border-color: var(--orca-border); }
+.btn-ghost:hover { background: var(--orca-accent); filter: none; }
+.link { background: none; border: 0; padding: 0; color: inherit; text-decoration: underline; text-underline-offset: 3px; display: inline-flex; gap: 4px; align-items: center; }
+.link .ico { width: 13px; height: 13px; }
+
+#app { max-width: 1190px; padding: 20px 24px 32px; }
+.state { padding: 48px 0; display: grid; gap: 8px; justify-items: start; max-width: 60ch; }
+.state h1, .state h2 { font-size: 18px; font-weight: 600; }
+
+.head h1 { font-size: 20px; line-height: 1.3; font-weight: 600; letter-spacing: -0.01em; overflow-wrap: anywhere; }
+.head .num { color: var(--orca-muted-foreground); font-weight: 400; }
+.meta { color: var(--orca-muted-foreground); margin-top: 2px; overflow-wrap: anywhere; }
+.meta .link { color: var(--orca-foreground); margin-left: 4px; }
+.desc { margin-top: 10px; max-width: 80ch; }
+.desc summary { cursor: pointer; font-weight: 600; width: max-content; }
+.desc p { margin-top: 6px; font-size: 14px; max-height: 24em; overflow: auto; }
+
+/* The summary's place: filled by the AI summary in batch 3 (risks, checks, context). */
+.brief-slot { margin-top: 18px; padding: 14px 18px; border-radius: calc(var(--r) * 1.6); background: var(--orca-muted); color: var(--orca-muted-foreground); }
+
+.notice { margin-top: 12px; padding: 8px 12px; border-radius: var(--r); background: var(--orca-muted); overflow-wrap: anywhere; }
+.loose { margin-top: 18px; display: grid; gap: 10px; }
+.loose[hidden] { display: none; }
+.loose h2, .files h2 { font-size: 12px; font-weight: 600; color: var(--orca-muted-foreground); }
+.loose-item { display: grid; gap: 4px; }
+
+.work { margin-top: 20px; display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 20px; align-items: start; }
+.files { position: sticky; top: 12px; }
+.files h2 { margin: 0 0 4px 8px; }
+.files ul { list-style: none; margin: 0; padding: 0; }
+.files button { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 8px; padding: 5px 8px; border: 0; border-radius: var(--r); background: none; text-align: left; }
+.files button:hover { background: var(--orca-accent); }
+.files .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+.files .n { color: var(--orca-muted-foreground); }
+.files .mark { grid-column: 1 / -1; color: var(--orca-muted-foreground); font-size: 12px; }
+.files .mark:empty { display: none; }
+.files .risky .path { color: var(--risk); font-weight: 600; }
+
+.file { margin-bottom: 18px; min-width: 0; }
+.file > header { display: flex; gap: 8px; align-items: center; padding: 6px 0; }
+.file > header h3 { font-weight: 400; overflow-wrap: anywhere; }
+.file > header .st { color: var(--orca-muted-foreground); }
+.file > header .tag { margin-left: auto; color: var(--risk); font-weight: 600; display: flex; gap: 6px; align-items: center; }
+.scroll { overflow-x: auto; border: 1px solid var(--orca-border); border-radius: var(--r); }
+
+.diff { width: 100%; border-collapse: collapse; line-height: 20px; }
+.diff td { padding: 0 10px; vertical-align: top; }
+.diff tr.line { cursor: pointer; }
+.diff tr.line:focus-visible { outline-offset: -2px; border-radius: 0; }
+.diff .no { width: 1%; min-width: 40px; white-space: nowrap; text-align: right; color: var(--orca-muted-foreground); user-select: none; }
+.diff .no .ico { width: 12px; height: 12px; vertical-align: -1px; margin-right: 4px; color: var(--risk); }
+.diff .sign { width: 14px; padding: 0 0 0 6px; user-select: none; color: var(--orca-muted-foreground); }
+.diff .code { white-space: pre; width: 100%; }
+.diff tr.add td { background: var(--add-bg); }
+.diff tr.add .no, .diff tr.del .no { color: color-mix(in oklch, var(--orca-foreground) 60%, var(--orca-muted-foreground)); } /* AA on the tinted rows */
+.diff tr.del td { background: var(--del-bg); }
+.diff tr.add .sign { color: var(--add-ink); }
+.diff tr.del .sign { color: var(--del-ink); }
+.diff tr.line:hover .no { color: var(--orca-foreground); }
+.diff tr.gap td { background: var(--orca-muted); color: var(--orca-muted-foreground); padding: 0 12px; line-height: 18px; }
+.diff tr.risky td { background: var(--risk-bg); color: var(--risk-ink); }
+.diff tr.risky .sign { color: var(--risk); font-weight: 700; }
+
+/* Comments: a person speaks in a bubble; an agent is a labelled band in its own colour. */
+.cm td { padding: 10px 14px 12px 100px; font-family: var(--orca-font-sans, system-ui); font-size: 13px; white-space: normal; }
+.cm td > * { position: sticky; left: 12px; } /* comments stay in view when long code lines scroll sideways */
+.thread { display: grid; gap: 10px; max-width: 760px; }
+.person { display: grid; grid-template-columns: 28px minmax(0, 1fr); gap: 10px; max-width: 700px; }
+.av { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; font-size: 11px; font-weight: 700; background: var(--orca-secondary); color: var(--orca-secondary-foreground); }
+.bubble { background: var(--orca-card); color: var(--orca-card-foreground); border: 1px solid var(--orca-border); border-radius: 4px calc(var(--r) * 1.6) calc(var(--r) * 1.6); padding: 8px 12px; min-width: 0; }
+.who { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; margin-bottom: 2px; }
+.who b { font-weight: 600; overflow-wrap: anywhere; } .who > span { color: var(--orca-muted-foreground); }
+.agent { border-radius: var(--r); overflow: hidden; background: var(--agent-bg); }
+.agent .band { display: flex; gap: 8px; align-items: center; padding: 6px 12px; background: var(--agent); color: var(--orca-background); font-weight: 600; overflow-wrap: anywhere; }
+.agent .band .when { margin-left: auto; font-weight: 400; }
+.agent .body { padding: 8px 12px 10px; }
+.agent .code { margin-top: 8px; }
+.agent .code pre { margin: 4px 0 0; padding: 6px 10px; border-radius: var(--r); background: var(--orca-background); overflow-x: auto; }
+
+.box { display: grid; gap: 8px; max-width: 760px; }
+.box label { font-weight: 600; overflow-wrap: anywhere; }
+.box textarea { width: 100%; min-height: 72px; resize: vertical; padding: 8px 10px; border-radius: var(--r); border: 1px solid var(--orca-input, var(--orca-border)); background: var(--orca-background); }
+.box .err { color: var(--danger); }
+.box .err:empty { display: none; }
+.acts { display: flex; gap: 8px; }
+
+@media (max-width: 720px) {
+  #app { padding: 16px 12px 24px; }
+  .work { grid-template-columns: minmax(0, 1fr); }
+  .files { position: static; }
+  .cm td { padding-left: 12px; }
+  .cm td > * { max-width: calc(100vw - 64px); }
+}

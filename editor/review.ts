@@ -1,0 +1,471 @@
+// Task 5: the review tab, built to Risk first (looks/risk-first/review.html).
+// Everything from the host (titles, bodies, logins, paths, diff lines) is untrusted text. It reaches the
+// page only as text nodes or ordinary attributes through h() below: never parsed as HTML, never an href,
+// never an event attribute (Threats, T8). Links open only https URLs on the pull request's own host.
+import type { PluginRequestOutput } from 'orca'
+import type { Anchor, ChangedFile, Comment, HostKind, PullRequestRef, Thread } from '../src/core/model.ts'
+
+type PrAnswer = PluginRequestOutput<'pr.get'>
+type Row = PluginRequestOutput<'pr.file'>['rows'][number]
+
+export type Env = {
+  doc: Document
+  root: HTMLElement
+  pointer: () => Promise<string> // the .tandem-review file's text
+  request: (name: string, input: unknown) => Promise<unknown>
+  openExternal: (url: string) => Promise<unknown>
+  now?: () => number
+}
+
+// ---- DOM: the only way this file makes nodes. Strings become text nodes. ----
+type Child = Node | string | number | null | undefined | false
+type Attrs = Record<string, string | number | boolean | undefined | ((e: Event) => void)>
+let D: Document
+function h(tag: string, attrs: Attrs = {}, ...children: Child[]): HTMLElement {
+  const el = D.createElement(tag)
+  for (const [k, v] of Object.entries(attrs)) {
+    if (typeof v === 'function') el.addEventListener(k.slice(2), v)
+    else if (v === true) el.setAttribute(k, '')
+    else if (v !== undefined && v !== false) el.setAttribute(k, String(v))
+  }
+  append(el, children)
+  return el
+}
+function append(el: Node, children: Child[]) {
+  for (const c of children) if (c !== null && c !== undefined && c !== false) el.appendChild(typeof c === 'object' ? c : D.createTextNode(String(c)))
+}
+
+// Lucide icons (ISC), as path data only.
+const ICONS = {
+  agent: ['M12 8V4H8', 'M6 8h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2z', 'M2 14h2m16 0h2m-7-1v2m-6-2v2'],
+  risk: ['m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3', 'M12 9v4m0 4h.01'],
+  external: ['M15 3h6v6', 'M10 14 21 3', 'M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6'],
+}
+function icon(name: keyof typeof ICONS): Node {
+  const NS = 'http://www.w3.org/2000/svg'
+  const svg = D.createElementNS(NS, 'svg')
+  for (const [k, v] of Object.entries({ class: 'ico', viewBox: '0 0 24 24', 'aria-hidden': 'true', fill: 'none', stroke: 'currentColor', 'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }))
+    svg.setAttribute(k, v)
+  for (const d of ICONS[name]) {
+    const p = D.createElementNS(NS, 'path')
+    p.setAttribute('d', d)
+    svg.appendChild(p)
+  }
+  return svg
+}
+const vh = (text: string) => h('span', { class: 'vh' }, text)
+
+// ---- Pure helpers, exported for the tests. ----
+export function kindOf(host: string): HostKind {
+  return host === 'github.com' ? 'github' : host === 'bitbucket.org' ? 'bitbucket' : 'gitlab' // any other host is a self-hosted GitLab
+}
+
+// The pointer is a file in the worktree, so a repository could ship one: read it as untrusted.
+export function parsePointer(text: string): PullRequestRef | null {
+  let p: unknown
+  try {
+    p = JSON.parse(text)
+  } catch {
+    return null
+  }
+  const o = p as Record<string, unknown> | null
+  if (!o || o.v !== 1 || typeof o.host !== 'string' || typeof o.repo !== 'string' || !Number.isSafeInteger(o.number) || (o.number as number) <= 0) return null
+  if (!/^[a-z0-9.-]+(:\d+)?$/i.test(o.host) || !/^[\x21-\x7e]{1,255}$/.test(o.repo)) return null
+  const host = o.host.toLowerCase()
+  return { kind: kindOf(host), host, path: o.repo, number: o.number as number }
+}
+
+// A link opens only over https, on the pull request's own host.
+export function safeUrl(url: string, host: string): string | null {
+  try {
+    const u = new URL(url)
+    return u.protocol === 'https:' && u.host.toLowerCase() === host.toLowerCase() && !u.username && !u.password ? u.toString() : null
+  } catch {
+    return null
+  }
+}
+
+export function anchorFor(pr: PrAnswer['pr'], file: ChangedFile, row: Row): Anchor {
+  return {
+    path: file.path,
+    ...(file.oldPath ? { oldPath: file.oldPath } : {}),
+    side: row.kind === '-' ? 'old' : 'new',
+    ...(row.newLine !== undefined ? { newLine: row.newLine } : {}),
+    ...(row.oldLine !== undefined ? { oldLine: row.oldLine } : {}),
+    headSha: pr.head.sha,
+    baseSha: pr.base.sha,
+    ...(pr.startSha ? { startSha: pr.startSha } : {}),
+  }
+}
+
+// Is this line on this row? Old side matches removed and unchanged rows by old line, new side the rest by new line.
+const hits = (side: 'old' | 'new', line: number | undefined, row: Row) =>
+  side === 'old' ? row.kind !== '+' && line === row.oldLine : row.kind !== '-' && line === row.newLine
+const onRow = (a: Anchor, file: ChangedFile, row: Row) => a.path === file.path && hits(a.side, a.side === 'old' ? a.oldLine : a.newLine, row)
+
+// A comment typed but not sent. Drafts live in one model per tab, never in the page, so a reload neither loses
+// nor repeats one. Each keeps the row it was typed on (file, side, both line numbers, the row's text) and leaves
+// the model exactly when its comment.post succeeds, or when the person cancels or discards it.
+export type Draft = { path: string; side: 'old' | 'new'; oldLine?: number; newLine?: number; row: string; text: string; sending?: boolean }
+const models = new WeakMap<Env, Set<Draft>>()
+const draftsOf = (env: Env) => models.get(env) ?? (models.set(env, new Set()), models.get(env)!)
+const sideOf = (r: Row): 'old' | 'new' => (r.kind === '-' ? 'old' : 'new')
+
+// Where a kept draft goes back after a reload, as a row index, or -1 to list it apart. It needs the same file,
+// side and row text: at the same line number, or, if the line moved, only when that text is on exactly one row
+// of that side in the file. A row whose text changed never gets it: the person did not write about that code.
+export function placeFor(d: Draft, path: string, rows: Row[]): number {
+  if (path !== d.path) return -1
+  const same = rows.flatMap((r, i) => (sideOf(r) === d.side && r.text === d.row ? [i] : []))
+  const at = same.find((i) => (d.side === 'old' ? rows[i]!.oldLine === d.oldLine : rows[i]!.newLine === d.newLine))
+  return at ?? (same.length === 1 ? same[0]! : -1)
+}
+let run = 0 // the current start(); an older one stops at its next await
+let uid = 0
+
+const MARKER = /\n?\[\/\/\]: # \(tandem:v1 [^\n]*\)\s*$/ // Tandem's marker line: hidden on screen, it is markdown's invisible comment
+// An agent's body as Tandem wrote it (agentBody in src/core/marker.ts): escaped prose, then code and a
+// suggestion, each in a backtick fence. Split back into prose and code, shown as text; nothing becomes markup.
+export function agentParts(body: string): { kind: 'text' | 'code' | 'suggestion'; text: string }[] {
+  const out: { kind: 'text' | 'code' | 'suggestion'; text: string }[] = []
+  const lines = body.replace(MARKER, '').split(/\r?\n/)
+  let prose: string[] = []
+  const flush = () => {
+    const text = prose.join('\n').trim().replace(/\\([\\`~[\]<&])/g, '$1')
+    if (text) out.push({ kind: 'text', text })
+    prose = []
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const open = /^(`{3,})([a-z]*)$/.exec(lines[i])
+    const end = open ? lines.indexOf(open[1], i + 1) : -1
+    if (!open || end < 0) {
+      prose.push(lines[i])
+      continue
+    }
+    flush()
+    out.push({ kind: open[2] === 'suggestion' ? 'suggestion' : 'code', text: lines.slice(i + 1, end).join('\n') })
+    i = end
+  }
+  flush()
+  return out
+}
+
+const message = (e: unknown) => (e instanceof Error ? e.message : typeof e === 'object' && e && 'message' in e ? String((e as { message: unknown }).message) : String(e))
+
+function ago(iso: string, now: number) {
+  const t = Date.parse(iso)
+  if (Number.isNaN(t)) return ''
+  const s = Math.round((t - now) / 1000)
+  const rtf = new Intl.RelativeTimeFormat('en', { numeric: 'auto' })
+  for (const [unit, n] of [['year', 31536000], ['month', 2592000], ['day', 86400], ['hour', 3600], ['minute', 60]] as const)
+    if (Math.abs(s) >= n) return rtf.format(Math.round(s / n), unit)
+  return 'just now'
+}
+
+// ---- The tab ----
+export async function start(env: Env): Promise<void> {
+  D = env.doc
+  const runId = ++run
+  const drafts = draftsOf(env)
+  for (const d of drafts) if (!d.text.trim() && !d.sending) drafts.delete(d) // an empty box is not kept
+  const now = env.now ?? Date.now
+  const root = env.root
+  const reload = () => void start(env)
+  const show = (...nodes: Child[]) => {
+    root.replaceChildren()
+    append(root, nodes)
+  }
+  // A kept draft that is not on a line: its text in a box of its own, to copy, or to paste into a box the person
+  // opens on the row they mean. It has no Comment button: it is never sent to a row the person did not choose.
+  const draftBox = (d: Draft, why: string) => {
+    const id = `d${++uid}`
+    const area = h('textarea', { id, rows: 3, oninput: () => (d.text = area.value) }) as HTMLTextAreaElement
+    area.value = d.text
+    const line = d.side === 'old' ? d.oldLine : d.newLine
+    const box = h(
+      'div',
+      { class: 'box draft' },
+      h('label', { for: id }, `Your comment on ${d.side} line ${line} of ${d.path} (${d.row.trim() || 'a blank line'}), not sent: ${why}`),
+      area,
+      h('div', { class: 'acts' }, h('button', { class: 'btn btn-ghost', type: 'button', onclick: () => (drafts.delete(d), box.parentNode?.removeChild(box)) }, 'Discard')),
+    )
+    return box
+  }
+  const kept = () => [...drafts].filter((d) => d.text.trim())
+  const keptNow = (why: string) => (kept().length ? h('section', { class: 'loose', 'aria-label': 'Comments not sent' }, ...kept().map((d) => draftBox(d, why))) : null)
+  const status = (title: string, text: string, action?: Node) =>
+    show(h('div', { class: 'state', role: 'status' }, h('h1', {}, title), h('p', {}, text), action), keptNow('the pull request is not shown'))
+
+  root.setAttribute('aria-busy', 'true')
+  status('Loading pull request…', 'Asking the host for the pull request and its files.')
+
+  const ref = parsePointer(await env.pointer().catch(() => ''))
+  if (runId !== run) return
+  if (!ref) {
+    root.removeAttribute('aria-busy')
+    return status('Not a Tandem review', 'This file does not point at a pull request. Open reviews from the Tandem panel.')
+  }
+
+  let data: PrAnswer
+  try {
+    data = (await env.request('pr.get', { ref })) as PrAnswer
+  } catch (e) {
+    if (runId !== run) return
+    root.removeAttribute('aria-busy')
+    const retry = h('button', { class: 'btn btn-secondary', type: 'button', onclick: reload }, 'Try again')
+    show(h('div', { class: 'state', role: 'alert' }, h('h1', {}, 'Could not load the pull request'), h('p', {}, message(e)), retry), keptNow('the pull request did not load'))
+    return
+  }
+  if (runId !== run) return
+  root.removeAttribute('aria-busy')
+  const { pr, files, threads, me } = data
+  const hostUrl = safeUrl(pr.url, ref.host)
+  const toHost = (label: string) =>
+    hostUrl
+      ? h('button', { class: 'link', type: 'button', onclick: () => void env.openExternal(hostUrl) }, label, icon('external'))
+      : null
+  const onHost = `Open on ${ref.host}`
+
+  const risks = (data.summary?.bullets ?? []).filter((b) => b.topic === 'risk' && b.where)
+  const riskyLine = (path: string, line?: number) => line !== undefined && risks.some((b) => b.where!.path === path && b.where!.line === line)
+  const riskyFile = (path: string) => risks.some((b) => b.where!.path === path)
+  const ordered = [...files].sort((a, b) => Number(riskyFile(b.path)) - Number(riskyFile(a.path)))
+
+  // A comment: an agent's is the labelled teal band; anything else is a bubble with the account name.
+  const note = (c: Comment) => {
+    const when = h('span', { title: c.createdAt }, ago(c.createdAt, now()))
+    const body = h('p', { class: 'text' }, c.body) // a person's body as written: a marker-shaped line of theirs stays visible
+    if (c.agent) {
+      const parts = agentParts(c.body).map((p) =>
+        p.kind === 'text' ? h('p', { class: 'text' }, p.text) : h('div', { class: 'code' }, p.kind === 'suggestion' ? h('p', { class: 'muted' }, 'Suggested change') : null, h('pre', { class: 'mono' }, p.text)),
+      )
+      return h('div', { class: 'agent' }, h('div', { class: 'band' }, icon('agent'), `Agent · ${c.agent}`, h('span', { class: 'when' }, when)), h('div', { class: 'body' }, ...parts))
+    }
+    const mine = c.login === me
+    return h(
+      'div',
+      { class: 'person' },
+      h('span', { class: 'av', 'aria-hidden': 'true' }, c.login.slice(0, 2).toUpperCase()),
+      h(
+        'div',
+        { class: 'bubble' },
+        h('div', { class: 'who' }, h('b', {}, c.login), h('span', {}, mine ? 'you' : h('span', { title: 'Not marked by Tandem: a person or an agent' }, 'unknown'), ' · ', when)),
+        body,
+      ),
+    )
+  }
+  const thread = (t: Thread) => h('div', { class: 'thread' }, ...t.comments.map(note))
+  const placed = new Set<Thread>()
+
+  // Header, then the summary's place (batch 3), then any comments not on a shown line.
+  const size = `${pr.size.files} ${pr.size.files === 1 ? 'file' : 'files'}, +${pr.size.additions} −${pr.size.deletions}`
+  const state = pr.state !== 'open' ? ` · ${pr.state}` : pr.draft ? ' · draft' : ''
+  const header = h(
+    'header',
+    { class: 'head' },
+    h('h1', {}, pr.title, ' ', h('span', { class: 'num' }, `#${ref.number}`)),
+    h('p', { class: 'meta' }, `${ref.path} · ${pr.head.branch} into ${pr.base.branch} · by ${pr.author} · ${size}${state}`, ' ', toHost(onHost)),
+    h('details', { class: 'desc' }, h('summary', {}, 'Description'), h('p', { class: 'text' }, pr.body.trim() || 'No description.')),
+  )
+  const brief = h('section', { class: 'brief-slot', 'aria-label': 'AI summary' }, h('p', {}, 'No AI summary for this pull request yet.'))
+  const loose = h('section', { class: 'loose', 'aria-labelledby': 'loose-h', hidden: true }, h('h2', { id: 'loose-h' }, 'Comments not on a shown line'))
+  const more = data.moreComments
+  const moreNote =
+    more === null || (typeof more === 'number' && more > 0)
+      ? h('p', { class: 'notice', role: 'note' }, more === null ? 'More comments not shown.' : `${more} more ${more === 1 ? 'comment' : 'comments'} not shown.`, ' ', toHost(onHost))
+      : null
+
+  // Files: the list on the left, each file's diff on the right, loaded one file at a time.
+  const nav = h('nav', { class: 'files', 'aria-label': 'Changed files' })
+  const diffs = h('section', { class: 'diffs', 'aria-label': 'Diff' })
+  const list = h('ul', {})
+  append(nav, [h('h2', {}, `Files · ${files.length}`), list])
+  if (!data.complete) append(nav, [h('p', { class: 'notice' }, 'The host listed only some files.', ' ', toHost(onHost))])
+
+  const work = h('div', { class: 'work' }, nav, diffs)
+  show(header, brief, moreNote, loose, files.length ? work : h('div', { class: 'state' }, h('h2', {}, 'No changed files'), h('p', {}, 'This pull request changes no files.')))
+
+  const articles = ordered.map((f, i) => {
+    const id = `f${i}`
+    const label = f.status === 'renamed' && f.oldPath ? `${f.oldPath} → ${f.path}` : f.path
+    const flag = riskyFile(f.path) ? h('span', { class: 'tag' }, icon('risk'), 'Risky') : null
+    const art = h('article', { class: 'file', id, 'aria-label': label }, h('header', {}, h('h3', { class: 'mono' }, label), h('span', { class: 'st' }, f.status === 'modified' ? '' : f.status), flag), h('p', { class: 'muted' }, 'Loading diff…'))
+    const mark = h('span', { class: 'mark' })
+    list.appendChild(
+      h(
+        'li',
+        { class: riskyFile(f.path) ? 'risky' : undefined },
+        h(
+          'button',
+          { type: 'button', title: label, onclick: () => (art.scrollIntoView?.({ block: 'start' }), (art.querySelector?.('tr[tabindex="0"]') as HTMLElement | null)?.focus()) },
+          h('span', { class: 'path' }, f.path),
+          h('span', { class: 'n' }, `+${f.additions} −${f.deletions}`),
+          mark,
+        ),
+      ),
+    )
+    diffs.appendChild(art)
+    return { f, art, mark }
+  })
+
+  const placedDrafts = new Set<Draft>() // in this run; each draft is drawn once, on its row or apart
+  for (const { f, art, mark } of articles) {
+    let answer: PluginRequestOutput<'pr.file'>
+    try {
+      answer = (await env.request('pr.file', { ref, path: f.path })) as PluginRequestOutput<'pr.file'>
+      if (runId !== run) return
+    } catch (e) {
+      if (runId !== run) return
+      art.removeChild(art.lastChild!)
+      append(art, [h('p', { class: 'notice', role: 'alert' }, `Could not load this file: ${message(e)}`)])
+      continue
+    }
+    art.removeChild(art.lastChild!)
+    if (answer.notShown !== undefined) {
+      append(mark, ['not shown'])
+      append(art, [h('p', { class: 'notice' }, answer.notShown, ' ', toHost(onHost))])
+      continue
+    }
+    if (!answer.rows.length) {
+      append(art, [h('p', { class: 'muted' }, 'No line changes.')])
+      continue
+    }
+    append(art, [table(f, answer.rows)])
+  }
+  for (const t of threads) if (!placed.has(t)) loose.appendChild(h('div', { class: 'loose-item' }, t.anchor ? h('p', { class: 'mono muted' }, `${t.anchor.path}:${t.anchor.newLine ?? t.anchor.oldLine ?? ''}${t.outdated ? ' (outdated)' : ''}`) : null, thread(t)))
+  const apart = kept().filter((d) => !placedDrafts.has(d))
+  for (const d of apart) loose.appendChild(draftBox(d, 'that line changed or is gone since you wrote this'))
+  if (threads.some((t) => !placed.has(t)) || apart.length) loose.removeAttribute('hidden')
+
+  // One file's diff: one tab stop; arrows move between lines; Enter, Space or a click opens a comment box.
+  function table(f: ChangedFile, rows: Row[]) {
+    const body = h('tbody', {})
+    const trs: HTMLElement[] = []
+    const label = (r: Row) => (r.kind === '+' ? 'added line' : r.kind === '-' ? 'removed line' : 'unchanged line')
+    // The last old and new line numbers. Lines skipped between hunks are unchanged, so a jump on one side
+    // moves the other side by the same amount; any jump is a gap.
+    let lastOld = 0
+    let lastNew = 0
+    rows.forEach((r, i) => {
+      const skip = Math.max(r.oldLine !== undefined ? r.oldLine - lastOld - 1 : 0, r.newLine !== undefined ? r.newLine - lastNew - 1 : 0)
+      const gap = skip > 0
+      lastOld += Math.max(skip, 0)
+      lastNew += Math.max(skip, 0)
+      lastOld = r.oldLine ?? lastOld
+      lastNew = r.newLine ?? lastNew
+      if (gap)
+        body.appendChild(h('tr', { class: 'gap' }, h('td', { colspan: 4 }, h('span', { 'aria-hidden': 'true' }, '⋯'), vh('Lines not changed are skipped here'))))
+      const risky = r.kind !== '-' && riskyLine(f.path, r.newLine)
+      const tr = h(
+        'tr',
+        { class: `line ${r.kind === '+' ? 'add' : r.kind === '-' ? 'del' : ''}${risky ? ' risky' : ''}`, tabindex: i === 0 ? 0 : -1, onclick: () => open(tr, r), onkeydown: (e) => key(e as KeyboardEvent, i) },
+        h('td', { class: 'no' }, r.oldLine ?? ''),
+        h('td', { class: 'no' }, risky ? icon('risk') : null, risky ? vh('Risky line ') : null, r.newLine ?? ''),
+        h('td', { class: 'sign' }, h('span', { 'aria-hidden': 'true' }, r.kind.trim()), vh(label(r))),
+        h('td', { class: 'code' }, r.text),
+      )
+      trs.push(tr)
+      body.appendChild(tr)
+      for (const t of threads)
+        if (t.anchor && !placed.has(t) && !t.outdated && onRow(t.anchor, f, r)) {
+          placed.add(t)
+          body.appendChild(h('tr', { class: 'cm' }, h('td', { colspan: 4 }, thread(t))))
+        }
+    })
+    function key(e: KeyboardEvent, i: number) {
+      if (e.target !== trs[i]) return // keys typed in a comment box are not for the row
+      const to = { ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: trs.length - 1 }[e.key]
+      if (to !== undefined) {
+        e.preventDefault()
+        const next = trs[Math.max(0, Math.min(trs.length - 1, to))]
+        trs[i].setAttribute('tabindex', '-1')
+        next.setAttribute('tabindex', '0')
+        next.focus()
+      } else if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault()
+        open(trs[i], rows[i])
+      }
+    }
+    const boxes = new Map<HTMLElement, HTMLTextAreaElement>()
+    // A box on a row, for a new draft or a kept one put back here (which then takes this row's place).
+    function open(tr: HTMLElement, r: Row, kept?: Draft) {
+      const existing = boxes.get(tr)
+      if (existing) return existing.focus()
+      for (const t of trs) t.setAttribute('tabindex', t === tr ? '0' : '-1')
+      const d: Draft = Object.assign(kept ?? { text: '' }, { path: f.path, side: sideOf(r), oldLine: r.oldLine, newLine: r.newLine, row: r.text })
+      drafts.add(d)
+      placedDrafts.add(d) // drawn here in this run, so never also listed apart
+      const where = `${d.side} line ${d.side === 'old' ? r.oldLine : r.newLine} of ${f.path}`
+      const id = `c${++uid}`
+      const area = h('textarea', { id, rows: 3, placeholder: 'Leave a comment', oninput: () => (d.text = area.value) }) as HTMLTextAreaElement
+      area.value = d.text
+      const err = h('p', { class: 'err', role: 'alert' })
+      const send = h('button', { class: 'btn btn-primary', type: 'submit' }, 'Comment') as HTMLButtonElement
+      const close = () => {
+        boxes.delete(tr)
+        drafts.delete(d)
+        body.removeChild(row)
+        tr.focus()
+      }
+      const cancel = h('button', { class: 'btn btn-ghost', type: 'button', onclick: close }, 'Cancel')
+      const submit = async (e?: Event) => {
+        e?.preventDefault()
+        d.text = area.value
+        // One send at a time per draft, from any box of any run; a draft already sent has left the model.
+        if (!d.text.trim() || send.disabled || d.sending || !drafts.has(d)) return
+        send.disabled = true
+        d.sending = true
+        err.replaceChildren()
+        try {
+          const c = (await env.request('comment.post', { ref, anchor: anchorFor(pr, f, r), body: d.text })) as Comment
+          drafts.delete(d)
+          boxes.delete(tr)
+          if (row.parentNode) body.replaceChild(h('tr', { class: 'cm' }, h('td', { colspan: 4 }, h('div', { class: 'thread' }, note({ ...c, agent: undefined, login: c.login || me })))), row)
+          tr.focus()
+        } catch (x) {
+          append(err, [`Not sent: ${message(x)} Your text is kept.`, ' '])
+          err.appendChild(h('button', { class: 'link', type: 'button', onclick: reload }, 'Reload the pull request'))
+          send.disabled = false
+        } finally {
+          d.sending = false
+        }
+      }
+      area.addEventListener('keydown', (e) => {
+        const k = e as KeyboardEvent
+        if (k.key === 'Enter' && (k.ctrlKey || k.metaKey) && !k.isComposing) void submit(k)
+        else if (k.key === 'Escape' && !k.isComposing && !area.value.trim()) close() // Escape never throws away typed text
+      })
+      const form = h('form', { class: 'box', onsubmit: (e) => void submit(e) }, h('label', { for: id }, `Comment on ${where}`), area, err, h('div', { class: 'acts' }, send, cancel))
+      const row = h('tr', { class: 'cm' }, h('td', { colspan: 4 }, form))
+      boxes.set(tr, area)
+      let after: Node = tr
+      while (after.nextSibling && (after.nextSibling as HTMLElement).getAttribute?.('class') === 'cm') after = after.nextSibling
+      body.insertBefore(row, after.nextSibling)
+      if (!kept) area.focus()
+    }
+    for (const d of kept()) {
+      const i = placedDrafts.has(d) ? -1 : placeFor(d, f.path, rows)
+      if (i >= 0 && !boxes.has(trs[i]!)) {
+        placedDrafts.add(d)
+        open(trs[i]!, rows[i]!, d)
+      }
+    }
+    return h('div', { class: 'scroll' }, h('table', { class: 'diff', 'aria-label': `Diff of ${f.path}. Arrow keys move between lines; Enter opens a comment box.` }, body))
+  }
+}
+
+// In Orca: the frame shell defines `orca` before this runs.
+const o = (globalThis as { orca?: typeof orca }).orca
+if (o?.document && typeof document !== 'undefined') {
+  const root = document.getElementById('app')!
+  void start({
+    doc: document,
+    root,
+    pointer: async () => {
+      const d = await o.document!.get()
+      return d.content.kind === 'text' ? d.content.text : ''
+    },
+    request: (name, input) => o.plugin.request(name as never, input as never),
+    openExternal: (url) => o.shell?.openExternal(url) ?? Promise.resolve(),
+  })
+}

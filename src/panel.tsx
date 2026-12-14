@@ -147,7 +147,7 @@ async function forget(host: string) {
   try {
     await plugin.request('auth.clearToken', { host })
     update(auth, (a) =>
-      a.state === 'ok' ? { ...a, value: a.value.map((h) => (h.host === host ? { ...h, source: 'none' as const, login: undefined, problem: undefined } : h)) } : a,
+      a.state === 'ok' ? { ...a, value: a.value.map((h) => (h.host === host ? { ...h, source: 'none' as const, login: undefined, problem: undefined, tokenStored: false } : h)) } : a,
     )
   } catch (e) {
     set(notice, `Could not forget the token for ${host}: ${message(e)}`)
@@ -229,7 +229,7 @@ function Pulls({ anySignedIn }: { anySignedIn: boolean }) {
   const p = read(prs)
   if (p.state === 'loading') return <Skeleton lines={4} label="Loading pull requests" />
   if (p.state === 'error') return <Failed what="Could not load pull requests" why={p.message} />
-  const { mine, waiting, nextCheckAt } = p.value
+  const { mine, waiting, nextCheckAt, unchecked } = p.value
   const sorted = [...waiting].sort((a, b) => rank(b) - rank(a))
   return (
     <Stack gap="md">
@@ -245,6 +245,9 @@ function Pulls({ anySignedIn }: { anySignedIn: boolean }) {
           <PrList title="Your pull requests" rows={mine} />
         </Stack>
       )}
+      {unchecked ? (
+        <Text size="xs">{`${unchecked} ${unchecked === 1 ? 'workspace was' : 'workspaces were'} not checked in time, so the list may be incomplete. Check now tries again.`}</Text>
+      ) : null}
       <Row justify="between" align="center">
         <Text muted size="xs">Next hourly check <RelativeTime at={nextCheckAt} /></Text>
         <Button size="xs" variant="ghost" icon="refresh" onPress={loadPrs}>Check now</Button>
@@ -333,7 +336,7 @@ function Hosts() {
   if (a.state === 'loading') return <Skeleton lines={2} label="Loading sign-in state" />
   if (a.state === 'error') return <Failed what="Could not read sign-in state" why={a.message} />
   const anySignedIn = a.value.some(signedIn)
-  const rows = a.value.filter((h) => signedIn(h) || h.needed)
+  const rows = a.value.filter((h) => signedIn(h) || h.needed || h.tokenStored)
   return (
     <Stack gap="sm">
       <Heading level={2}>Git hosts</Heading>
@@ -345,14 +348,15 @@ function Hosts() {
               icon={signedIn(h) ? 'check' : 'warning'}
               title={h.host}
               description={
-                !signedIn(h) ? 'Not signed in. Press to connect.'
+                !signedIn(h) ? (h.tokenStored ? 'Not signed in.' : 'Not signed in. Press to connect.')
                 : h.source === 'cli' ? `Signed in with ${KIND[h.kind].cli} as ${h.login}`
                 : `Signed in with a token as ${h.login}`
               }
-              onPress={signedIn(h) ? undefined : () => pickHost(h.kind, h.host)}
+              onPress={signedIn(h) || h.tokenStored ? undefined : () => pickHost(h.kind, h.host)} // a pressable row cannot hold the Forget button
             >
               {h.problem ? <Text tone="warning" size="xs">{h.problem}</Text> : null}
-              {h.source === 'token' && signedIn(h) ? <ForgetToken host={h.host} /> : null}
+              {!signedIn(h) && h.tokenStored ? <Button size="xs" variant="outline" onPress={() => pickHost(h.kind, h.host)}>{`Connect ${h.host}`}</Button> : null}
+              {h.tokenStored ? <ForgetToken host={h.host} /> : null}
             </ListItem>
           ))}
         </List>

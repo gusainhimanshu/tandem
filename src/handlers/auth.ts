@@ -2,13 +2,14 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { Deps } from '../core/deps.ts'
 import type { HostKind } from '../core/model.ts'
-import { authFor } from '../hosts/auth.ts'
+import { authFor, type HostStatus } from '../hosts/auth.ts'
 
 declare module 'orca' {
   interface PluginRequests {
     'auth.status': {
       // needed: a remote of an open workspace points at the host, or the user added it. Every built-in host is listed.
-      output: { hosts: { host: string; kind: HostKind; source: 'cli' | 'token' | 'none'; needed: boolean; login?: string; problem?: string }[] }
+      // tokenStored: a token is kept for the host, whatever source is in use, so the panel can offer to forget it.
+      output: { hosts: HostStatus[] }
     }
     'auth.setToken': { input: { host: string; kind: HostKind; token: string; email?: string }; output: { ok: true } } // never returns the token
     'auth.clearToken': { input: { host: string }; output: { ok: true } }

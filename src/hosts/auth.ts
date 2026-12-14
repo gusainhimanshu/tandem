@@ -14,7 +14,8 @@ import { cliTransport, HostError, httpsTransport, type Transport } from './trans
 type Entry = { host: string; kind: HostKind; web: string; api: string }
 type Source = 'cli' | 'token' | 'none'
 // needed: a remote of an open workspace points at the host, or the user added it.
-export type HostStatus = { host: string; kind: HostKind; source: Source; needed: boolean; login?: string; problem?: string }
+// tokenStored: a token is kept for the host (secrets or memory), whatever source is in use, so the panel can offer to forget it.
+export type HostStatus = { host: string; kind: HostKind; source: Source; needed: boolean; tokenStored: boolean; login?: string; problem?: string }
 
 const BUILT_IN: Entry[] = [
   { host: 'github.com', kind: 'github', web: 'https://github.com', api: 'https://api.github.com' },
@@ -124,7 +125,8 @@ export function createAuth(deps: Deps) {
       const list = await entries()
       const used = await inUse(list)
       for (const entry of list) {
-        const row: HostStatus = { host: entry.host, kind: entry.kind, source: 'none', needed: used.has(entry.host) || !BUILT_IN.includes(entry) }
+        const tokenStored = (await readToken(entry).catch(() => null)) !== null
+        const row: HostStatus = { host: entry.host, kind: entry.kind, source: 'none', needed: used.has(entry.host) || !BUILT_IN.includes(entry), tokenStored }
         try {
           const { source, transport } = await resolveCached(entry)
           row.source = source

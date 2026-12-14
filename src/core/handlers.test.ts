@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createComments } from '../handlers/comments.ts'
-import { createPulls, pointerName } from '../handlers/pulls.ts'
+import { createPulls, LIST_LIMITS, pointerName } from '../handlers/pulls.ts'
 import type { HostAdapter } from '../hosts/adapter.ts'
 import type { Deps, Run, Workspace } from './deps.ts'
 import type { Comment, PullRequestRef } from './model.ts'
@@ -277,4 +277,112 @@ test('review.open in a linked worktree (as Orca makes them) keeps both worktrees
   }
   execFileSync('git', ['-C', linked, 'add', '-A'])
   assert.equal(execFileSync('git', ['-C', linked, 'diff', '--cached', '--name-only'], { encoding: 'utf8' }), '')
+})
+
+// prs.list with many workspaces and no real git: each workspace i has remote o/r<i> unless it is told otherwise.
+function manyWorkspaces(n: number, opts: { remote?: (i: number) => string | null; hang?: number; delayMs?: number; delayOf?: (i: number) => number; failOf?: (i: number) => boolean } = {}) {
+  let running = 0
+  let most = 0
+  const workspaces = Array.from({ length: n }, (_, i) => ({ id: `w${i}`, kind: 'folder' as const, path: `/w/${i}`, branch: `b${i}`, hostId: 'local' }))
+  const fakeRun: Run = async (_cmd, args, options = {}) => {
+    const i = Number(options.cwd!.split('/').pop())
+    running++
+    most = Math.max(most, running)
+    try {
+      if (i === opts.hang) await new Promise(() => {})
+      const wait = opts.delayOf?.(i) ?? opts.delayMs
+      if (wait) await new Promise((r) => setTimeout(r, wait))
+      if (args[0] === 'rev-parse') return { code: 0, stdout: HEAD, stderr: '' }
+      const remote = opts.remote ? opts.remote(i) : `https://github.com/o/r${i}`
+      return remote === null ? { code: 2, stdout: '', stderr: 'no remote' } : { code: 0, stdout: remote, stderr: '' }
+    } finally {
+      running--
+    }
+  }
+  const hostCalls: string[] = []
+  const adapterFor = async (repo: { path: string }) => {
+    hostCalls.push(repo.path)
+    const number = Number(repo.path.slice('o/r'.length))
+    const r = { ...ref, path: repo.path, number: number + 1 }
+    return fakeAdapter({
+      pullRequestForBranch: async () => {
+        if (opts.failOf?.(number)) throw new Error('github.com answered 502')
+        return r
+      },
+      pullRequest: async () => ({ ref: r, title: `PR ${number}` }) as never
+    })
+  }
+  return { workspaces, fakeRun, adapterFor, hostCalls, most: () => most }
+}
+
+for (const n of [1, 40, 200]) {
+  test(`prs.list with ${n} workspaces: every one listed, at most ${LIST_LIMITS.LOOKUPS} at once, nothing unchecked`, async () => {
+    const f = manyWorkspaces(n)
+    const { deps } = fakeDeps(f.workspaces, { run: f.fakeRun })
+    const out = await createPulls(deps, f.adapterFor).list()
+    assert.equal(out.mine.length, n)
+    assert.equal(out.unchecked, undefined)
+    assert.ok(f.most() <= LIST_LIMITS.LOOKUPS, `ran ${f.most()} at once`)
+  })
+}
+
+test('prs.list makes no host call for a workspace with no remote, or one on a host Tandem does not know', async () => {
+  const f = manyWorkspaces(40, { remote: (i) => (i % 3 === 0 ? null : i % 3 === 1 ? `https://git.example.org/o/r${i}` : `https://github.com/o/r${i}`) })
+  const { deps } = fakeDeps(f.workspaces, { run: f.fakeRun })
+  const out = await createPulls(deps, f.adapterFor).list()
+  assert.equal(out.mine.length, 13)
+  assert.ok(f.hostCalls.every((p) => Number(p.slice(3)) % 3 === 2), 'only github.com remotes reach a host')
+})
+
+test('prs.list: a workspace that hangs is given up on; the rest are listed and the answer says one was not checked', async () => {
+  const f = manyWorkspaces(10, { hang: 3 })
+  const { deps } = fakeDeps(f.workspaces, { run: f.fakeRun })
+  const started = Date.now()
+  const out = await createPulls(deps, f.adapterFor, undefined, { LOOKUPS: 4, EACH_MS: 100, ALL_MS: 1_000 }).list()
+  assert.ok(Date.now() - started < 900)
+  assert.equal(out.mine.length, 9)
+  assert.equal(out.unchecked, 1)
+})
+
+test('prs.list answers by its deadline with what is ready, counts the rest, and puts the focused workspace first', async () => {
+  const f = manyWorkspaces(200, { delayMs: 20 })
+  const { deps } = fakeDeps(f.workspaces, { run: f.fakeRun })
+  const started = Date.now()
+  const out = await createPulls(deps, f.adapterFor, async () => 'w150', { LOOKUPS: 4, EACH_MS: 1_000, ALL_MS: 300 }).list()
+  assert.ok(Date.now() - started < 600, `took ${Date.now() - started} ms`)
+  assert.ok(out.unchecked! > 0 && out.mine.length + out.unchecked! === 200, `${out.mine.length} + ${out.unchecked}`)
+  assert.equal(out.mine[0]!.title, 'PR 150')
+})
+
+test('prs.list: each workspace ends in one state: listed + not checked + no pull request = total, and a late one is never listed', async () => {
+  // Every 10th takes longer than its limit but still finishes before the deadline; every 7th has no known remote.
+  const slow = (i: number) => i % 10 === 0
+  const noRemote = (i: number) => i % 7 === 0
+  const f = manyWorkspaces(200, { delayOf: (i) => (slow(i) ? 60 : 1), remote: (i) => (noRemote(i) ? null : `https://github.com/o/r${i}`) })
+  const { deps } = fakeDeps(f.workspaces, { run: f.fakeRun })
+  const out = await createPulls(deps, f.adapterFor, undefined, { LOOKUPS: 8, EACH_MS: 40, ALL_MS: 5_000 }).list()
+  const ids = Array.from({ length: 200 }, (_, i) => i)
+  const listed = out.mine.map((r) => r.ref.number - 1).sort((a, b) => a - b)
+  assert.deepEqual(listed, ids.filter((i) => !slow(i) && !noRemote(i)))
+  assert.equal(out.unchecked, ids.filter(slow).length)
+  const none = ids.filter((i) => !slow(i) && noRemote(i)).length
+  assert.equal(out.mine.length + out.unchecked! + none, 200)
+})
+
+test('prs.list: a host error counts as not checked, never as checked with nothing to show', async () => {
+  const f = manyWorkspaces(10, { failOf: (i) => i === 4 })
+  const { deps, logs } = fakeDeps(f.workspaces, { run: f.fakeRun })
+  const out = await createPulls(deps, f.adapterFor).list()
+  assert.equal(out.mine.length, 9)
+  assert.equal(out.unchecked, 1)
+  assert.match(logs.join('\n'), /not checked: error/)
+})
+
+test('prs.list: the focused workspace may use the whole deadline, the others only their own limit', async () => {
+  const f = manyWorkspaces(6, { delayOf: (i) => (i === 2 || i === 4 ? 120 : 1) })
+  const { deps } = fakeDeps(f.workspaces, { run: f.fakeRun })
+  const out = await createPulls(deps, f.adapterFor, async () => 'w2', { LOOKUPS: 4, EACH_MS: 100, ALL_MS: 1_000 }).list()
+  assert.equal(out.mine[0]!.title, 'PR 2', 'the focused one, slow but within the deadline, is listed first')
+  assert.ok(!out.mine.some((r) => r.title === 'PR 4'))
+  assert.equal(out.unchecked, 1)
 })
