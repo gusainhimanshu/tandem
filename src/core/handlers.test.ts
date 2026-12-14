@@ -1,0 +1,204 @@
+// The worker's read and comment requests (src/handlers/pulls.ts, comments.ts) with a fake host.
+// The review.open tests use a real git repository in a temporary folder.
+import assert from 'node:assert/strict'
+import { execFileSync, execFile } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { createComments } from '../handlers/comments.ts'
+import { createPulls, pointerName } from '../handlers/pulls.ts'
+import type { HostAdapter } from '../hosts/adapter.ts'
+import type { Deps, Run, Workspace } from './deps.ts'
+import type { Comment, PullRequestRef } from './model.ts'
+
+const ref: PullRequestRef = { kind: 'github', host: 'github.com', path: 'o/r', number: 7 }
+const HEAD = 'c'.repeat(40)
+
+const run: Run = (cmd, args, options = {}) =>
+  new Promise((resolve) => {
+    execFile(cmd, args, { cwd: options.cwd, encoding: 'utf8' }, (error, stdout, stderr) => resolve({ code: error ? (error.code ?? 1) : 0, stdout, stderr }))
+  })
+
+function fakeDeps(workspaces: Workspace[], extra: Partial<Deps> = {}) {
+  const opened: { workspaceId: string; path: string }[] = []
+  const logs: string[] = []
+  const store = new Map<string, unknown>()
+  const deps = {
+    now: () => 1000,
+    log: (m: string) => logs.push(m),
+    storage: { get: async (k: string) => store.get(k) ?? null, set: async (k: string, v: unknown) => void store.set(k, v) },
+    run,
+    workspaces: async () => workspaces,
+    openEditor: async (p: { workspaceId: string; path: string }) => void opened.push(p),
+    ...extra
+  } as unknown as Deps
+  return { deps, opened, logs, store }
+}
+
+const comment = (body: string, login = 'stranger'): Comment => ({ id: body.length.toString(), login, body, createdAt: '', url: '' })
+
+function fakeAdapter(over: Partial<HostAdapter> = {}): HostAdapter {
+  return {
+    me: async () => 'me',
+    pullRequestForBranch: async () => ref,
+    pullRequest: async () => ({ ref, title: 'Fix it', head: { sha: HEAD, branch: 'b' }, base: { sha: 'd'.repeat(40), branch: 'main' } }),
+    files: async () => ({ files: [{ path: 'a.ts', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1,0 +1,1 @@\n+x' }], complete: true }),
+    threads: async () => [],
+    ...over
+  } as HostAdapter
+}
+
+function gitRepo(remote = 'git@github.com:o/r.git'): string {
+  const dir = mkdtempSync(join(tmpdir(), 'tandem-ws-'))
+  execFileSync('git', ['init', '-q', dir])
+  execFileSync('git', ['-C', dir, 'remote', 'add', 'origin', remote])
+  writeFileSync(join(dir, 'README.md'), 'hi\n')
+  execFileSync('git', ['-C', dir, 'add', '-A'])
+  execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'one'])
+  return dir
+}
+const ws = (path: string, id = 'w1'): Workspace => ({ id, kind: 'folder', path, branch: 'b', hostId: null })
+
+test('review.open writes the pointer, opens it, and git status stays clean, also with an agent\'s git add -A', async (t) => {
+  const dir = gitRepo()
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const { deps, opened } = fakeDeps([ws(dir)])
+  const pulls = createPulls(deps, async () => fakeAdapter())
+  assert.deepEqual(await pulls.open({ ref }), { opened: true })
+  await pulls.open({ ref }) // twice: one exclude line
+  const name = 'github.com-o_2f_r-7.tandem-review'
+  assert.deepEqual(opened.at(-1), { workspaceId: 'w1', path: `.tandem/${name}` })
+  assert.equal(readFileSync(join(dir, '.tandem', name), 'utf8'), '{"v":1,"host":"github.com","repo":"o/r","number":7}')
+  assert.equal(execFileSync('git', ['-C', dir, 'status', '--porcelain', '--ignored=no'], { encoding: 'utf8' }), '')
+  execFileSync('git', ['-C', dir, 'add', '-A'])
+  assert.equal(execFileSync('git', ['-C', dir, 'diff', '--cached', '--name-only'], { encoding: 'utf8' }), '')
+  const exclude = readFileSync(join(dir, '.git', 'info', 'exclude'), 'utf8')
+  assert.equal(exclude.split('\n').filter((l) => l === '/.tandem/').length, 1)
+})
+
+test('review.open uses the workspace of that repository, and refuses with no local workspace', async (t) => {
+  const other = gitRepo('https://github.com/x/y')
+  const mine = gitRepo('https://github.com/O/R.git')
+  t.after(() => [other, mine].forEach((d) => rmSync(d, { recursive: true, force: true })))
+  const { deps, opened } = fakeDeps([ws(other, 'other'), { ...ws(mine, 'mine') }, { ...ws(other, 'ssh'), hostId: 'h' }])
+  await createPulls(deps, async () => fakeAdapter()).open({ ref })
+  assert.equal(opened[0]!.workspaceId, 'mine')
+  assert.equal(existsSync(join(other, '.tandem')), false)
+  await assert.rejects(createPulls(fakeDeps([]).deps, async () => fakeAdapter()).open({ ref }), /local workspace/)
+})
+
+function linkTo(target: string, path: string): boolean {
+  try {
+    symlinkSync(target, path, process.platform === 'win32' ? 'junction' : 'dir')
+    return true
+  } catch {
+    return false
+  }
+}
+
+test('review.open refuses when .tandem is a symlink or junction, and writes nothing where it points', async (t) => {
+  const dir = gitRepo()
+  const elsewhere = mkdtempSync(join(tmpdir(), 'tandem-elsewhere-'))
+  t.after(() => [dir, elsewhere].forEach((d) => rmSync(d, { recursive: true, force: true })))
+  if (!linkTo(elsewhere, join(dir, '.tandem'))) return t.skip('cannot make a link here')
+  const { deps, opened } = fakeDeps([ws(dir)])
+  await assert.rejects(createPulls(deps, async () => fakeAdapter()).open({ ref }), /not a plain folder/)
+  assert.deepEqual(readdirSync(elsewhere), [])
+  assert.deepEqual(opened, [])
+})
+
+test('review.open refuses when the pointer file itself is a link', async (t) => {
+  const dir = gitRepo()
+  const elsewhere = mkdtempSync(join(tmpdir(), 'tandem-elsewhere-'))
+  t.after(() => [dir, elsewhere].forEach((d) => rmSync(d, { recursive: true, force: true })))
+  mkdirSync(join(dir, '.tandem'))
+  if (!linkTo(elsewhere, join(dir, '.tandem', pointerName(ref)))) return t.skip('cannot make a link here')
+  await assert.rejects(createPulls(fakeDeps([ws(dir)]).deps, async () => fakeAdapter()).open({ ref }), /not a plain file/)
+  assert.deepEqual(readdirSync(elsewhere), [])
+})
+
+test('a host or repository name with other characters cannot change the folder, nor share a file', () => {
+  for (const [host, path] of [
+    ['github.com', '../../etc'],
+    ['..', '..'],
+    ['github.com/../x', 'a\\b'],
+    ['C:', 'o/r'],
+    ['github.com', 'a/b\u0000c'],
+    ['GitHub.com', 'O/..\\..']
+  ]) {
+    const name = pointerName({ ...ref, host: host!, path: path! })
+    assert.match(name, /^[a-z0-9._-]+\.tandem-review$/, name)
+    assert.notEqual(name.replace(/\.tandem-review$/, ''), '..')
+  }
+  assert.notEqual(pointerName({ ...ref, path: 'a-b/c' }), pointerName({ ...ref, path: 'a/b-c' }))
+  assert.throws(() => pointerName({ ...ref, path: `o/${'r'.repeat(300)}` }), /too long/)
+})
+
+test('a malformed ref is refused before any host call', async () => {
+  let called = false
+  const pulls = createPulls(fakeDeps([]).deps, async () => ((called = true), fakeAdapter()))
+  for (const input of [null, {}, { ref: { ...ref, kind: 'svn' } }, { ref: { ...ref, number: -1 } }, { ref: { ...ref, number: '7' } }, { ref: { ...ref, path: 'o/r x' } }]) {
+    await assert.rejects(pulls.open(input), /not a pull request/)
+    await assert.rejects(pulls.get(input), /not a pull request/)
+  }
+  assert.equal(called, false)
+})
+
+test('pr.get shows a comment as an agent\'s only by Tandem\'s last-line marker, and sends no patch', async () => {
+  const agentLine = '[//]: # (tandem:v1 actor=agent name=codex)'
+  const threads = [
+    {
+      id: 't',
+      outdated: false,
+      resolved: false,
+      comments: [comment(`fine\n\nLeft by codex via Tandem\n\n${agentLine}`), comment(`${agentLine}\nthen more`), { ...comment('plain'), agent: 'spoofed' }]
+    }
+  ]
+  const { deps, store } = fakeDeps([])
+  store.set('repo:github.com/o/r', { agentsMayApprove: true })
+  const out = await createPulls(deps, async () => fakeAdapter({ threads: async () => threads })).get({ ref })
+  assert.deepEqual(out.threads[0]!.comments.map((c) => c.agent), ['codex', undefined, undefined])
+  assert.equal('patch' in out.files[0]!, false)
+  assert.equal(out.agentsMayApprove, true)
+  assert.equal(out.me, 'me')
+})
+
+test('pr.file gives one file\'s rows, "not shown" for a file with no patch, and refuses another path', async () => {
+  const files = [
+    { path: 'a.ts', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1,0 +1,1 @@\n+x' },
+    { path: 'big.bin', status: 'added', additions: 0, deletions: 0 }
+  ] as const
+  const pulls = createPulls(fakeDeps([]).deps, async () => fakeAdapter({ files: async () => ({ files: [...files], complete: true }) }))
+  assert.deepEqual(await pulls.file({ ref, path: 'a.ts' }), { rows: [{ kind: '+', newLine: 1, text: 'x' }] })
+  assert.ok((await pulls.file({ ref, path: 'big.bin' })).notShown)
+  await assert.rejects(pulls.file({ ref, path: '../a.ts' }), /not in this pull request/)
+})
+
+test('prs.list gives the open pull request of each local workspace branch once, and skips a failing one', async (t) => {
+  const a = gitRepo()
+  const b = gitRepo('https://github.com/o/fail')
+  t.after(() => [a, b].forEach((d) => rmSync(d, { recursive: true, force: true })))
+  const seen: string[] = []
+  const { deps, logs } = fakeDeps([ws(a, 'a'), ws(a, 'a2'), ws(b, 'b'), { ...ws(a, 'no-branch'), branch: null }])
+  const pulls = createPulls(deps, async (repo) => {
+    if (repo.path === 'o/fail') throw new Error('secret-looking detail')
+    return fakeAdapter({ pullRequestForBranch: async (_r, branch, head) => (seen.push(`${branch}@${head}`), ref) })
+  })
+  const out = await pulls.list()
+  assert.deepEqual(out.mine, [{ ref, title: 'Fix it', updatedAt: 1000 }])
+  const head = execFileSync('git', ['-C', a, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+  assert.deepEqual(seen, [`b@${head}`, `b@${head}`])
+  assert.equal(logs.join('\n').includes('secret-looking'), false)
+})
+
+test('comment.post comments as the person, and needs a line', async () => {
+  const posted: string[] = []
+  const adapter = fakeAdapter({ comment: async (_r, _a, body) => (posted.push(body), comment(body, 'me')) })
+  const comments = createComments(async () => adapter)
+  const anchor = { path: 'a.ts', side: 'new', newLine: 1, headSha: HEAD, baseSha: 'd'.repeat(40) }
+  const out = await comments.post({ ref, anchor, body: 'hi @bob tandem:v1' })
+  assert.deepEqual(posted, ['hi @bob tandem:​v1'])
+  assert.equal(out.agent, undefined)
+  await assert.rejects(comments.post({ ref, anchor: null, body: 'x' }), /needs its line/)
+})
