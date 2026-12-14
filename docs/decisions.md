@@ -11,3 +11,5 @@ One dated line per decision, newest last.
 - 2026-12-14 The per-repository "agents may approve" switch lives in Tandem's own panel and storage, because Orca Settings has no per-repository scope. Accepted by the Senior Manager; brief line 5 updated.
 - 2026-12-14 The review screen is a full main-area tab (custom editor), because sidebar components have no line click; the sidebar lists the PRs. Accepted by the Senior Manager; brief line 2 updated.
 - 2026-12-14 Tokens are kept in the plugin's encrypted secrets file, whose key is in the OS keychain. Where glab is not installed, GitLab uses the token path. Accepted by the Senior Manager; brief line 7 updated.
+- 2026-12-14 Nothing is committed straight to main, docs included: every change goes through a pull request with a fresh reviewer, and the Senior Manager (Home chat) merges it.
+- 2026-12-14 Docs-only pull requests may merge without checks until CI exists; CI is the first build task, so every code pull request has checks.
