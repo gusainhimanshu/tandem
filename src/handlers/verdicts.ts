@@ -4,7 +4,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { createActions, refused } from '../core/actions.ts'
 import type { Deps } from '../core/deps.ts'
 import type { PullRequestRef, Repo } from '../core/model.ts'
-import { giveAllowance, setSwitch } from '../core/policy.ts'
+import { giveAllowance, repoKey, setSwitch } from '../core/policy.ts'
 import { repoFromRemote } from '../core/repos.ts'
 import type { HostAdapter } from '../hosts/adapter.ts'
 import { authFor } from '../hosts/auth.ts'
@@ -26,14 +26,13 @@ export function createVerdicts(deps: Deps, adapterFor: (repo: Repo) => Promise<H
   const headOf = (input: unknown) => (input as { headSha?: unknown }).headSha as string // actions refuse a missing or moved head
 
   // A repository Tandem lists: the origin of a local workspace (prs.list's rows come from these), as written there.
-  async function known(repo: unknown): Promise<Repo> {
-    const want = checkRef({ ref: { ...(repo as object), number: 1 } })
+  async function known(want: Repo): Promise<Repo> {
     const added = await deps.storage.get('hosts')
     const gitlabHosts = (Array.isArray(added) ? added : []).flatMap((h: any) => (typeof h?.host === 'string' ? [h.host] : []))
     for (const ws of (await deps.workspaces()).filter((w) => w.hostId === null || w.hostId === 'local')) {
       const remote = await deps.run('git', ['remote', 'get-url', 'origin'], { cwd: ws.path, timeoutMs: 10_000 })
       const r = remote.code === 0 ? repoFromRemote(remote.stdout.trim(), gitlabHosts) : null
-      if (r && r.kind === want.kind && r.host === want.host && r.path.toLowerCase() === want.path.toLowerCase()) return r
+      if (r && r.kind === want.kind && repoKey(r) === repoKey(want)) return r
     }
     throw refused('not a repository Tandem lists')
   }
@@ -54,7 +53,9 @@ export function createVerdicts(deps: Deps, adapterFor: (repo: Repo) => Promise<H
     async setAgentsMayApprove(input: unknown): Promise<{ ok: true }> {
       const { repo, value } = (input ?? {}) as { repo?: unknown; value?: unknown }
       if (typeof value !== 'boolean') throw refused('the switch is true or false')
-      await setSwitch(deps, await known(repo), value)
+      const { number: _, ...asked } = checkRef({ ref: { ...(repo as object), number: 1 } })
+      // Off only narrows, so it is always allowed: a switch left on must stay reversible after its workspace is gone.
+      await setSwitch(deps, value ? await known(asked) : asked, value)
       return { ok: true }
     },
 

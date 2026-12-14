@@ -6,7 +6,7 @@ import { parsePatch } from './diff.ts'
 import { agentBody, personBody, readMarker, type AgentText } from './marker.ts'
 import type { Actor, Anchor, Comment, PullRequestRef, Repo } from './model.ts'
 import type { Deps } from './deps.ts'
-import { takeAgentPermission } from './policy.ts'
+import { repoKey, takeAgentPermission } from './policy.ts'
 
 const MAX_BODY = 65_536 // GitHub's limit, on the body as sent (UTF-16 units, never fewer than GitHub's characters)
 
@@ -15,7 +15,7 @@ export const refused = (why: string) => new HostError(`refused: ${why}`)
 // Verdicts run one at a time per pull request, across every caller: two approvals cannot share an allowance.
 const queue = new Map<string, Promise<unknown>>()
 function oneAtATime<T>(ref: PullRequestRef, work: () => Promise<T>): Promise<T> {
-  const key = `${ref.host}/${ref.path.toLowerCase()}#${ref.number}`
+  const key = `${repoKey(ref)}#${ref.number}`
   const run = (queue.get(key) ?? Promise.resolve()).catch(() => {}).then(work)
   queue.set(key, run)
   run.finally(() => queue.get(key) === run && queue.delete(key)).catch(() => {})

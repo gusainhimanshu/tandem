@@ -31,7 +31,7 @@ function setup(opts: { reviews?: (r: Request) => { status: number; body: unknown
   const transport: Transport = async (r) => {
     const ok = (body: unknown, status = 200) => ({ status, headers: {}, body: JSON.stringify(body) })
     if (r.method === 'GET' && r.path === '/user') return ok({ login: 'me' })
-    if (r.method === 'GET' && r.path === '/repos/o/r/pulls/7')
+    if (r.method === 'GET' && r.path.toLowerCase() === '/repos/o/r/pulls/7') // GitHub's paths are case-insensitive
       return ok({ number: 7, state: 'open', user: { login: 'author' }, head: { sha: state.head, ref: 'b', repo: state.headRepo }, base: { sha: 'b'.repeat(40), ref: 'main', repo: { id: 1 } } })
     if (r.method === 'POST' && r.path === '/graphql') return ok({ data: { repository: { pullRequest: { latestOpinionatedReviews: { nodes: [] } } } } })
     if (r.method === 'POST' && r.path === '/repos/o/r/pulls/7/reviews') {
@@ -196,7 +196,7 @@ test('repo.setAgentsMayApprove accepts only a repository Tandem knows', async ()
   await assert.rejects(s.verdicts.setAgentsMayApprove({ repo: { kind: 'github', host: 'github.com', path: 'o/r' }, value: 'yes' }), /true or false/)
   assert.deepEqual(s.writes, [])
   await s.verdicts.setAgentsMayApprove({ repo: { kind: 'github', host: 'github.com', path: 'O/R' }, value: true }) // stored under the listed name
-  assert.deepEqual(s.store.get('repo:github.com/o/r'), { agentsMayApprove: true })
+  assert.deepEqual(s.store.get('repo:github.com/o/r'), { agentsMayApprove: true, repo: { kind: 'github', host: 'github.com', path: 'o/r' } })
 })
 
 test('person-only doors: no agent tool reaches verdict.post, approval.allowOnce or repo.setAgentsMayApprove, nor writes a repo: or allowance: key', async () => {
@@ -235,4 +235,63 @@ test('prs.list gives one repos entry per distinct repository among the rows, wit
   const adapter = { pullRequestForBranch: async () => ref, pullRequest: async () => ({ ref, title: 't' }) } as unknown as HostAdapter
   const pulls = createPulls({ ...s.deps, workspaces: async () => two }, async () => adapter)
   assert.deepEqual((await pulls.list()).repos, [{ repo: { kind: 'github', host: 'github.com', path: 'o/r' }, agentsMayApprove: true }])
+})
+
+test('a switch left on for a repository no workspace points at any more is still listed and can be turned off', async () => {
+  const s = setup()
+  await s.verdicts.setAgentsMayApprove({ repo: { kind: 'github', host: 'github.com', path: 'o/r' }, value: true })
+  const pulls = createPulls({ ...s.deps, workspaces: async () => [] }, async () => ({}) as HostAdapter)
+  assert.deepEqual((await pulls.list()).repos, [{ repo: { kind: 'github', host: 'github.com', path: 'o/r' }, agentsMayApprove: true }])
+  const gone = createVerdicts({ ...s.deps, workspaces: async () => [] }, async () => ({}) as HostAdapter)
+  await gone.setAgentsMayApprove({ repo: { kind: 'github', host: 'github.com', path: 'o/r' }, value: false })
+  assert.deepEqual((await pulls.list()).repos, [])
+  refused(await s.agentApprove({ url: URL7, headSha: H1 }), /Only people approve here/)
+  await assert.rejects(gone.setAgentsMayApprove({ repo: { kind: 'github', host: 'github.com', path: 'o/r' }, value: true }), /not a repository Tandem lists/)
+})
+
+test("pr.get gives allowanceUntil only for a live allowance at the pull request's head", async () => {
+  const s = setup()
+  const adapter = { pullRequest: async () => ({ ref, head: { sha: s.state.head } }), files: async () => ({ files: [], complete: true }), threads: async () => ({ threads: [], more: 0 }), me: async () => 'me' } as unknown as HostAdapter
+  const pulls = createPulls(s.deps, async () => adapter)
+  assert.equal((await pulls.get({ ref })).allowanceUntil, undefined)
+  const { until } = await s.verdicts.allowOnce({ ref, headSha: H1 })
+  assert.equal((await pulls.get({ ref })).allowanceUntil, until)
+  s.state.head = H2
+  assert.equal((await pulls.get({ ref })).allowanceUntil, undefined)
+  s.state.head = H1
+  s.state.clock = until
+  assert.equal((await pulls.get({ ref })).allowanceUntil, undefined)
+})
+
+test("the switch and the allowance hold whatever the path's case: a remote cloned as O/R, an agent reading o/r", async () => {
+  const s = setup()
+  const upper = { ...s.deps, run: async () => ({ code: 0, stdout: 'git@github.com:O/R.git\n', stderr: '' }) } as unknown as Deps
+  const person = createVerdicts(upper, async () => ({}) as HostAdapter) // the switch makes no host call
+  await person.setAgentsMayApprove({ repo: { kind: 'github', host: 'github.com', path: 'O/R' }, value: true })
+  assert.equal((await s.agentApprove({ url: URL7, headSha: H1 })).isError, undefined, 'the switch')
+  await person.setAgentsMayApprove({ repo: { kind: 'github', host: 'github.com', path: 'O/R' }, value: false })
+  await s.verdicts.allowOnce({ ref: { ...ref, path: 'O/R' }, headSha: H1 })
+  assert.equal((await s.agentApprove({ url: URL7, headSha: H1 })).isError, undefined, 'the allowance')
+  assert.equal(s.approved().length, 2)
+})
+
+test('a review terminal holding an allowance is refused, and the allowance stays', async () => {
+  const s = setup()
+  await s.verdicts.allowOnce({ ref, headSha: H1 })
+  s.store.set('reviewTerminals', { term_review: { pr: 'github.com/o/r#7', runId: 'r1' } })
+  refused(await s.agentApprove({ url: URL7, headSha: H1 }, 'term_review'), /review terminal/)
+  assert.equal(s.store.has('allowance:github.com/o/r#7'), true)
+  assert.equal(s.reviews.length, 0)
+})
+
+test('switch on, a fork and an allowance: the allowance decides and is used up; the switch alone does not', async () => {
+  const s = setup()
+  s.state.headRepo = { id: 2 }
+  await s.verdicts.setAgentsMayApprove({ repo: { kind: 'github', host: 'github.com', path: 'o/r' }, value: true })
+  await s.verdicts.allowOnce({ ref, headSha: H1 })
+  assert.equal((await s.agentApprove({ url: URL7, headSha: H1 })).isError, undefined)
+  assert.match((s.approved()[0]!.body as any).body, /one-off allowance/)
+  assert.equal(s.store.has('allowance:github.com/o/r#7'), false)
+  refused(await s.agentApprove({ url: URL7, headSha: H1 }), /Only people approve here/)
+  assert.equal(s.approved().length, 1)
 })

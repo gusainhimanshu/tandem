@@ -27,7 +27,7 @@ function fakeDeps(workspaces: Workspace[], extra: Partial<Deps> = {}) {
   const deps = {
     now: () => 1000,
     log: (m: string) => logs.push(m),
-    storage: { get: async (k: string) => store.get(k) ?? null, set: async (k: string, v: unknown) => void store.set(k, v) },
+    storage: { get: async (k: string) => store.get(k) ?? null, set: async (k: string, v: unknown) => void store.set(k, v), keys: async () => [...store.keys()] },
     run,
     workspaces: async () => workspaces,
     openEditor: async (p: { workspaceId: string; path: string }) => void opened.push(p),

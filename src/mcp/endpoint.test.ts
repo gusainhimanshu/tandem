@@ -347,7 +347,7 @@ function fakeWorker(store = new Map<string, unknown>()) {
   const orca = { panels: { handle: (name: string, h: any) => void (handlers[name] = h) }, host: { call: async () => ({}) } } as any
   const d = {
     now: () => 0, log() {}, post() {}, setStatus: async (p: any) => void statuses.push(p), workspaces: async () => [],
-    storage: { get: async (k: string) => store.get(k) ?? null, set: async (k: string, v: unknown) => void store.set(k, v), delete: async (k: string) => void store.delete(k) }
+    storage: { get: async (k: string) => store.get(k) ?? null, set: async (k: string, v: unknown) => void store.set(k, v), delete: async (k: string) => void store.delete(k), keys: async () => [...store.keys()] }
   } as unknown as Deps
   return { orca, d, handlers, statuses, store }
 }
