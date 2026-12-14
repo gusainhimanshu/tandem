@@ -122,7 +122,10 @@ interface HostAdapter {
   awaitingMyReview(repos: Repo[]): Promise<PullRequestRef[]>  // GitHub and GitLab: one call for every repository; `repos` is used by Bitbucket only
   pullRequest(ref: PullRequestRef): Promise<PullRequest>
   files(ref: PullRequestRef): Promise<{ files: ChangedFile[]; complete: boolean }>
-  threads(ref: PullRequestRef): Promise<Thread[]>              // line threads and pull-request-level comments, all pages
+  threads(ref: PullRequestRef): Promise<{ threads: Thread[]; more: number | null }>
+    // line threads and pull-request-level comments, read within a bound the adapter sets, since pr.get must answer in 30 s
+    // (GitHub: 8 pages). more: 0 = all read; n = exactly n comments not read; null = more exist, count unknown.
+    // An adapter that cannot count what it did not read without more requests returns null and spends none.
   comment(ref: PullRequestRef, anchor: Anchor | null, body: string): Promise<Comment>
   editComment(ref: PullRequestRef, id: string, body: string): Promise<void>
   approve(ref: PullRequestRef, headSha: string, note?: string): Promise<void>      // called only by actions.approve, right after it re-read the head
@@ -409,7 +412,7 @@ Requests between screens and worker. Task 1 declares each one, with these types,
                    // Row = { ref; title; updatedAt; review?: { state: 'queued' | 'running' | 'done' | 'failed'; risks?: number; why?: string } }
 'tools.resume':    () => { ok: true }                                  // after the tripwire
 'review.open':     (i: { ref: PullRequestRef }) => { opened: true }
-'pr.get':          (i: { ref: PullRequestRef }) => { pr: PullRequest; files: ChangedFile[]; complete: boolean; threads: Thread[]; me: string
+'pr.get':          (i: { ref: PullRequestRef }) => { pr: PullRequest; files: ChangedFile[]; complete: boolean; threads: Thread[]; moreComments: number | null; me: string
                      summary?: Summary; review?: Row['review']; agentsMayApprove: boolean; allowanceUntil?: number }
 'pr.file':         (i: { ref: PullRequestRef; path: string }) => { rows: { kind: '+' | '-' | ' '; oldLine?: number; newLine?: number; text: string }[]; notShown?: string }
 'comment.post':    (i: { ref: PullRequestRef; anchor: Anchor; body: string }) => Comment

@@ -22,6 +22,7 @@ declare module 'orca' {
         files: ChangedFile[]
         complete: boolean
         threads: Thread[]
+        moreComments: number | null // comments not read: 0 none; n exactly n; null some, count unknown. The tab links to pr.url
         me: string
         summary?: Summary
         review?: ReviewState
@@ -110,7 +111,7 @@ export function createPulls(deps: Deps, adapterFor: (repo: Repo) => Promise<Host
     async get(input: unknown) {
       const ref = checkRef(input)
       const adapter = await adapterFor(ref)
-      const [pr, { files, complete }, threads, me, switchValue] = await Promise.all([
+      const [pr, { files, complete }, { threads, more }, me, switchValue] = await Promise.all([
         adapter.pullRequest(ref),
         adapter.files(ref),
         adapter.threads(ref),
@@ -128,6 +129,7 @@ export function createPulls(deps: Deps, adapterFor: (repo: Repo) => Promise<Host
         files: files.map(({ patch: _, ...f }) => f), // diffs come one file at a time (pr.file): answers stay under 1 MiB
         complete,
         threads,
+        moreComments: more,
         me,
         agentsMayApprove: (switchValue as { agentsMayApprove?: unknown } | null)?.agentsMayApprove === true
       }

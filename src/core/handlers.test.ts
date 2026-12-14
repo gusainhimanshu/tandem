@@ -44,7 +44,7 @@ function fakeAdapter(over: Partial<HostAdapter> = {}): HostAdapter {
     pullRequestForBranch: async () => ref,
     pullRequest: async () => ({ ref, title: 'Fix it', head: { sha: HEAD, branch: 'b' }, base: { sha: 'd'.repeat(40), branch: 'main' } }),
     files: async () => ({ files: [{ path: 'a.ts', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1,0 +1,1 @@\n+x' }], complete: true }),
-    threads: async () => [],
+    threads: async () => ({ threads: [], more: 0 }),
     ...over
   } as HostAdapter
 }
@@ -77,18 +77,28 @@ test('review.open writes the pointer, opens it, and git status stays clean, also
   assert.equal(exclude.split('\n').filter((l) => l === '/.tandem/').length, 1)
 })
 
-test('review.open uses a local worktree of that repository, and writes nowhere else', async (t) => {
+test('review.open writes only into the worktree of the repository it was asked about', async (t) => {
   const other = gitRepo('https://github.com/x/y')
   const mine = gitRepo('https://github.com/O/R.git')
-  t.after(() => [other, mine].forEach((d) => rmSync(d, { recursive: true, force: true })))
-  // Orca names a local worktree's host 'local' and a project-group folder's null.
-  const { deps, opened } = fakeDeps([ws(other, 'other'), { ...ws(mine, 'ssh'), hostId: 'ssh:box' }, { ...ws(mine, 'mine'), kind: 'worktree', hostId: 'local' }])
+  const folder = mkdtempSync(join(tmpdir(), 'tandem-folder-')) // a project-group folder: no git, no remote
+  t.after(() => [other, mine, folder].forEach((d) => rmSync(d, { recursive: true, force: true })))
+  const excludeOf = (dir: string) => readFileSync(join(dir, '.git', 'info', 'exclude'), 'utf8')
+  const before = excludeOf(other)
+  const untouched = () => {
+    assert.equal(existsSync(join(other, '.tandem')), false)
+    assert.equal(excludeOf(other), before)
+    assert.deepEqual(readdirSync(folder), [])
+  }
+  // As a live workspace.list sends them: a local worktree is hostId 'local', a project-group folder null.
+  const rows = [{ ...ws(folder, 'folder'), hostId: null }, { ...ws(other, 'other'), kind: 'worktree', hostId: 'local' }] as Workspace[]
+  const { deps, opened } = fakeDeps([...rows, { ...ws(mine, 'ssh'), hostId: 'ssh:box' }, { ...ws(mine, 'mine'), kind: 'worktree', hostId: 'local' }])
   await createPulls(deps, async () => fakeAdapter()).open({ ref })
-  assert.equal(opened[0]!.workspaceId, 'mine')
-  assert.equal(existsSync(join(other, '.tandem')), false)
-  // No workspace of this repository: refused, and the other folder is left alone.
-  await assert.rejects(createPulls(fakeDeps([ws(other)]).deps, async () => fakeAdapter()).open({ ref }), /as a local project first/)
-  assert.equal(existsSync(join(other, '.tandem')), false)
+  assert.deepEqual(opened.map((o) => o.workspaceId), ['mine'])
+  assert.ok(existsSync(join(mine, '.tandem', pointerName(ref))))
+  untouched()
+  // No local worktree of this repository (only one on another machine): refused, and nothing is written anywhere.
+  await assert.rejects(createPulls(fakeDeps([...rows, { ...ws(mine, 'ssh'), hostId: 'ssh:box' }]).deps, async () => fakeAdapter()).open({ ref }), /as a local project first/)
+  untouched()
 })
 
 function linkTo(target: string, path: string): boolean {
@@ -160,11 +170,12 @@ test('pr.get shows a comment as an agent\'s only by Tandem\'s last-line marker, 
   ]
   const { deps, store } = fakeDeps([])
   store.set('repo:github.com/o/r', { agentsMayApprove: true })
-  const out = await createPulls(deps, async () => fakeAdapter({ threads: async () => threads })).get({ ref })
+  const out = await createPulls(deps, async () => fakeAdapter({ threads: async () => ({ threads, more: 3 }) })).get({ ref })
   assert.deepEqual(out.threads[0]!.comments.map((c) => c.agent), ['codex', undefined, undefined])
   assert.equal('patch' in out.files[0]!, false)
   assert.equal(out.agentsMayApprove, true)
   assert.equal(out.me, 'me')
+  assert.equal(out.moreComments, 3)
 })
 
 test('pr.file gives one file\'s rows, "not shown" for a file with no patch, and refuses another path', async () => {

@@ -56,7 +56,8 @@ function fakeDeps(o: Options = {}) {
       return headers.Authorization === `Bearer ${TOKEN}` ? new Response('{"login":"token-fixture"}') : new Response('{"message":"Bad credentials"}', { status: 401 })
     }) as typeof fetch,
     workspaces: async () => [
-      ...Object.keys(o.remotes ?? {}).map((path) => ({ id: path, kind: 'worktree' as const, path, branch: 'main', hostId: null })),
+      // As a live workspace.list sends them: a local worktree is hostId 'local', a project-group folder null.
+      ...Object.keys(o.remotes ?? {}).map((path) => ({ id: path, kind: 'worktree' as const, path, branch: 'main', hostId: path === '/w/folder' ? null : 'local' })),
       { id: 'remote-machine', kind: 'worktree' as const, path: '/srv/x', branch: 'main', hostId: 'ssh-box' }
     ],
     terminals: async () => [],
@@ -208,12 +209,12 @@ test('no handler returns a token, and nothing logs one or puts one in an argumen
 })
 
 test('needed: a host an open workspace\'s remote points at, or one the user added; every built-in host is still listed', async () => {
-  const f = fakeDeps({ remotes: { '/w/one': 'git@github.com:fixture-owner/fixture-repo.git', '/w/two': 'ssh://git@git.fixture.test:2222/g/p', '/w/three': 'not a remote' } })
+  const f = fakeDeps({ remotes: { '/w/one': 'git@github.com:fixture-owner/fixture-repo.git', '/w/two': 'ssh://git@git.fixture.test:2222/g/p', '/w/three': 'not a remote', '/w/folder': 'https://bitbucket.org/w/r' } })
   const auth = createAuth(f.deps)
   await auth.addHost({ webUrl: 'https://git.fixture.test:8443' })
   await auth.addHost({ webUrl: 'https://unused.fixture.test' })
   const needed = Object.fromEntries((await auth.status()).map((r) => [r.host, r.needed]))
-  assert.deepEqual(needed, { 'github.com': true, 'gitlab.com': false, 'bitbucket.org': false, 'git.fixture.test:8443': true, 'unused.fixture.test': true })
+  assert.deepEqual(needed, { 'github.com': true, 'gitlab.com': false, 'bitbucket.org': true, 'git.fixture.test:8443': true, 'unused.fixture.test': true })
   assert.ok(!f.runs.some((r) => r.cmd === 'git' && r.args.includes('/srv/x'))) // not run for a workspace on another machine
 })
 
