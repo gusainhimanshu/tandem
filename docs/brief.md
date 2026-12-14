@@ -19,7 +19,7 @@
 4. **Who left it:** each comment shows whether a person or an agent wrote it.
 5. **Approvals:** only people approve, unless the user allows agents to, with a per-repository switch in Tandem's own panel (off by default) or a one-off "let the agent approve this PR" button.
 6. **Automatic AI review:**
-   - right away when Claude Code in an Orca terminal pushes code or opens a PR; for other Orca agents, when the agent finishes
+   - right away when an agent in an Orca terminal (Claude Code or Codex, tested) pushes code or opens a PR; for other agents, when the agent finishes
    - an hourly check while Orca is open, for PRs opened outside Orca where you're a reviewer
    - on request, with a button or an agent command
    - it runs on the review agent chosen in Tandem's settings (Claude Code by default)
@@ -32,4 +32,4 @@
 - Use outside Orca (a web app)
 - Paid features or hosting
 
-_Changed 14 Dec 2026 to match what an Orca plugin can do (lines 2, 5, 6 and 7); see docs/decisions.md and docs/platform.md._
+_Changed 14 Dec 2026 to match what an Orca plugin can do (lines 2, 5, 6 and 7); see docs/decisions.md and docs/platform.md. Line 6 changed again the same day: the re-probe showed instant review also covers Codex._

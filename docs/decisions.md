@@ -11,5 +11,12 @@ One dated line per decision, newest last.
 - 2026-12-14 The per-repository "agents may approve" switch lives in Tandem's own panel and storage, because Orca Settings has no per-repository scope. Accepted by the Senior Manager; brief line 5 updated.
 - 2026-12-14 The review screen is a full main-area tab (custom editor), because sidebar components have no line click; the sidebar lists the PRs. Accepted by the Senior Manager; brief line 2 updated.
 - 2026-12-14 Tokens are kept in the plugin's encrypted secrets file, whose key is in the OS keychain. Where glab is not installed, GitLab uses the token path. Accepted by the Senior Manager; brief line 7 updated.
-- 2026-12-14 Nothing is committed straight to main, docs included: every change goes through a pull request with a fresh reviewer, and the Senior Manager (Home chat) merges it.
+- 2026-12-14 Nothing is committed straight to main, docs included, and the Senior Manager (Home chat) merges every pull request.
 - 2026-12-14 Docs-only pull requests may merge without checks until CI exists; CI is the first build task, so every code pull request has checks.
+- 2026-12-14 Instant review on push or new PR covers Claude Code and Codex in an Orca terminal: the re-probe showed Codex fires the same tool hooks. For other agents Tandem checks when the agent finishes. This replaces the earlier "only for Claude Code" line; brief line 6 updated.
+- 2026-12-14 The eight "Differs from the brief" lines in docs/architecture.md are accepted: (1) the hourly check is limited to repositories in Orca (narrowed in review to Bitbucket only); (2) an agent's comment is posted from the person's account and marked by a line in its text; (3) a host may refuse approval of a pull request opened from your own account; (4) "only people approve" covers Tandem's own buttons and tools, not gh, glab or the host API; (5) no token storage on Linux without a keychain; (6) no linked issue on Bitbucket Cloud; (7) a small review file under .tandem/ in the repository folder, hidden from git; (8) no tools or automatic review for agents in chat sessions or on SSH or WSL hosts.
+- 2026-12-14 The hourly check starts at most 3 automatic reviews; the rest wait for the next check. Reviews after a push are not limited.
+- 2026-12-14 Tandem has one "Automatic review" setting, on by default, that turns automatic reviews off.
+- 2026-12-14 The one-off "let the agent approve this PR" lasts until it is used, until the head changes, or 1 hour at most.
+- 2026-12-14 A finished review leaves its agent terminal open; Tandem does not ask for the permission to close terminals.
+- 2026-12-14 The CEO chose look 2, Risk first (docs/looks/README.md). Every screen is built to it from the start; there is no plain-skeleton stage.
