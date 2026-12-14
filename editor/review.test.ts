@@ -1,5 +1,7 @@
-// The review tab against mocked worker answers, on a small fake DOM: it has no HTML parser at all,
-// so any attempt to write markup (innerHTML and friends) throws, and every node the tab makes is visible.
+// The review tab against mocked worker answers, on a small fake DOM where every node the tab makes is visible.
+// Its innerHTML and friends parse tags and attributes as a browser would, so if the tab ever wrote host text as
+// markup, the hostile <img onerror>, <svg onload> and <script> would become elements here and unsafe() would
+// list them. Nothing can run in this DOM, so the proof is structural, not "a script did not run".
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
@@ -90,14 +92,20 @@ class FEl extends FNode {
   focus() {
     this.doc.activeElement = this
   }
-  set innerHTML(_: string) {
-    throw new Error('innerHTML used')
+  // A tiny tag parser: enough to turn markup into the elements and attributes a browser would make.
+  set innerHTML(html: string) {
+    this.replaceChildren()
+    this.insertAdjacentHTML('beforeend', html)
   }
-  set outerHTML(_: string) {
-    throw new Error('outerHTML used')
-  }
-  insertAdjacentHTML() {
-    throw new Error('insertAdjacentHTML used')
+  insertAdjacentHTML(_where: string, html: string) {
+    for (const part of html.split(/(<[^>]*>)/)) {
+      const tag = /^<([a-z][\w-]*)([^>]*)>$/i.exec(part)
+      if (tag) {
+        const el = this.doc.createElement(tag[1].toLowerCase())
+        for (const a of tag[2].matchAll(/([^\s=/]+)(?:=("[^"]*"|'[^']*'|[^\s>]+))?/g)) el.setAttribute(a[1].toLowerCase(), (a[2] ?? '').replace(/^["']|["']$/g, ''))
+        this.appendChild(el)
+      } else if (part && !part.startsWith('<')) this.appendChild(this.doc.createTextNode(part))
+    }
   }
 }
 class FDoc {
@@ -123,6 +131,22 @@ const button = (n: FNode, text: string | RegExp) => {
   return b
 }
 const tick = () => new Promise((r) => setTimeout(r, 0))
+const settle = async () => {
+  for (let i = 0; i < 20; i++) await tick()
+}
+
+// What would let host text act: an element outside the tab's own set, an svg that is not one of our icons,
+// or an attribute that runs script, loads or links. Empty means safe.
+const ALLOWED = new Set(['div', 'section', 'header', 'h1', 'h2', 'h3', 'p', 'span', 'b', 'button', 'details', 'summary', 'nav', 'ul', 'li', 'article', 'table', 'tbody', 'tr', 'td', 'svg', 'path', 'form', 'label', 'textarea'])
+function unsafe(root: FNode): string[] {
+  const out: string[] = []
+  for (const e of els(root)) {
+    if (!ALLOWED.has(e.tagName)) out.push(`<${e.tagName}>`)
+    if (e.tagName === 'svg' && e.getAttribute('class') !== 'ico') out.push('an svg that is not an icon')
+    for (const k of e.attrs.keys()) if (/^on|^href$|^src$|^style$|^srcdoc$/i.test(k)) out.push(`${k}= on <${e.tagName}>`)
+  }
+  return out
+}
 
 // Made-up data only.
 const ref = { kind: 'github' as const, host: 'github.com', path: 'acme-kitchen/kettle', number: 214 }
@@ -177,17 +201,23 @@ async function open(answers: Answers = {}, opts: { pointer?: string } = {}) {
     now: () => Date.parse('2026-12-14T12:00:00Z'),
   }
   await start(env)
-  return { doc, root, calls, opened }
+  return { doc, root, calls, opened, env }
 }
 
 const HOSTILE = '<img src=x onerror="globalThis.pwned=1"><svg onload="globalThis.pwned=2"></svg><script>globalThis.pwned=3</script>[click](javascript:globalThis.pwned=4)'
 
-test('host text in title, body, path, diff line, logins and comments stays text: nothing runs, no markup, no links', async () => {
+test('host text stays text everywhere it reaches the page: no markup, no script attributes, no links', async () => {
   const path = `src/${HOSTILE}.ts`
+  const files = [
+    { ...file, path },
+    { ...file, path: `failed/${HOSTILE}` },
+    { ...file, path: `binary/${HOSTILE}` },
+  ]
+  let posts = 0
   const t = await open({
     'pr.get': {
       pr: pr({ title: HOSTILE, body: HOSTILE, author: HOSTILE, url: 'javascript:globalThis.pwned=5', head: { sha: 'h'.repeat(40), branch: HOSTILE } }),
-      files: [{ ...file, path }],
+      files,
       complete: false,
       threads: [
         { id: 't1', anchor: anchorAt('new', 15, path), outdated: false, resolved: false, comments: [comment('1', HOSTILE, HOSTILE, HOSTILE)] },
@@ -197,22 +227,47 @@ test('host text in title, body, path, diff line, logins and comments stays text:
       agentsMayApprove: false,
       moreComments: 2,
     },
-    'pr.file': { rows: rows.map((r) => ({ ...r, text: HOSTILE })) },
+    'pr.file': (i: { path: string }) => {
+      if (i.path.startsWith('failed/')) throw new Error(HOSTILE) // a pr.file refusal message
+      if (i.path.startsWith('binary/')) return { rows: [], notShown: HOSTILE } // notShown
+      return { rows: rows.map((r) => ({ ...r, text: HOSTILE })) }
+    },
+    // The first post is refused with host text in the reason; the second returns a comment made of host text.
+    'comment.post': () => {
+      if (++posts === 1) throw new Error(HOSTILE)
+      return comment('c9', HOSTILE, HOSTILE)
+    },
   })
-  assert.equal((globalThis as { pwned?: unknown }).pwned, undefined)
-  const all = els(t.root)
-  const allowed = new Set(['div', 'section', 'header', 'h1', 'h2', 'h3', 'p', 'span', 'b', 'button', 'details', 'summary', 'nav', 'ul', 'li', 'article', 'table', 'tbody', 'tr', 'td', 'svg', 'path'])
-  assert.deepEqual([...new Set(all.map((e) => e.tagName))].filter((tag) => !allowed.has(tag)), [])
-  for (const svg of byTag(t.root, 'svg')) assert.equal(svg.getAttribute('class'), 'ico', 'every svg is one of our icons')
-  for (const e of all) for (const k of e.attrs.keys()) assert.ok(!/^on|^href$|^src$|^style$/i.test(k), `no ${k} attribute`)
-  // The hostile text is shown, as text, in each place.
+  await byClass(t.root, 'line')[0].fire('click') // the box label holds the path
+  assert.equal(byTag(t.root, 'label')[0].textContent, `Comment on new line 14 of ${path}`)
+  byTag(t.root, 'textarea')[0].value = 'first'
+  await byTag(t.root, 'form')[0].fire('submit')
+  await tick()
+  assert.equal(byClass(t.root, 'err')[0].textContent, `Not sent: ${HOSTILE} Your text is kept. Reload the pull request`)
+  assert.deepEqual(unsafe(t.root), [], 'after the refusal')
+  await byTag(t.root, 'form')[0].fire('submit')
+  await tick()
+  assert.equal(byTag(t.root, 'textarea').length, 0, 'the second post went through')
+
+  assert.deepEqual(unsafe(t.root), [])
   const shown = texts(t.root)
-  assert.ok(shown.includes(HOSTILE), 'title, diff line and bodies')
-  assert.ok(shown.some((s) => s.includes(`#214`)))
-  assert.ok(shown.includes(path), 'the path')
-  assert.ok(shown.includes(`Agent · ${HOSTILE}`), 'the agent name')
-  // A javascript: pull request URL is never offered as a link.
-  assert.equal(byClass(t.root, 'link').length, 0)
+  for (const want of [HOSTILE, path, `Agent · ${HOSTILE}`, `Could not load this file: ${HOSTILE}`, `#214`]) assert.ok(shown.includes(want), want)
+  assert.equal(shown.filter((x) => x === HOSTILE).length > 8, true, 'title, body, author, branch, diff lines, notShown, comment bodies and logins')
+  assert.equal(byClass(t.root, 'link').length, 0, 'a javascript: pull request URL is never a link')
+
+  // A pr.get refusal message.
+  const failed = await open({ 'pr.get': new Error(HOSTILE) })
+  assert.ok(texts(failed.root).includes(HOSTILE))
+  assert.deepEqual(unsafe(failed.root), [])
+})
+
+test('the checks fail when the escaping is removed', () => {
+  // Writing the same host text as markup, as a tab without the rule would, is caught by unsafe().
+  const doc = new FDoc()
+  const root = doc.createElement('main')
+  root.innerHTML = `<h1>${HOSTILE}</h1>`
+  assert.deepEqual(unsafe(root), ['<img>', 'src= on <img>', 'onerror= on <img>', 'an svg that is not an icon', 'onload= on <svg>', '<script>'])
+  assert.ok(!texts(root).includes(HOSTILE), 'and the text is no longer shown as typed')
 })
 
 test('the source never writes markup from a string', () => {
@@ -256,6 +311,51 @@ test('a click on an added, a removed and an unchanged line posts the right ancho
   assert.deepEqual(anchorFor(pr({ startSha: 's1' }) as never, { ...file, oldPath: 'old.ts', status: 'renamed' } as never, rows[2] as never).startSha, 's1')
 })
 
+// Sends one comment from a row and returns the anchor comment.post got.
+async function postFrom(t: Awaited<ReturnType<typeof open>>, tr: FEl, text: string) {
+  await tr.fire('click')
+  byTag(t.root, 'textarea')[0].value = text
+  await byTag(t.root, 'form')[0].fire('submit')
+  await tick()
+  return t.calls.filter((c) => c.name === 'comment.post').at(-1)!.input.anchor
+}
+const shas = { headSha: 'h'.repeat(40), baseSha: 'b'.repeat(40) }
+
+test('a file with two hunks: a gap row between them, and the right anchor from the first and last row of each', async () => {
+  const two = [
+    { kind: ' ', oldLine: 1, newLine: 1, text: 'import a' },
+    { kind: '+', newLine: 2, text: 'import b' },
+    { kind: ' ', oldLine: 2, newLine: 3, text: '' },
+    { kind: '-', oldLine: 40, text: 'old()' },
+    { kind: '+', newLine: 41, text: 'new()' },
+    { kind: ' ', oldLine: 41, newLine: 42, text: 'end()' },
+  ]
+  const t = await open({ 'pr.file': { rows: two } })
+  const kinds = (byTag(t.root, 'tbody')[0].childNodes as FEl[]).map((r) => r.getAttribute('class')!.split(' ')[0])
+  assert.deepEqual(kinds, ['line', 'line', 'line', 'gap', 'line', 'line', 'line'])
+  const trs = byClass(t.root, 'line')
+  const at = (i: number) => postFrom(t, trs[i], `on ${i}`)
+  assert.deepEqual(await at(0), { path: 'server/app.ts', side: 'new', newLine: 1, oldLine: 1, ...shas })
+  assert.deepEqual(await at(2), { path: 'server/app.ts', side: 'new', newLine: 3, oldLine: 2, ...shas })
+  assert.deepEqual(await at(3), { path: 'server/app.ts', side: 'old', oldLine: 40, ...shas })
+  assert.deepEqual(await at(5), { path: 'server/app.ts', side: 'new', newLine: 42, oldLine: 41, ...shas })
+})
+
+test('a gap row before a hunk that does not start at line 1, and between a removed-only and an added-only hunk', async () => {
+  const t = await open({ 'pr.file': { rows: [{ kind: '-', oldLine: 10, text: 'a' }, { kind: '+', newLine: 30, text: 'b' }] } })
+  const kinds = (byTag(t.root, 'tbody')[0].childNodes as FEl[]).map((r) => r.getAttribute('class')!.split(' ')[0])
+  assert.deepEqual(kinds, ['gap', 'line', 'gap', 'line'])
+})
+
+test('a click in a renamed file posts both path and oldPath', async () => {
+  const renamed = { path: 'server/limits.ts', oldPath: 'server/rateLimit.ts', status: 'renamed', additions: 1, deletions: 1 }
+  const t = await open({ 'pr.get': { pr: pr(), files: [renamed], complete: true, threads: [], me: 'me', agentsMayApprove: false, moreComments: 0 } })
+  assert.equal(byTag(t.root, 'h3')[0].textContent, 'server/rateLimit.ts → server/limits.ts')
+  const trs = byClass(t.root, 'line')
+  assert.deepEqual(await postFrom(t, trs[1], 'x'), { path: 'server/limits.ts', oldPath: 'server/rateLimit.ts', side: 'old', oldLine: 15, ...shas })
+  assert.deepEqual(await postFrom(t, trs[2], 'y'), { path: 'server/limits.ts', oldPath: 'server/rateLimit.ts', side: 'new', newLine: 15, ...shas })
+})
+
 test('keyboard: one tab stop per diff, arrows move, Enter opens the box, Ctrl+Enter sends, Escape closes', async () => {
   const t = await open()
   const trs = byClass(t.root, 'line')
@@ -268,6 +368,10 @@ test('keyboard: one tab stop per diff, arrows move, Enter opens the box, Ctrl+En
   const label = byTag(t.root, 'label')[0]
   assert.equal(label.getAttribute('for'), area.getAttribute('id'))
   assert.equal(label.textContent, 'Comment on old line 15 of server/app.ts')
+  area.value = 'half a thought'
+  await area.fire('keydown', { key: 'Escape' })
+  assert.equal(byTag(t.root, 'textarea').length, 1, 'Escape keeps a box with text')
+  area.value = ''
   await area.fire('keydown', { key: 'Escape' })
   assert.equal(byTag(t.root, 'textarea').length, 0)
   assert.equal(t.doc.activeElement, trs[1], 'focus goes back to the line')
@@ -315,9 +419,9 @@ test('threads: agent band, your bubble, unknown for an unmarked other, under the
   })
   const body = byTag(t.root, 'tbody')[0].childNodes as FEl[]
   const kinds = body.map((r) => r.getAttribute('class')?.trim())
-  assert.deepEqual(kinds, ['line', 'line del', 'cm', 'line add', 'cm'])
-  assert.deepEqual(byClass(body[2], 'who').map((w) => w.textContent), ['sample-revieweryou · 2 hours ago', 'another-personunknown · 2 hours ago'])
-  assert.equal(byClass(body[4], 'band')[0].textContent, 'Agent · Claude Code2 hours ago')
+  assert.deepEqual(kinds, ['gap', 'line', 'line del', 'cm', 'line add', 'cm'])
+  assert.deepEqual(byClass(body[3], 'who').map((w) => w.textContent), ['sample-revieweryou · 2 hours ago', 'another-personunknown · 2 hours ago'])
+  assert.equal(byClass(body[5], 'band')[0].textContent, 'Agent · Claude Code2 hours ago')
   assert.ok(!texts(t.root).some((s) => s.includes('tandem:v1')), 'the marker line is not shown')
   assert.ok(texts(byClass(t.root, 'loose')[0]).includes('Old one.'), 'an outdated thread is listed apart')
   assert.ok(texts(t.root).includes('3 more comments not shown.'))
@@ -342,4 +446,83 @@ test('states: bad pointer, load error with retry, no files, file not shown, unkn
   assert.ok(texts(t.root).includes('Not shown: the host sent no diff for this file.'))
   assert.ok(texts(byTag(t.root, 'nav')[0]).includes('not shown'))
   assert.equal(byTag(t.root, 'table').length, 0)
+})
+
+test('a refused comment survives Reload: every draft comes back on its line, or apart when its line is gone', async () => {
+  const two = { ...file, path: 'server/redis.ts' }
+  let gets = 0
+  const before = { pr: pr(), files: [file, two], complete: true, threads: [], me: 'me', agentsMayApprove: false, moreComments: 0 }
+  const t = await open({
+    'pr.get': () => (++gets === 2 ? Promise.reject(new Error('github.com answered 502.')) : before),
+    // After the reload, the removed line 15 of redis.ts is no longer in its diff.
+    'pr.file': (i: { path: string }) => ({ rows: gets > 1 && i.path === 'server/redis.ts' ? rows.filter((r) => r.kind !== '-') : rows }),
+    'comment.post': new Error('refused: the pull request changed since it was read. Read it again.'),
+  })
+  const trs = byClass(t.root, 'line')
+  await trs[2].fire('click') // app.ts, new line 15
+  byTag(t.root, 'textarea')[0].value = 'please add a TTL'
+  await byTag(t.root, 'form')[0].fire('submit')
+  await tick()
+  await trs[4].fire('click') // redis.ts, old line 15
+  byTag(t.root, 'textarea')[1].value = 'why remove this?'
+  await trs[0].fire('click') // an empty box: nothing to keep
+  assert.equal(byTag(t.root, 'textarea').length, 3)
+
+  // Reload, and the reload itself fails: the drafts stay on screen, as text that can be copied.
+  await button(t.root, 'Reload the pull request').fire('click')
+  await settle()
+  assert.ok(texts(t.root).includes('Could not load the pull request'))
+  assert.deepEqual(byTag(t.root, 'textarea').map((a) => a.value), ['please add a TTL', 'why remove this?'])
+
+  // Try again: the first draft is back in a box on its line, ready to send; the second is listed apart.
+  await button(t.root, 'Try again').fire('click')
+  await settle()
+  const app = byTag(t.root, 'article')[0]
+  const box = byTag(app, 'textarea')
+  assert.equal(box.length, 1)
+  assert.equal(box[0].value, 'please add a TTL')
+  assert.equal(byTag(app, 'label')[0].textContent, 'Comment on new line 15 of server/app.ts')
+  const loose = byClass(t.root, 'loose').find((s) => s.getAttribute('aria-labelledby') === 'loose-h')!
+  assert.equal(loose.getAttribute('hidden'), null)
+  assert.equal(byTag(loose, 'textarea')[0].value, 'why remove this?')
+  assert.match(byTag(loose, 'label')[0].textContent, /old line 15 of server\/redis\.ts, not sent: that line is not in the diff now/)
+})
+
+test('a reload stops the run before it: no more pr.file calls from the first loop', async () => {
+  const doc = new FDoc()
+  const root = doc.createElement('main')
+  const calls: string[] = []
+  const waiting: (() => void)[] = []
+  const env: Env = {
+    doc: doc as unknown as Document,
+    root: root as unknown as HTMLElement,
+    pointer: async () => pointer,
+    request: async (name, input) => {
+      if (name === 'pr.get') return { pr: pr(), files: [file, { ...file, path: 'b.ts' }, { ...file, path: 'c.ts' }], complete: true, threads: [], me: 'me', agentsMayApprove: false, moreComments: 0 }
+      calls.push((input as { path: string }).path)
+      await new Promise<void>((r) => waiting.push(r))
+      return { rows }
+    },
+    openExternal: async () => {},
+  }
+  const first = start(env)
+  await settle()
+  assert.deepEqual(calls, ['server/app.ts'], 'the first run waits on its first file')
+  const second = start(env)
+  await settle()
+  while (waiting.length) {
+    waiting.shift()!()
+    await settle()
+  }
+  await Promise.all([first, second])
+  assert.deepEqual(calls, ['server/app.ts', 'server/app.ts', 'b.ts', 'c.ts'], 'the first run made no call after the second began')
+  assert.equal(byTag(root, 'article').length, 3)
+  assert.equal(byTag(root, 'table').length, 3, 'only the current run drew the diffs')
+})
+
+test('a click on a row moves the one tab stop to it', async () => {
+  const t = await open()
+  const trs = byClass(t.root, 'line')
+  await trs[2].fire('click')
+  assert.deepEqual(trs.map((r) => r.getAttribute('tabindex')), ['-1', '-1', '0'])
 })

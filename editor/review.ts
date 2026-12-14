@@ -98,11 +98,17 @@ export function anchorFor(pr: PrAnswer['pr'], file: ChangedFile, row: Row): Anch
   }
 }
 
-// Does this thread sit under this row? Old side matches removed and unchanged rows by old line.
-function onRow(a: Anchor, file: ChangedFile, row: Row) {
-  if (a.path !== file.path) return false
-  return a.side === 'old' ? row.kind !== '+' && a.oldLine === row.oldLine : row.kind !== '-' && a.newLine === row.newLine
-}
+// Is this line on this row? Old side matches removed and unchanged rows by old line, new side the rest by new line.
+const hits = (side: 'old' | 'new', line: number | undefined, row: Row) =>
+  side === 'old' ? row.kind !== '+' && line === row.oldLine : row.kind !== '-' && line === row.newLine
+const onRow = (a: Anchor, file: ChangedFile, row: Row) => a.path === file.path && hits(a.side, a.side === 'old' ? a.oldLine : a.newLine, row)
+
+// A comment typed but not sent. Kept across a reload: put back on its line, or listed apart when the line is gone.
+export type Draft = { path: string; side: 'old' | 'new'; line: number; text: string }
+let run = 0 // the current start(); an older one stops at its next await
+let live = new Set<{ path: string; side: 'old' | 'new'; line: number; area: HTMLTextAreaElement }>()
+const drafts = (): Draft[] => [...live].filter((d) => d.area.value.trim()).map(({ area, ...d }) => ({ ...d, text: area.value }))
+let uid = 0
 
 const MARKER = /\n?\[\/\/\]: # \(tandem:v1 [^\n]*\)\s*$/ // Tandem's marker line: hidden on screen, it is markdown's invisible comment
 const message = (e: unknown) => (e instanceof Error ? e.message : typeof e === 'object' && e && 'message' in e ? String((e as { message: unknown }).message) : String(e))
@@ -118,21 +124,34 @@ function ago(iso: string, now: number) {
 }
 
 // ---- The tab ----
-export async function start(env: Env): Promise<void> {
+export async function start(env: Env, kept: Draft[] = []): Promise<void> {
   D = env.doc
+  const runId = ++run
+  live = new Set()
   const now = env.now ?? Date.now
   const root = env.root
+  const reload = () => void start(env, drafts())
   const show = (...nodes: Child[]) => {
     root.replaceChildren()
     append(root, nodes)
   }
+  // A kept draft that is not on a line: its text in a box of its own, to copy or send again on the right line.
+  const draftBox = (d: Draft, why: string) => {
+    const id = `d${++uid}`
+    const area = h('textarea', { id, rows: 3 }) as HTMLTextAreaElement
+    area.value = d.text
+    live.add({ path: d.path, side: d.side, line: d.line, area })
+    return h('div', { class: 'box draft' }, h('label', { for: id }, `Your comment for ${d.side} line ${d.line} of ${d.path}, not sent: ${why}`), area)
+  }
+  const keptNow = (why: string) => (kept.length ? h('section', { class: 'loose', 'aria-label': 'Comments not sent' }, ...kept.map((d) => draftBox(d, why))) : null)
   const status = (title: string, text: string, action?: Node) =>
-    show(h('div', { class: 'state', role: 'status' }, h('h1', {}, title), h('p', {}, text), action))
+    show(h('div', { class: 'state', role: 'status' }, h('h1', {}, title), h('p', {}, text), action), keptNow('the pull request is not shown'))
 
   root.setAttribute('aria-busy', 'true')
   status('Loading pull request…', 'Asking the host for the pull request and its files.')
 
   const ref = parsePointer(await env.pointer().catch(() => ''))
+  if (runId !== run) return
   if (!ref) {
     root.removeAttribute('aria-busy')
     return status('Not a Tandem review', 'This file does not point at a pull request. Open reviews from the Tandem panel.')
@@ -142,11 +161,13 @@ export async function start(env: Env): Promise<void> {
   try {
     data = (await env.request('pr.get', { ref })) as PrAnswer
   } catch (e) {
+    if (runId !== run) return
     root.removeAttribute('aria-busy')
-    const retry = h('button', { class: 'btn btn-secondary', type: 'button', onclick: () => void start(env) }, 'Try again')
-    show(h('div', { class: 'state', role: 'alert' }, h('h1', {}, 'Could not load the pull request'), h('p', {}, message(e)), retry))
+    const retry = h('button', { class: 'btn btn-secondary', type: 'button', onclick: reload }, 'Try again')
+    show(h('div', { class: 'state', role: 'alert' }, h('h1', {}, 'Could not load the pull request'), h('p', {}, message(e)), retry), keptNow('the pull request did not load'))
     return
   }
+  if (runId !== run) return
   root.removeAttribute('aria-busy')
   const { pr, files, threads, me } = data
   const hostUrl = safeUrl(pr.url, ref.host)
@@ -234,11 +255,14 @@ export async function start(env: Env): Promise<void> {
     return { f, art, mark }
   })
 
+  const placedDrafts = new Set<Draft>()
   for (const { f, art, mark } of articles) {
     let answer: PluginRequestOutput<'pr.file'>
     try {
       answer = (await env.request('pr.file', { ref, path: f.path })) as PluginRequestOutput<'pr.file'>
+      if (runId !== run) return
     } catch (e) {
+      if (runId !== run) return
       art.removeChild(art.lastChild!)
       append(art, [h('p', { class: 'notice', role: 'alert' }, `Could not load this file: ${message(e)}`)])
       continue
@@ -256,16 +280,26 @@ export async function start(env: Env): Promise<void> {
     append(art, [table(f, answer.rows)])
   }
   for (const t of threads) if (!placed.has(t)) loose.appendChild(h('div', { class: 'loose-item' }, t.anchor ? h('p', { class: 'mono muted' }, `${t.anchor.path}:${t.anchor.newLine ?? t.anchor.oldLine ?? ''}${t.outdated ? ' (outdated)' : ''}`) : null, thread(t)))
-  if (threads.some((t) => !placed.has(t))) loose.removeAttribute('hidden')
+  for (const d of kept) if (!placedDrafts.has(d)) loose.appendChild(draftBox(d, 'that line is not in the diff now'))
+  if (threads.some((t) => !placed.has(t)) || kept.some((d) => !placedDrafts.has(d))) loose.removeAttribute('hidden')
 
   // One file's diff: one tab stop; arrows move between lines; Enter, Space or a click opens a comment box.
   function table(f: ChangedFile, rows: Row[]) {
     const body = h('tbody', {})
     const trs: HTMLElement[] = []
     const label = (r: Row) => (r.kind === '+' ? 'added line' : r.kind === '-' ? 'removed line' : 'unchanged line')
+    // The last old and new line numbers. Lines skipped between hunks are unchanged, so a jump on one side
+    // moves the other side by the same amount; any jump is a gap.
+    let lastOld = 0
+    let lastNew = 0
     rows.forEach((r, i) => {
-      const p = rows[i - 1]
-      if (p && ((r.oldLine !== undefined && p.oldLine !== undefined && r.oldLine > p.oldLine + 1) || (r.newLine !== undefined && p.newLine !== undefined && r.newLine > p.newLine + 1)))
+      const skip = Math.max(r.oldLine !== undefined ? r.oldLine - lastOld - 1 : 0, r.newLine !== undefined ? r.newLine - lastNew - 1 : 0)
+      const gap = skip > 0
+      lastOld += Math.max(skip, 0)
+      lastNew += Math.max(skip, 0)
+      lastOld = r.oldLine ?? lastOld
+      lastNew = r.newLine ?? lastNew
+      if (gap)
         body.appendChild(h('tr', { class: 'gap' }, h('td', { colspan: 4 }, h('span', { 'aria-hidden': 'true' }, '⋯'), vh('Lines not changed are skipped here'))))
       const risky = r.kind !== '-' && riskyLine(f.path, r.newLine)
       const tr = h(
@@ -299,16 +333,23 @@ export async function start(env: Env): Promise<void> {
       }
     }
     const boxes = new Map<HTMLElement, HTMLTextAreaElement>()
-    function open(tr: HTMLElement, r: Row) {
+    function open(tr: HTMLElement, r: Row, text?: string) {
       const existing = boxes.get(tr)
       if (existing) return existing.focus()
-      const where = `${r.kind === '-' ? 'old' : 'new'} line ${r.kind === '-' ? r.oldLine : r.newLine} of ${f.path}`
-      const id = `c${Math.random().toString(36).slice(2)}`
+      for (const t of trs) t.setAttribute('tabindex', t === tr ? '0' : '-1')
+      const side = r.kind === '-' ? 'old' : 'new'
+      const line = (side === 'old' ? r.oldLine : r.newLine)!
+      const where = `${side} line ${line} of ${f.path}`
+      const id = `c${++uid}`
       const area = h('textarea', { id, rows: 3, placeholder: 'Leave a comment' }) as HTMLTextAreaElement
+      if (text !== undefined) area.value = text
+      const entry = { path: f.path, side: side as 'old' | 'new', line, area }
+      live.add(entry)
       const err = h('p', { class: 'err', role: 'alert' })
       const send = h('button', { class: 'btn btn-primary', type: 'submit' }, 'Comment') as HTMLButtonElement
       const close = () => {
         boxes.delete(tr)
+        live.delete(entry)
         body.removeChild(row)
         tr.focus()
       }
@@ -322,18 +363,19 @@ export async function start(env: Env): Promise<void> {
         try {
           const c = (await env.request('comment.post', { ref, anchor: anchorFor(pr, f, r), body: text })) as Comment
           boxes.delete(tr)
+          live.delete(entry)
           body.replaceChild(h('tr', { class: 'cm' }, h('td', { colspan: 4 }, h('div', { class: 'thread' }, note({ ...c, agent: undefined, login: c.login || me })))), row)
           tr.focus()
         } catch (x) {
           append(err, [`Not sent: ${message(x)} Your text is kept.`, ' '])
-          err.appendChild(h('button', { class: 'link', type: 'button', onclick: () => void start(env) }, 'Reload the pull request'))
+          err.appendChild(h('button', { class: 'link', type: 'button', onclick: reload }, 'Reload the pull request'))
           send.disabled = false
         }
       }
       area.addEventListener('keydown', (e) => {
         const k = e as KeyboardEvent
         if (k.key === 'Enter' && (k.ctrlKey || k.metaKey) && !k.isComposing) void submit(k)
-        else if (k.key === 'Escape' && !k.isComposing) close()
+        else if (k.key === 'Escape' && !k.isComposing && !area.value.trim()) close() // Escape never throws away typed text
       })
       const form = h('form', { class: 'box', onsubmit: (e) => void submit(e) }, h('label', { for: id }, `Comment on ${where}`), area, err, h('div', { class: 'acts' }, send, cancel))
       const row = h('tr', { class: 'cm' }, h('td', { colspan: 4 }, form))
@@ -341,8 +383,16 @@ export async function start(env: Env): Promise<void> {
       let after: Node = tr
       while (after.nextSibling && (after.nextSibling as HTMLElement).getAttribute?.('class') === 'cm') after = after.nextSibling
       body.insertBefore(row, after.nextSibling)
-      area.focus()
+      if (text === undefined) area.focus()
     }
+    for (const d of kept)
+      if (d.path === f.path && !placedDrafts.has(d)) {
+        const i = rows.findIndex((r) => hits(d.side, d.line, r))
+        if (i >= 0) {
+          placedDrafts.add(d)
+          open(trs[i], rows[i], d.text)
+        }
+      }
     return h('div', { class: 'scroll' }, h('table', { class: 'diff', 'aria-label': `Diff of ${f.path}. Arrow keys move between lines; Enter opens a comment box.` }, body))
   }
 }
