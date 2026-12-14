@@ -1,11 +1,16 @@
 <!doctype html>
-<!-- Task 5: the review tab, built to Risk first. Stub from task 1. -->
+<!-- Task 5: the review tab, built to Risk first. All logic in review.ts. -->
 <html lang="en">
   <head>
     <meta charset="utf-8" />
+    <meta name="color-scheme" content="light dark" />
+    <!-- Defence in depth for T8: the page never writes HTML from a string, so the browser may refuse any attempt. -->
+    <meta http-equiv="Content-Security-Policy" content="require-trusted-types-for 'script'; object-src 'none'; base-uri 'none'" />
     <title>Tandem review</title>
+    <link rel="stylesheet" href="./review.css" />
   </head>
   <body>
-    <p>Tandem review: not built yet.</p>
+    <main id="app"></main>
+    <script type="module" src="./review.ts"></script>
   </body>
 </html>
