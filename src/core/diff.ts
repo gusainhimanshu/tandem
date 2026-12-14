@@ -14,21 +14,35 @@ export function parsePatch(file: Pick<ChangedFile, 'patch' | 'additions' | 'dele
   const rows: DiffRow[] = []
   let oldLine = 0
   let newLine = 0
+  let oldLeft = 0 // lines the hunk header says are still to come on each side
+  let newLeft = 0
   let inHunk = false
   for (const line of patch.split(/\r?\n/)) {
-    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line)
+    const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line)
     if (hunk) {
       oldLine = Number(hunk[1])
-      newLine = Number(hunk[2])
+      oldLeft = Number(hunk[2] ?? 1)
+      newLine = Number(hunk[3])
+      newLeft = Number(hunk[4] ?? 1)
       inHunk = true
       continue
     }
     if (!inHunk) continue // file headers (diff --git, ---, +++) before the first hunk
     const kind = line[0]
-    if (kind === '+') rows.push({ kind, newLine: newLine++, text: line.slice(1) })
-    else if (kind === '-') rows.push({ kind, oldLine: oldLine++, text: line.slice(1) })
-    else if (kind === ' ') rows.push({ kind, oldLine: oldLine++, newLine: newLine++, text: line.slice(1) })
-    // '\ No newline at end of file' and a trailing empty line carry no row
+    // An empty line inside a hunk is a blank context line whose space was stripped; past the
+    // header's counts it is the patch's trailing newline.
+    if (kind === ' ' || (line === '' && oldLeft > 0 && newLeft > 0)) {
+      rows.push({ kind: ' ', oldLine: oldLine++, newLine: newLine++, text: line.slice(1) })
+      oldLeft--
+      newLeft--
+    } else if (kind === '+') {
+      rows.push({ kind, newLine: newLine++, text: line.slice(1) })
+      newLeft--
+    } else if (kind === '-') {
+      rows.push({ kind, oldLine: oldLine++, text: line.slice(1) })
+      oldLeft--
+    }
+    // '\ No newline at end of file' carries no row
   }
   return { rows }
 }

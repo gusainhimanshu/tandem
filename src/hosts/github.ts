@@ -53,7 +53,9 @@ export const github: MakeAdapter = (transport: Transport): HostAdapter => {
   async function send(request: Request): Promise<{ json: any; link?: string }> {
     const response = await transport(request)
     if (response.status < 200 || response.status > 299) {
-      throw new HostError(`GitHub ${request.method} ${request.path.split('?')[0]} answered ${response.status}`, response.status)
+      const wait = Number(response.headers['retry-after'])
+      const retryAfter = (response.status === 429 || response.status === 403) && Number.isFinite(wait) && wait >= 0 ? wait : undefined
+      throw new HostError(`GitHub ${request.method} ${request.path.split('?')[0]} answered ${response.status}`, response.status, retryAfter)
     }
     let json: any
     try {

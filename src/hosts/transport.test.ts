@@ -173,3 +173,14 @@ test('HTTPS: only an https API root; every path stays on its origin', async () =
   await t({ method: 'GET', path: '/@b.test/x' })
   assert.deepEqual(urls.map((u) => new URL(u).origin), ['https://a.test', 'https://a.test'])
 })
+
+test('a 429 or a secondary rate limit keeps the retry-after value on the HostError', async () => {
+  for (const status of [429, 403]) {
+    const adapter = github(async () => ({ status, headers: { 'retry-after': '37' }, body: '{"message":"rate limit"}' }))
+    const error = await adapter.me().then(() => assert.fail('no error'), (e) => e as HostError)
+    assert.equal(error.status, status)
+    assert.equal(error.retryAfter, 37)
+  }
+  const plain = (await github(async () => ({ status: 404, headers: {}, body: '{}' })).me().catch((e) => e)) as HostError
+  assert.equal(plain.retryAfter, undefined)
+})

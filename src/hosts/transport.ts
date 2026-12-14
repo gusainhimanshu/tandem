@@ -6,13 +6,16 @@ export type Request = { method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE'; pat
 export type Response = { status: number; headers: Record<string, string>; body: string }
 export type Transport = (request: Request) => Promise<Response>
 
-// Its message names the call and the status only: never a header, a token or a body.
+// Its message names the call and the status only: never a header, a token or a body. `retryAfter`:
+// seconds to wait, from the retry-after header of a 429 or a secondary rate limit (403).
 export class HostError extends Error {
   readonly status: number
-  constructor(message: string, status = 0) {
+  readonly retryAfter?: number
+  constructor(message: string, status = 0, retryAfter?: number) {
     super(message)
     this.name = 'HostError'
     this.status = status
+    if (retryAfter !== undefined) this.retryAfter = retryAfter
   }
 }
 
