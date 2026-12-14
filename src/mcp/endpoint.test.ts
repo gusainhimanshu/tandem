@@ -11,7 +11,7 @@ import { createTools, refFromUrl, register as registerTools, toolsOff, TRIPWIRE_
 import { register as registerPulls } from '../handlers/pulls.ts'
 import type { HostAdapter } from '../hosts/adapter.ts'
 import { createListener, HOST, listen, MAX_BODY } from './http.ts'
-import { clearTickets, createServer, LATE, MAX_TICKETS, NOT_FINITE, NOT_FROM_ORCA, STALE_MS, TICKET_MS, TRIPPED, type RunTool } from './server.ts'
+import { clearTickets, createServer, LATE, MAX_TICKETS, NOT_FINITE, NOT_FROM_ORCA, TICKET_MS, TRIPPED, type RunTool } from './server.ts'
 import { close, record } from './tickets.ts'
 import { LANGS, TOOL_LIST } from './tools.ts'
 
@@ -426,18 +426,43 @@ test('a call that arrives before its hook waits for it, up to the bound', async 
   assert.equal(s.trips(), 1)
 })
 
-test("a terminal's next hook ends its older tickets (a refused call fires no after); a parallel one stays", async () => {
+test('a later hook from the same terminal does not end a call still waiting for its approval', async () => {
   const s = setup()
-  record(hook({ n: 1 }, { callId: 'refused' }), deps)
-  clock += STALE_MS
-  record(hook({ command: 'ls' }, { tool: 'Bash', callId: 'next' }), deps)
-  refusedWith(await s.call({ n: 1 }, { 'claudecode/toolUseId': 'refused' }), NOT_FROM_ORCA)
-  s.server.resume()
-  record(hook({ n: 2 }, { callId: 'a' }), deps)
-  clock += STALE_MS - 1
-  record(hook({ n: 3 }, { callId: 'b' }), deps)
-  record(hook({ n: 4 }, { callId: 'other', terminalId: 'term_2' }), deps)
-  await s.call({ n: 2 }, { 'claudecode/toolUseId': 'a' })
+  record(hook({ n: 1 }, { callId: 'slow' }), deps) // the person has not approved yet
+  clock += 30_000
+  record(hook({ command: 'ls' }, { tool: 'Bash', callId: 'sub1' }), deps) // a subagent's call meanwhile
+  record(hook({ n: 2 }, { callId: 'sub2' }), deps)
+  await s.call({ n: 2 }, { 'claudecode/toolUseId': 'sub2' })
+  clock += 60_000
+  assert.equal((await s.call({ n: 1 }, { 'claudecode/toolUseId': 'slow' })).result.content[0].text, 'ok')
+  assert.equal(s.trips(), 0)
+  assert.equal(s.ran.length, 2)
+})
+
+for (const count of [2, 5, 20]) {
+  test(`${count} calls announced in parallel from one terminal, made in any order within 10 minutes, each run once`, async () => {
+    const s = setup()
+    for (let i = 0; i < count; i++) record(hook({ i }, { callId: `p${i}` }), deps)
+    const order = Array.from({ length: count }, (_, i) => (i * 7 + 3) % count) // a shuffled order, the same every run
+    for (const i of order) {
+      clock += Math.floor((TICKET_MS - 1) / count)
+      assert.equal((await s.call({ i }, { 'claudecode/toolUseId': `p${i}` })).result.content[0].text, 'ok', `call ${i}`)
+    }
+    assert.equal(s.ran.length, count)
+    assert.equal(s.trips(), 0)
+    for (const i of order) refusedWith(await s.call({ i }, { 'claudecode/toolUseId': `p${i}` }), i === order[0] ? NOT_FROM_ORCA : TRIPPED)
+    assert.equal(s.ran.length, count)
+  })
+}
+
+test("a refused call's ticket is still open at 9:59 and gone at 10:01", async () => {
+  const s = setup()
+  record(hook({ n: 1 }, { callId: 'refused-a' }), deps)
+  record(hook({ n: 2 }, { callId: 'refused-b' }), deps) // the person refused both: no after fires
+  clock += 9 * 60_000 + 59_000
+  assert.equal((await s.call({ n: 1 }, { 'claudecode/toolUseId': 'refused-a' })).result.content[0].text, 'ok')
+  clock += 2_000
+  refusedWith(await s.call({ n: 2 }, { 'claudecode/toolUseId': 'refused-b' }), LATE)
   assert.equal(s.ran.length, 1)
 })
 

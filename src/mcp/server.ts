@@ -8,7 +8,6 @@ import { TOOL_LIST } from './tools.ts'
 // The open tickets, filled by tickets.ts from Orca's hook. In memory only.
 export const MAX_TICKETS = 100
 export const TICKET_MS = 10 * 60_000 // the hook fires before the person's permission prompt, which can wait
-export const STALE_MS = 5_000 // a newer hook from the same terminal ends an older ticket (a refused call fires no after)
 export const WAIT_MS = 2_000 // how long a call with an unknown callId waits for its hook (Codex only reports its calls)
 
 export type Ticket = { agent: string; terminalId?: string; workspaceId: string | null; callId: string; tool: string; input: Json; canonical: string; at: number }
@@ -47,12 +46,6 @@ export function addTicket(event: ToolEvent, callId: string, at: number): void {
 
 export function dropTicket(callId: string): void {
   open = open.filter((t) => t.callId !== callId)
-}
-
-// Any tool's hook from a terminal ends that terminal's tickets older than STALE_MS: an agent asks for one
-// call at a time at a prompt, so an older ticket there is a call the person refused, which fires no after.
-export function dropStale(terminalId: string | undefined, now: number): void {
-  if (terminalId) open = open.filter((t) => t.terminalId !== terminalId || now - t.at < STALE_MS)
 }
 
 export function clearTickets(): void {
