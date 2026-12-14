@@ -1,0 +1,41 @@
+# Tandem
+
+People and AI agents reviewing pull requests together, on the git host the team already uses.
+
+## Language
+
+**Pull request**:
+A proposed set of commits to be merged into a target branch. Covers GitLab's merge request.
+_Avoid_: Merge request, MR, PR (in code and model names)
+
+**Host**:
+The service holding the pull request: GitHub, GitLab (gitlab.com or self-hosted) or Bitbucket Cloud.
+_Avoid_: Provider, forge, remote
+
+**Reviewer**:
+A user the pull request asks for a review.
+_Avoid_: Assignee, participant
+
+**Verdict**:
+A reviewer's stance on a pull request: approved, changes requested, or none.
+_Avoid_: Review, vote, status
+
+**Thread**:
+A comment anchored to a place in the diff or to the pull request, plus its replies.
+_Avoid_: Discussion, conversation
+
+**Draft comment**:
+A comment its author has saved but not yet published.
+_Avoid_: Pending comment, pending review
+
+**Draft pull request**:
+A pull request its author marks as not ready to merge.
+_Avoid_: WIP
+
+**Summary comment**:
+The single Tandem comment on a pull request that holds the AI summary and is edited in place.
+_Avoid_: Review body
+
+**Actor**:
+Who wrote a comment or gave a verdict: a person or an agent. Both may use the same host account.
+_Avoid_: Author (means the pull request's author), bot
