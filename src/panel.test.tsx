@@ -183,6 +183,29 @@ test('the form does not promise encryption where there is no keychain', async ()
   assert.ok(panel.find({ text: /or only until Orca restarts on a computer with no keychain/ }))
 })
 
+test('Forget pressed twice while its call runs sends auth.clearToken once', async () => {
+  const calls: Call[] = []
+  panel = await mount(panelModule, {
+    host: host({ 'auth.status': hosts({ source: 'token', login: 'sample-reviewer' }), 'auth.clearToken': () => later(30, { ok: true }) }, calls),
+  })
+  await panel.press({ role: 'button', text: 'Forget token' })
+  const press = () => panel!.press({ role: 'button', text: /^(Forget|Forgetting…)$/ })
+  await Promise.all([press(), press()])
+  await later(50, null)
+  await panel.settled()
+  assert.deepEqual(sent(calls, 'auth.clearToken'), [{ host: 'github.com' }])
+})
+
+test('a GitLab address with a path keeps the path when it is added', async () => {
+  const calls: Call[] = []
+  panel = await mount(panelModule, { host: host({ 'hosts.add': { host: 'code.example.org' }, 'auth.setToken': { ok: true } }, calls) })
+  await panel.select({ label: 'Host kind' }, 'gitlab')
+  await panel.type({ label: 'GitLab address' }, 'https://code.example.org/gitlab/', { replace: true })
+  await panel.type({ label: 'Access token' }, TOKEN, { submit: true })
+  assert.deepEqual(sent(calls, 'hosts.add'), [{ webUrl: 'https://code.example.org/gitlab' }])
+  assert.deepEqual(sent(calls, 'auth.setToken'), [{ host: 'code.example.org', kind: 'gitlab', token: TOKEN }])
+})
+
 test('Forget token asks first, then calls auth.clearToken for that host and nothing else', async () => {
   const calls: Call[] = []
   panel = await mount(panelModule, {

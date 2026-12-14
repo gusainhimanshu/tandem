@@ -16,6 +16,7 @@ const prs = atom<Load<Prs>>({ state: 'loading' })
 const notice = atom('') // a failed Open review, Resume or Forget token
 const resuming = atom(false)
 const forgetting = atom('') // the host whose "Forget token" waits for a second press
+const forgetBusy = atom(false)
 const showForm = atom(false) // the Connect form, once some host is signed in
 const form = atom({ kind: 'github' as HostKind, host: 'github.com', email: '', busy: false, emailError: '', tokenError: '', error: '' })
 // The token lives only here, unkeyed (not persisted, not kept across a reload), with the host it was typed for.
@@ -31,13 +32,14 @@ const KIND: Record<HostKind, { label: string; host: string; cli?: string }> = {
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 const signedIn = (h: Host) => h.source !== 'none' && !!h.login // a token the host refused has no login
 const target = (f: { kind: HostKind; host: string }) => `${f.kind}:${f.host}`
-const hostOf = (text: string) => {
+const urlOf = (text: string) => {
   try {
-    return new URL(text.includes('://') ? text : `https://${text}`).host.toLowerCase()
+    return new URL(text.trim().includes('://') ? text.trim() : `https://${text.trim()}`)
   } catch {
-    return ''
+    return null
   }
 }
+const hostOf = (text: string) => urlOf(text)?.host.toLowerCase() ?? ''
 
 // Only the answer to the latest request counts: an older one that arrives late is dropped.
 let authSeq = 0
@@ -95,7 +97,9 @@ async function connect() {
     let host = f.kind === 'gitlab' ? hostOf(f.host) : f.host
     const known = read(auth)
     if (f.kind === 'gitlab' && !(known.state === 'ok' && known.value.some((h) => h.host === host))) {
-      host = (await plugin.request('hosts.add', { webUrl: `https://${host}` })).host
+      // A GitLab may live under a path (https://code.example.org/gitlab): keep it.
+      const path = urlOf(f.host)?.pathname.replace(/\/+$/, '') ?? ''
+      host = (await plugin.request('hosts.add', { webUrl: `https://${host}${path}` })).host
     }
     await plugin.request('auth.setToken', { host, kind: f.kind, token: secret, ...(f.kind === 'bitbucket' ? { email } : {}) })
     update(form, (p) => ({ ...p, busy: false }))
@@ -137,7 +141,8 @@ async function resume() {
 }
 
 async function forget(host: string) {
-  set(forgetting, '')
+  if (read(forgetBusy)) return
+  set(forgetBusy, true)
   set(notice, '')
   try {
     await plugin.request('auth.clearToken', { host })
@@ -146,6 +151,9 @@ async function forget(host: string) {
     )
   } catch (e) {
     set(notice, `Could not forget the token for ${host}: ${message(e)}`)
+  } finally {
+    set(forgetBusy, false)
+    set(forgetting, '')
   }
 }
 
@@ -308,12 +316,13 @@ function ForgetToken({ host }: { host: string }) {
   if (read(forgetting) !== host) {
     return <Button size="xs" variant="ghost" onPress={() => set(forgetting, host)}>Forget token</Button>
   }
+  const busy = read(forgetBusy)
   return (
     <Stack gap="xs">
       <Text size="xs">{`Forget the token for ${host}? Tandem will ask for one again.`}</Text>
       <Row gap="sm">
-        <Button size="xs" variant="solid" tone="danger" onPress={() => forget(host)}>Forget</Button>
-        <Button size="xs" variant="ghost" onPress={() => set(forgetting, '')}>Keep it</Button>
+        <Button size="xs" variant="solid" tone="danger" disabled={busy} onPress={() => forget(host)}>{busy ? 'Forgetting…' : 'Forget'}</Button>
+        <Button size="xs" variant="ghost" disabled={busy} onPress={() => set(forgetting, '')}>Keep it</Button>
       </Row>
     </Stack>
   )
