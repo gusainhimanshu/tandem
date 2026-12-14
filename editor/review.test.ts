@@ -1019,10 +1019,27 @@ test("the change bullets in the header are labelled as the agent's, and left out
   assert.equal(byClass(t.root, 'does').length, 0)
 })
 
-test("an agent's text is clipped to its own box in the summary and the risk block", () => {
-  const css = readFileSync(new URL('./review.css', import.meta.url), 'utf8')
-  const clipped = /^(\.[^{}\n]+)\{\s*overflow:\s*clip;?\s*\}/m.exec(css)?.[1]?.split(',').map((x) => x.trim()) ?? []
-  for (const box of ['.does', '.risks li > .text', '.check label', '.context dd', '.rec']) assert.ok(clipped.includes(box), `${box}: ${clipped}`)
+test('every box that shows text from a summary, a host or an agent clips what overflows it', () => {
+  const css = readFileSync(new URL('./review.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
+  const clipped = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter((m) => /overflow(-x)?:\s*(clip|hidden|auto)/.test(m[2]!)).flatMap((m) => m[1]!.split(',').map((x) => x.trim()))
+  const boxes = [
+    '.head h1', '.meta', '.desc p', // the title, the line under it, the description
+    '.does', '.risks li > .text', '.risks li > .where', '.check label', '.context dd', // the summary
+    '.notice', '.failed', '.state p', // the reason a summary could not be read, a file or a run that failed, a load error
+    '.rec', '.once .muted', '.at', '.result', // the decision bar: the agent's name, the head, the host's refusal
+    '.files .path', '.file > header h3', '.diff .code', // file names and diff lines
+    '.bubble', '.av', '.agent', '.loose-item > p', // comments
+    '.box label', '.box .err', // a comment box: the place it is for, the host's error
+  ]
+  for (const box of boxes) assert.ok(clipped.includes(box), `${box} is not clipped: ${clipped.join(' | ')}`)
+})
+
+test('an unknown key of a summary is never shown: the reason says where, in Tandem\'s words', async () => {
+  const key = 'a' + '\u0301'.repeat(39)
+  const t = await open({ 'pr.get': get({ summary: { ...summary({ bullets: plain() }), [key]: 1 } }) })
+  assert.ok(texts(t.root).includes('Part of the AI summary could not be read: the summary has an unknown field. The rest is shown.'))
+  assert.ok(!texts(t.root).some((x) => x.includes('\u0301')), 'none of the key reaches the page')
+  assert.ok(!green(t))
 })
 
 test('the decision bar never hides a row moved to by keyboard: scroll padding at least its height', () => {
@@ -1066,6 +1083,8 @@ test('a summary of this head that could not be read in full never draws the gree
     'a bullet of invisible characters': summary({ bullets: [B('check', '\u200b\u2060'), ...plain()] }),
     'a bullet of 241 characters': summary({ bullets: [B('check', 'x'.repeat(241)), ...plain()] }),
     'five combining marks in a row': summary({ bullets: [B('check', 'Za\u0301\u0301\u0301\u0301\u0301lgo'), ...plain()] }),
+    "the tester's: five marks with a zero-width joiner between each": summary({ bullets: [B('check', 'e\u0301\u200d\u0301\u200d\u0301\u200d\u0301\u200d\u0301'), ...plain()] }),
+    "the reviewer's: 80 accents on one letter, split by joiners": summary({ bullets: [B('check', 'a' + '\u0301\u0301\u0301\u0301\u200d'.repeat(20)), ...plain()] }),
     'stacked marks in a file not read': summary({ notRead: ['a' + '\u0336'.repeat(500)], bullets: plain() }),
   }
   for (const [name, s] of Object.entries(cases)) {
@@ -1113,6 +1132,7 @@ const WRONG: Record<string, (old: unknown) => unknown> = {
   spaces: () => ' \t\n ',
   'a 241-character string': () => 'x'.repeat(241), // one past a bullet's limit
   'five combining marks in a row': () => 'a' + '\u0301'.repeat(5),
+  'five marks split by joiners': () => 'e\u0301\u200d\u0301\u200d\u0301\u200d\u0301\u200d\u0301',
   'an array': () => ['x'],
   'an empty array': () => [],
   'a huge array': (old) => Array.from({ length: 2000 }, () => (Array.isArray(old) && old.length ? old[0] : 'x')), // of its own valid items
@@ -1155,7 +1175,7 @@ function* wrongSummaries(base: Record<string, unknown>): Generator<{ name: strin
   for (const [what, make] of Object.entries(WRONG)) yield { name: `the summary itself: ${what}`, s: make(base), stillValid: false }
 }
 const noRisk = () => summary({ notRead: ['docs/big.md'], bullets: summary().bullets.filter((b) => b.topic !== 'risk') })
-const SWEPT = 1169 // wrong summaries the sweep draws; a change to the fixtures or to WRONG changes it
+const SWEPT = 1226 // wrong summaries the sweep draws; a change to the fixtures or to WRONG changes it
 const green = (t: { root: FNode }) => texts(t.root).includes('Nothing risky found') || byClass(t.root, 'clear').length > 0
 
 test('the sweep: no wrong value in any field of a summary ever draws the green line', async () => {
@@ -1168,6 +1188,8 @@ test('the sweep: no wrong value in any field of a summary ever draws the green l
     for (const { name, s, stillValid } of wrongSummaries(base)) {
       const t = await open({ 'pr.get': get({ summary: s }) })
       assert.equal(summaryProblem(s) === null, stillValid, `${label}, ${name}: ${summaryProblem(s) ?? 'taken as valid'}`)
+      // A reason is Tandem's own words: no key and no value of the summary is in it (the sweep's are 'extra', 'k0'…, 'xxxxx').
+      if (!stillValid) assert.match(summaryProblem(s)!, /^(?!.*(extra|k\d|xxxxx))[a-zA-Z0-9 .,:_[\]]{1,120}$/, `${label}, ${name}`)
       if (stillValid) {
         // Still a valid summary, so the strict rule is not "never": it draws the line exactly when it is for this head, no risk is left and none is unlisted.
         assert.equal(green(t), (s as { headSha: unknown }).headSha === H && readSummary(s)!.risks.length === 0 && (s as { moreRisks: unknown }).moreRisks === 0, `${label}, ${name}`)

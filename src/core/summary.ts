@@ -12,7 +12,9 @@ export const RECOMMENDATIONS: readonly Summary['recommendation'][] = ['approve',
 // Counts are items, lengths are characters (UTF-16 units). A bullet is short: the brief asks for 7 that are easy to skim.
 export const LIMITS = { bullets: 7, text: 240, path: 300, notRead: 50, agent: 64, headSha: 64, moreRisks: 99, marks: 4 } as const
 const SAYS_SOMETHING = /[\p{L}\p{N}\p{P}\p{S}]/u // not only spaces, marks or invisible characters
-const STACKED = new RegExp(`\\p{M}{${LIMITS.marks + 1},}`, 'u') // marks stacked this high draw over the lines beside them
+// Marks stacked this high draw over the lines beside them. Format characters between marks (a zero-width joiner) do not
+// break the stack on screen, so they do not break the run here.
+const STACKED = new RegExp(`(?:\\p{M}\\p{Cf}*){${LIMITS.marks + 1},}`, 'u')
 
 // A check says why a value is not valid, in words an agent can act on, or null when it is valid.
 type Check = (v: unknown, at: string) => string | null
@@ -34,12 +36,13 @@ const list = (max: number, item: Check): Check => (v, at) => {
   }
   return null
 }
-// Exactly these fields: one missing is a reason, and so is one more.
+// Exactly these fields: one missing is a reason, and so is one more. A reason never repeats a key or a value from the
+// summary: it is shown to a person and sent back to the agent, so it holds Tandem's own words only.
 const object = (fields: Record<string, Check>, optional: readonly string[] = []): Check => (v, at) => {
   if (typeof v !== 'object' || v === null || Array.isArray(v)) return `${at || 'the summary'} is not an object`
   const o = v as Record<string, unknown>
   const name = (k: string) => (at ? `${at}.${k}` : k)
-  for (const k of Object.keys(o)) if (!Object.hasOwn(fields, k)) return `${name(k.slice(0, 40))} is not a field of ${at || 'a summary'}`
+  if (Object.keys(o).some((k) => !Object.hasOwn(fields, k))) return `${at || 'the summary'} has an unknown field`
   for (const [k, check] of Object.entries(fields)) {
     if (!Object.hasOwn(o, k)) {
       if (optional.includes(k)) continue
