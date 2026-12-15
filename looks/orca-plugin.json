@@ -4,7 +4,7 @@
   "name": "Tandem looks (mock)",
   "version": "0.0.1",
   "description": "Static mocks of three look directions for Tandem. Not product code.",
-  "engines": { "orca": ">=1.4.276" },
+  "engines": { "orca": ">=1.4.309" },
   "execution": "sandboxed-ui",
   "pluginApi": 1,
   "contributes": {

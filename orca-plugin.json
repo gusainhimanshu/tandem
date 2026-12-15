@@ -6,7 +6,7 @@
   "description": "People and AI agents review pull requests together: an AI summary, line comments and approvals on GitHub, GitLab and Bitbucket.",
   "license": "MIT",
   "engines": {
-    "orca": ">=1.4.276"
+    "orca": ">=1.4.309"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,

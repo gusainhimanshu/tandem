@@ -205,3 +205,52 @@ test('a refused certificate is named, in Node\'s own fixed word; any other failu
   }
   for (const code of ['ECONNREFUSED', 'ENOTFOUND', 'UND_ERR_CONNECT_TIMEOUT', undefined, 5, '<img src=x> CERT', 'CERT '.repeat(50)]) assert.equal(await said(code), 'GET a.test failed: no answer')
 })
+
+test('HTTPS: a host that takes the connection and never answers ends in time with "no answer", and no token in the error', async () => {
+  const sockets: import('node:net').Socket[] = []
+  const silent = createServer(() => {}) // accepts, never answers
+  silent.on('connection', (s) => sockets.push(s))
+  await new Promise<void>((r) => silent.listen(0, '127.0.0.1', r))
+  const port = (silent.address() as { port: number }).port
+  const fetchFn: typeof fetch = (input, init) => fetch(String(input).replace('https://a.test', `http://127.0.0.1:${port}`), init)
+  try {
+    const t = httpsTransport(fetchFn, 'https://a.test', `Bearer ${TOKEN}`, 50)
+    const started = Date.now()
+    const error = await t({ method: 'GET', path: '/user' }).then(() => assert.fail('answered'), (e) => e as Error)
+    assert.ok(error instanceof HostError)
+    assert.match(error.message, /no answer/)
+    assert.ok(!String(error).includes(TOKEN))
+    assert.ok(Date.now() - started < 5000)
+  } finally {
+    for (const s of sockets) s.destroy()
+    silent.close()
+  }
+})
+
+test('a write with no answer says it may have been posted, never only "no answer"; a read stays "no answer"', async () => {
+  const silent = (async () => {
+    throw new Error('timed out')
+  }) as typeof fetch
+  const t = httpsTransport(silent, 'https://a.test', `Bearer ${TOKEN}`)
+  await assert.rejects(t({ method: 'GET', path: '/user' }), /^HostError: GET a.test failed: no answer$/)
+  for (const method of ['POST', 'PATCH', 'PUT', 'DELETE'] as const) {
+    await assert.rejects(t({ method, path: '/x', body: {} }), /no answer in time\. It may have been posted: look on the host before you send it again\./)
+  }
+})
+
+test('"may have been posted" is for writes only, on both transports: not for GitHub GraphQL reads, and also for a stopped gh or glab', async () => {
+  const silent = (async () => {
+    throw new Error('timed out')
+  }) as typeof fetch
+  const https = httpsTransport(silent, 'https://a.test', `Bearer ${TOKEN}`)
+  await assert.rejects(https({ method: 'POST', path: '/graphql', body: { query: 'q' } }), /^HostError: POST a.test failed: no answer$/)
+  const stopped: Run = async () => ({ code: null, stdout: '', stderr: '' }) // killed when its time ran out
+  for (const cmd of ['gh', 'glab'] as const) {
+    const cli = cliTransport(stopped, cmd, 'github.com')
+    await assert.rejects(cli({ method: 'POST', path: '/repos/o/r/issues/1/comments', body: { body: 'x' } }), new RegExp(`^HostError: ${cmd} api POST failed: no answer in time\\. It may have been posted: look on the host before you send it again\\.$`))
+    await assert.rejects(cli({ method: 'GET', path: '/user' }), new RegExp(`^HostError: ${cmd} api GET failed: no answer$`))
+    await assert.rejects(cli({ method: 'POST', path: '/graphql', body: { query: 'q' } }), new RegExp(`^HostError: ${cmd} api POST failed: no answer$`))
+  }
+  const exited: Run = async () => ({ code: 1, stdout: '', stderr: '' })
+  await assert.rejects(cliTransport(exited, 'gh', 'github.com')({ method: 'POST', path: '/x', body: {} }), /^HostError: gh api POST failed \(exit 1\)$/)
+})

@@ -24,10 +24,11 @@ const form = atom({ kind: 'github' as HostKind, host: 'github.com', email: '', b
 // It is emptied the moment it is sent, and whenever the host kind or host changes.
 const token = atom({ value: '', for: '' })
 
-const KIND: Record<HostKind, { label: string; host: string; cli?: string }> = {
-  github: { label: 'GitHub', host: 'github.com', cli: 'gh' },
-  gitlab: { label: 'GitLab', host: 'gitlab.com', cli: 'glab' },
-  bitbucket: { label: 'Bitbucket Cloud', host: 'bitbucket.org' },
+// `needs`: what a token must allow, per host (docs/domain.md, "Auth"). A token that can only read signs in but cannot post.
+const KIND: Record<HostKind, { label: string; host: string; cli?: string; needs: string }> = {
+  github: { label: 'GitHub', host: 'github.com', cli: 'gh', needs: 'A fine-grained token needs Pull requests read and write, Contents read and Issues read; a classic token needs repo.' },
+  gitlab: { label: 'GitLab', host: 'gitlab.com', cli: 'glab', needs: 'The token needs the api scope; read_api cannot post.' },
+  bitbucket: { label: 'Bitbucket Cloud', host: 'bitbucket.org', needs: 'The API token needs read:pullrequest, write:pullrequest, read:repository and read:user (all :bitbucket).' },
 }
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
@@ -40,15 +41,19 @@ const urlOf = (text: string) => {
     return null
   }
 }
-const hostOf = (text: string) => urlOf(text)?.host.toLowerCase() ?? ''
+const hostOf = (text: string) => urlOf(text)?.host.toLowerCase().replace(/\.(?=:|$)/, '') ?? '' // as the worker names it: no trailing dot
+// A host the user added (a GitLab of their own): forgetting its token forgets the host too.
+const added = (h: { host: string }) => !Object.values(KIND).some((k) => k.host === h.host)
+const canForget = (h: Host) => h.tokenStored || added(h) // every added host can be taken out again
 
 // Only the answer to the latest request counts: an older one that arrives late is dropped.
 let authSeq = 0
 let prsSeq = 0
-async function loadAuth() {
+// fresh: a person asked (Check now, Try again, Connect), so the worker asks a "not signed in" host again.
+async function loadAuth(fresh = false) {
   const n = ++authSeq
   try {
-    const hosts = (await plugin.request('auth.status')).hosts
+    const hosts = (await plugin.request('auth.status', { fresh })).hosts
     if (n === authSeq) set(auth, { state: 'ok', value: hosts })
   } catch (e) {
     if (n === authSeq) set(auth, { state: 'error', message: message(e) })
@@ -63,10 +68,10 @@ async function loadPrs() {
     if (n === prsSeq) set(prs, { state: 'error', message: message(e) })
   }
 }
-function reload() {
+function reload(fresh = true) {
   set(auth, { state: 'loading' })
   set(prs, { state: 'loading' })
-  return Promise.all([loadAuth(), loadPrs()])
+  return Promise.all([loadAuth(fresh), loadPrs()])
 }
 
 const clearToken = () => set(token, { value: '', for: '' })
@@ -74,7 +79,7 @@ const clearToken = () => set(token, { value: '', for: '' })
 export function setup(ctx: PanelContext) {
   clearToken()
   ctx.subscriptions.push(plugin.on('prs.changed', () => void loadPrs()))
-  void reload()
+  void reload(false) // opening the panel is a load, not a person asking again
   return clearToken
 }
 
@@ -83,8 +88,10 @@ async function connect() {
   const t = read(token)
   const secret = t.value.trim() // a pasted token often brings spaces or a newline
   const email = f.email.trim()
+  // GitLab may go without a token: adding the address is enough when glab is signed in to it.
+  const noToken = !secret && f.kind === 'gitlab'
   const errors = {
-    tokenError: !secret ? 'Paste a token first.' : t.for !== target(f) ? 'The host changed: paste the token again.' : '',
+    tokenError: noToken ? '' : !secret ? 'Paste a token first.' : t.for !== target(f) ? 'The host changed: paste the token again.' : '',
     emailError: f.kind === 'bitbucket' && !/^[^\s@]+@[^\s@]+$/.test(email) ? 'Enter the email of your Atlassian account.' : '',
     error: f.kind === 'gitlab' && !hostOf(f.host) ? 'Enter the GitLab address, such as gitlab.example.com.' : '',
   }
@@ -94,21 +101,35 @@ async function connect() {
   }
   clearToken() // cleared as it is sent, whatever the answer
   update(form, (p) => ({ ...p, busy: true, emailError: '', tokenError: '', error: '' }))
+  let host = f.kind === 'gitlab' ? hostOf(f.host) : f.host
+  let addedNow = false // only a host this press added is taken out again when it fails
   try {
-    let host = f.kind === 'gitlab' ? hostOf(f.host) : f.host
     const known = read(auth)
     if (f.kind === 'gitlab' && !(known.state === 'ok' && known.value.some((h) => h.host === host))) {
       // A GitLab may live under a path (https://code.example.org/gitlab): keep it.
       const path = urlOf(f.host)?.pathname.replace(/\/+$/, '') ?? ''
-      host = (await plugin.request('hosts.add', { webUrl: `https://${host}${path}` })).host
+      const answer = await plugin.request('hosts.add', { webUrl: `https://${host}${path}` })
+      host = answer.host
+      addedNow = answer.added // false when the worker had it listed already (an out-of-date list here)
     }
-    await plugin.request('auth.setToken', { host, kind: f.kind, token: secret, ...(f.kind === 'bitbucket' ? { email } : {}) })
+    if (noToken) {
+      // With no token, glab must be signed in to exactly this host; else nothing is kept and the form says why.
+      const row = (await plugin.request('auth.status', { fresh: true })).hosts.find((h) => h.host === host)
+      if (row?.source !== 'cli') {
+        // A host that did not answer says so; only a real "no" says glab is not signed in.
+        throw new Error(row?.problem ?? `glab is not signed in to ${host}. Paste a token for it, or run glab auth login --hostname ${host} and connect again.`)
+      }
+    } else {
+      await plugin.request('auth.setToken', { host, kind: f.kind, token: secret, ...(f.kind === 'bitbucket' ? { email } : {}) })
+    }
     update(form, (p) => ({ ...p, busy: false }))
     set(showForm, false)
     await reload()
   } catch (e) {
+    if (addedNow) await plugin.request('auth.clearToken', { host }).catch(() => {}) // also forgets the host it added
     // A worker message should never hold the token; mask it here too, so a slip cannot reach the screen.
-    update(form, (p) => ({ ...p, busy: false, error: message(e).split(secret).join('•••') }))
+    update(form, (p) => ({ ...p, busy: false, error: secret ? message(e).split(secret).join('•••') : message(e) }))
+    await loadAuth(true) // the panel's list is the worker's again, whatever happened
   }
 }
 
@@ -148,10 +169,12 @@ async function forget(host: string) {
   try {
     await plugin.request('auth.clearToken', { host })
     update(auth, (a) =>
-      a.state === 'ok' ? { ...a, value: a.value.map((h) => (h.host === host ? { ...h, source: 'none' as const, login: undefined, problem: undefined, tokenStored: false } : h)) } : a,
+      a.state === 'ok'
+        ? { ...a, value: a.value.filter((h) => !(h.host === host && added(h))).map((h) => (h.host === host ? { ...h, source: 'none' as const, login: undefined, problem: undefined, tokenStored: false } : h)) }
+        : a,
     )
   } catch (e) {
-    set(notice, `Could not forget the token for ${host}: ${message(e)}`)
+    set(notice, `Could not forget ${added({ host }) ? host : `the token for ${host}`}: ${message(e)}`)
   } finally {
     set(forgetBusy, false)
     set(forgetting, '')
@@ -175,6 +198,10 @@ function ToolsOff({ why }: { why: 'port' | 'tripwire' }) {
             Tandem got a call with no Orca announcement, so it turned its agent tools off. Another program on this computer
             can cause this, and so can an agent's call that was waiting while Tandem or Orca restarted.
           </Text>
+          <Text>
+            An agent in an Orca chat session or on an SSH or WSL host also causes this: Tandem's tools work only for Claude
+            Code and Codex in a local Orca terminal.
+          </Text>
           <Text>Check what was running at the time before you resume.</Text>
           <Row gap="sm">
             <Button size="xs" variant="solid" disabled={busy} onPress={resume}>{busy ? 'Resuming…' : 'Resume agent tools'}</Button>
@@ -190,7 +217,7 @@ function Failed({ what, why }: { what: string; why: string }) {
     <Box border="danger" radius="md" padding="sm" gap="xs">
       <Text weight="semibold">{what}</Text>
       <Text muted>{why}</Text>
-      <Row gap="sm"><Button size="xs" variant="outline" icon="refresh" onPress={reload}>Try again</Button></Row>
+      <Row gap="sm"><Button size="xs" variant="outline" icon="refresh" onPress={() => reload()}>Try again</Button></Row>
     </Box>
   )
 }
@@ -240,6 +267,7 @@ function Approvals({ repos }: { repos: { repo: Repo; agentsMayApprove: boolean }
         automations and agents started by other agents. An AI review Tandem runs never approves. Text in a pull request, its
         comments or its issues can sway an agent. Pull requests from forks are excluded.
       </Text>
+      <Text size="xs" weight="semibold">Do not turn this on where an approval merges a pull request by itself.</Text>
       {repos.map((e) => (
         <Stack key={repoKey(e.repo)} gap="xs">
           <Text size="xs" weight="semibold">{`${e.repo.host}/${e.repo.path}`}</Text>
@@ -321,7 +349,7 @@ function Pulls({ anySignedIn }: { anySignedIn: boolean }) {
       ) : null}
       <Row justify="between" align="center">
         <Text muted size="xs">Next hourly check <RelativeTime at={nextCheckAt} /></Text>
-        <Button size="xs" variant="ghost" icon="refresh" onPress={loadPrs}>Check now</Button>
+        <Button size="xs" variant="ghost" icon="refresh" onPress={() => reload()}>Check now</Button>
       </Row>
       {repos?.length ? <Approvals repos={repos} /> : null}
     </Stack>
@@ -335,8 +363,9 @@ function ConnectForm() {
     <Box border radius="md" padding="sm" gap="sm">
       <Heading level={3}>Connect a host</Heading>
       <Text muted size="xs">
-        Signing in to gh or glab is enough. Otherwise paste a token. Tandem sends it only to that host and keeps it in Orca's
-        encrypted secrets, or only until Orca restarts on a computer with no keychain.
+        Signing in to gh or glab is enough; for a GitLab of your own that glab is signed in to, enter its address and leave
+        the token empty. Otherwise paste a token. Tandem sends it only to that host and keeps it in Orca's encrypted
+        secrets, or only until Orca restarts on a computer with no keychain.
       </Text>
       <Select
         label="Host kind"
@@ -377,6 +406,7 @@ function ConnectForm() {
           }}
           onSubmit={() => void connect()}
         />
+        <Text muted size="xs">{KIND[f.kind].needs}</Text>
         {f.tokenError ? <Text tone="danger" size="xs">{f.tokenError}</Text> : null}
       </Stack>
       {f.error ? <Text tone="danger">{f.error}</Text> : null}
@@ -389,12 +419,12 @@ function ConnectForm() {
 
 function ForgetToken({ host }: { host: string }) {
   if (read(forgetting) !== host) {
-    return <Button size="xs" variant="ghost" onPress={() => set(forgetting, host)}>Forget token</Button>
+    return <Button size="xs" variant="ghost" onPress={() => set(forgetting, host)}>{added({ host }) ? 'Forget host' : 'Forget token'}</Button>
   }
   const busy = read(forgetBusy)
   return (
     <Stack gap="xs">
-      <Text size="xs">{`Forget the token for ${host}? Tandem will ask for one again.`}</Text>
+      <Text size="xs">{added({ host }) ? `Forget ${host}, and its token if one is kept? Add it again to use it.` : `Forget the token for ${host}? Tandem will ask for one again.`}</Text>
       <Row gap="sm">
         <Button size="xs" variant="solid" tone="danger" disabled={busy} onPress={() => forget(host)}>{busy ? 'Forgetting…' : 'Forget'}</Button>
         <Button size="xs" variant="ghost" disabled={busy} onPress={() => set(forgetting, '')}>Keep it</Button>
@@ -420,16 +450,16 @@ function Hosts() {
               icon={signedIn(h) ? 'check' : 'warning'}
               title={h.host}
               description={
-                !signedIn(h) ? (h.tokenStored ? 'Not signed in.' : 'Not signed in. Press to connect.')
+                !signedIn(h) ? (canForget(h) ? 'Not signed in.' : 'Not signed in. Press to connect.')
                 : h.source === 'cli' ? `Signed in with ${KIND[h.kind].cli} as ${h.login}`
                 : h.kind !== 'github' ? 'Signed in with a token' // Bitbucket's login is an account id, a GitLab project token's a bot name: both read like the token itself
                 : `Signed in with a token as ${h.login}`
               }
-              onPress={signedIn(h) || h.tokenStored ? undefined : () => pickHost(h.kind, h.host)} // a pressable row cannot hold the Forget button
+              onPress={signedIn(h) || canForget(h) ? undefined : () => pickHost(h.kind, h.host)} // a pressable row cannot hold the Forget button
             >
               {h.problem ? <Text tone="warning" size="xs">{h.problem}</Text> : null}
-              {!signedIn(h) && h.tokenStored ? <Button size="xs" variant="outline" onPress={() => pickHost(h.kind, h.host)}>{`Connect ${h.host}`}</Button> : null}
-              {h.tokenStored ? <ForgetToken host={h.host} /> : null}
+              {!signedIn(h) && canForget(h) ? <Button size="xs" variant="outline" onPress={() => pickHost(h.kind, h.host)}>{`Connect ${h.host}`}</Button> : null}
+              {canForget(h) ? <ForgetToken host={h.host} /> : null}
             </ListItem>
           ))}
         </List>

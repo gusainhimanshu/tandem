@@ -39,7 +39,8 @@ export function cliTransport(run: Run, cmd: 'gh' | 'glab', host: string): Transp
     args.push(request.path)
     const result = await run(cmd, args, request.body === undefined ? {} : { input: JSON.stringify(request.body) })
     const parsed = parseIncluded(result.stdout)
-    if (!parsed) throw new HostError(`${cmd} api ${request.method} failed (exit ${String(result.code)})`)
+    // No exit code: the program was stopped (its time ran out), so a write may have reached the host.
+    if (!parsed) throw new HostError(`${cmd} api ${request.method} failed${result.code === null ? `: ${noAnswer(request)}` : ` (exit ${String(result.code)})`}`)
     return parsed
   }
 }
@@ -68,8 +69,15 @@ function refusedCertificate(error: unknown): string {
 
 // `fetch` with the stored credential in `Authorization` only. `base` is the API root, https only. A
 // redirect is followed only to the same scheme, host and port; any other is refused unfollowed, so
-// the credential never leaves that origin.
-export function httpsTransport(fetchFn: typeof fetch, base: string, authorization: string): Transport {
+// the credential never leaves that origin. A request, redirects and body included, ends after `timeoutMs`:
+// a host that takes the connection and never answers must not hold up the panel or the review queue.
+export const HTTPS_TIMEOUT_MS = 30_000
+// A write with no answer may still have reached the host: never call it "not sent".
+const noAnswer = (request: Request) =>
+  request.method !== 'GET' && request.path !== '/graphql' // GitHub's GraphQL reads are POSTs
+    ? 'no answer in time. It may have been posted: look on the host before you send it again.'
+    : 'no answer'
+export function httpsTransport(fetchFn: typeof fetch, base: string, authorization: string, timeoutMs = HTTPS_TIMEOUT_MS): Transport {
   const origin = new URL(base).origin
   if (!base.startsWith('https://') || base.endsWith('/')) throw new HostError('refused: an API root that is not https')
   return async (request) => {
@@ -77,16 +85,17 @@ export function httpsTransport(fetchFn: typeof fetch, base: string, authorizatio
     let url = new URL(base + request.path)
     let method: string = request.method
     let body = request.body === undefined ? undefined : JSON.stringify(request.body)
+    const signal = AbortSignal.timeout(timeoutMs)
     for (let hop = 0; ; hop++) {
       if (url.protocol !== 'https:' || url.origin !== origin) throw new HostError('refused: a request to another origin')
       const headers: Record<string, string> = { Authorization: authorization, Accept: 'application/json', 'User-Agent': 'tandem' }
       if (body !== undefined) headers['Content-Type'] = 'application/json'
       let response: globalThis.Response
       try {
-        response = await fetchFn(url, { method, headers, body, redirect: 'manual' })
+        response = await fetchFn(url, { method, headers, body, redirect: 'manual', signal })
       } catch (error) {
         const code = refusedCertificate(error)
-        throw new HostError(`${request.method} ${url.host} failed: ${code ? `its certificate was refused (${code}), so nothing was sent. A security program or proxy may be inspecting HTTPS` : 'no answer'}`)
+        throw new HostError(`${request.method} ${url.host} failed: ${code ? `its certificate was refused (${code}), so nothing was sent. A security program or proxy may be inspecting HTTPS` : noAnswer(request)}`)
       }
       const location = response.headers.get('location')
       if (response.status >= 300 && response.status < 400 && location !== null) {
@@ -102,7 +111,11 @@ export function httpsTransport(fetchFn: typeof fetch, base: string, authorizatio
       }
       const out: Record<string, string> = {}
       response.headers.forEach((value, key) => (out[key] = value))
-      return { status: response.status, headers: out, body: await response.text() }
+      try {
+        return { status: response.status, headers: out, body: await response.text() }
+      } catch {
+        throw new HostError(`${request.method} ${url.host} failed: ${noAnswer(request)}`, response.status)
+      }
     }
   }
 }
