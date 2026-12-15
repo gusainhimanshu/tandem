@@ -63,6 +63,10 @@ for (const kind of ['github', 'gitlab', 'bitbucket'] as HostKind[]) {
       assert.deepEqual(await adapter.pullRequestForBranch(c.repo, c.branch, expected.pullRequest.head.sha), { ...c.repo, number: expected.branchNumber })
     })
 
+    await t.test('awaitingMyReview', async () => {
+      assert.deepEqual(await adapter.awaitingMyReview([c.repo]), expected.awaitingNumbers.map((number: number) => ({ ...c.repo, number })))
+    })
+
     await t.test('pullRequest', async () => {
       const pr = await adapter.pullRequest(ref)
       assert.deepEqual(pr.ref, ref)

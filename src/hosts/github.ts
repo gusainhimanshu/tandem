@@ -1,8 +1,8 @@
 // The GitHub adapter (tasks 2, 7, 9, 10). Built here: me, pullRequestForBranch, pullRequest, files,
-// threads, comment, editComment, context, approve, requestChanges. awaitingMyReview throws "not built" until its task. Calls are the ones docs/domain.md names.
+// threads, comment, editComment, context, approve, requestChanges, awaitingMyReview. Calls are the ones docs/domain.md names.
 import type { Json } from '../core/deps.ts'
 import type { Anchor, ChangedFile, Comment, PullRequest, PullRequestRef, Repo, Thread, Verdict } from '../core/model.ts'
-import { notBuilt, type HostAdapter, type MakeAdapter } from './adapter.ts'
+import type { HostAdapter, MakeAdapter } from './adapter.ts'
 import { HostError, type Request, type Response, type Transport } from './transport.ts'
 
 const API = 'https://api.github.com'
@@ -381,6 +381,22 @@ export const github: MakeAdapter = (transport: Transport): HostAdapter => {
       }
     },
 
-    awaitingMyReview: notBuilt
+    // My teams' requests included. An item is taken only with a repository address on this API and a plain owner/name.
+    // shortcut: the 100 changed last; read more pages if someone has more than that waiting.
+    async awaitingMyReview() {
+      const items = (await get(`/search/issues?q=${encodeURIComponent('is:pr is:open review-requested:@me').replaceAll('%20', '+')}&sort=updated&per_page=100`))?.items
+      if (!Array.isArray(items)) throw new HostError('GitHub: a list that is not a list')
+      return items.flatMap((item): PullRequestRef[] => {
+        const url = str(item?.repository_url)
+        const ref: PullRequestRef = { kind: 'github', host: 'github.com', path: url.slice(`${API}/repos/`.length), number: item?.number }
+        if (!url.startsWith(`${API}/repos/`)) return []
+        try {
+          prPath(ref)
+          return [ref]
+        } catch {
+          return []
+        }
+      })
+    }
   }
 }

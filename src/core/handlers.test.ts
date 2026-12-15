@@ -7,8 +7,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createComments } from '../handlers/comments.ts'
-import { createPulls, LIST_LIMITS, pointerName } from '../handlers/pulls.ts'
+import { createPulls, LIST_LIMITS, pointerName, WAITING_MS } from '../handlers/pulls.ts'
 import type { HostAdapter } from '../hosts/adapter.ts'
+import { HostError } from '../hosts/transport.ts'
 import type { Deps, Run, Workspace } from './deps.ts'
 import type { Comment, PullRequestRef } from './model.ts'
 
@@ -45,6 +46,7 @@ function fakeAdapter(over: Partial<HostAdapter> = {}): HostAdapter {
     pullRequest: async () => ({ ref, title: 'Fix it', head: { sha: HEAD, branch: 'b' }, base: { sha: 'd'.repeat(40), branch: 'main' } }),
     files: async () => ({ files: [{ path: 'a.ts', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1,0 +1,1 @@\n+x' }], complete: true }),
     threads: async () => ({ threads: [], more: 0 }),
+    awaitingMyReview: async () => [],
     ...over
   } as HostAdapter
 }
@@ -196,6 +198,7 @@ test('prs.list gives the open pull request of each local workspace branch once, 
   const seen: string[] = []
   const { deps, logs } = fakeDeps([ws(a, 'a'), ws(a, 'a2'), ws(b, 'b'), { ...ws(a, 'no-branch'), branch: null }])
   const pulls = createPulls(deps, async (repo) => {
+    if (repo.path === '') return fakeAdapter()
     if (repo.path === 'o/fail') throw new Error('secret-looking detail')
     return fakeAdapter({ pullRequestForBranch: async (_r, branch, head) => (seen.push(`${branch}@${head}`), ref) })
   })
@@ -301,6 +304,7 @@ function manyWorkspaces(n: number, opts: { remote?: (i: number) => string | null
   }
   const hostCalls: string[] = []
   const adapterFor = async (repo: { path: string }) => {
+    if (repo.path === '') throw new HostError('Not signed in', 401) // the waiting list has its own tests
     hostCalls.push(repo.path)
     const number = Number(repo.path.slice('o/r'.length))
     const r = { ...ref, path: repo.path, number: number + 1 }
@@ -385,4 +389,85 @@ test('prs.list: the focused workspace may use the whole deadline, the others onl
   assert.equal(out.mine[0]!.title, 'PR 2', 'the focused one, slow but within the deadline, is listed first')
   assert.ok(!out.mine.some((r) => r.title === 'PR 4'))
   assert.equal(out.unchecked, 1)
+})
+
+// ---- the waiting list (task 10) ----
+
+const waitingRef = (number: number): PullRequestRef => ({ kind: 'github', host: 'github.com', path: 'x/y', number })
+// GitHub is signed in; every other host is not.
+const onGitHub = (over: Partial<HostAdapter>) => async (repo: { kind: string }) => {
+  if (repo.kind !== 'github') throw new HostError('Not signed in', 401)
+  return fakeAdapter(over)
+}
+const readPr: HostAdapter['pullRequest'] = async (r) => ({ ref: r, title: `PR ${r.number}`, head: { sha: HEAD, branch: 'b' } }) as never
+
+test('prs.list: the pull requests waiting for my review, in any repository, with the state of their review', async () => {
+  const { deps, store } = fakeDeps([])
+  store.set('run:github.com/x/y#2', { ref: waitingRef(2), headSha: HEAD, state: 'done', risks: 3 })
+  store.set('run:github.com/x/y#3', { ref: waitingRef(3), headSha: 'e'.repeat(40), state: 'done', risks: 0 }) // of an older head
+  const out = await createPulls(deps, onGitHub({ awaitingMyReview: async () => [1, 2, 3].map(waitingRef), pullRequest: readPr })).list()
+  assert.deepEqual(out.waiting, [
+    { ref: waitingRef(1), title: 'PR 1', updatedAt: 1000 },
+    { ref: waitingRef(2), title: 'PR 2', updatedAt: 1000, review: { state: 'done', risks: 3 } },
+    { ref: waitingRef(3), title: 'PR 3', updatedAt: 1000 }
+  ])
+  assert.equal(out.unchecked, undefined)
+})
+
+test('prs.list: a waiting pull request that cannot be read is still listed, and the others are', async () => {
+  const pulls = createPulls(fakeDeps([]).deps, onGitHub({
+    awaitingMyReview: async () => [1, 2, 3].map(waitingRef),
+    pullRequest: async (r) => (r.number === 1 ? new Promise(() => {}) : r.number === 2 ? Promise.reject(new HostError('502')) : readPr(r))
+  }), undefined, { LOOKUPS: 2, EACH_MS: 30, ALL_MS: 500 })
+  assert.deepEqual((await pulls.list()).waiting.map((r) => [r.ref.number, r.title]), [[1, '(title not read)'], [2, '(title not read)'], [3, 'PR 3']])
+})
+
+test('prs.list: a waiting list that fails or hangs never reads as none waiting; a host with no sign-in does not count', async () => {
+  for (const awaitingMyReview of [() => Promise.reject(new HostError('502')), () => new Promise<never>(() => {})]) {
+    const out = await createPulls(fakeDeps([]).deps, onGitHub({ awaitingMyReview }), undefined, { LOOKUPS: 2, EACH_MS: 30, ALL_MS: 500 }).list()
+    assert.deepEqual([out.waiting, out.unchecked], [[], 1])
+  }
+  const signedOut = await createPulls(fakeDeps([]).deps, async () => { throw new HostError('Not signed in', 401) }).list()
+  assert.deepEqual([signedOut.waiting, signedOut.unchecked], [[], undefined])
+})
+
+test('prs.list: the host is not asked again for each step of a review, but the review state is fresh', async () => {
+  let now = 1000
+  let asked = 0
+  const { deps, store } = fakeDeps([], { now: () => now })
+  const pulls = createPulls(deps, onGitHub({ awaitingMyReview: async () => (asked++, [waitingRef(1)]), pullRequest: readPr }))
+  await pulls.list()
+  store.set('run:github.com/x/y#1', { ref: waitingRef(1), headSha: HEAD, state: 'running' })
+  assert.deepEqual((await pulls.list()).waiting[0]!.review, { state: 'running' })
+  assert.equal(asked, 1)
+  now += WAITING_MS
+  await pulls.list()
+  assert.equal(asked, 2)
+})
+
+test('prs.list: Bitbucket is given the repositories open in Orca, each once; the other hosts need none', async () => {
+  const asked: Record<string, unknown> = {}
+  const f = manyWorkspaces(3, { remote: (i) => `https://bitbucket.org/${i === 2 ? 'o/other' : 'O/r'}` })
+  const pulls = createPulls(fakeDeps(f.workspaces, { run: f.fakeRun }).deps, async ({ kind }) => fakeAdapter({ pullRequestForBranch: async () => null, awaitingMyReview: async (repos) => ((asked[kind] = repos.map((r) => r.path)), []) }))
+  await pulls.list()
+  assert.deepEqual(asked, { github: [], gitlab: [], bitbucket: ['O/r', 'o/other'] })
+})
+
+test('prs.list says when the next hourly check is: an hour after the last, or now when none ran or it is due', async () => {
+  const { deps, store } = fakeDeps([], { now: () => 10 * 60 * 60_000 })
+  const next = async () => (await createPulls(deps, onGitHub({})).list()).nextCheckAt / 60_000
+  assert.equal(await next(), 600)
+  store.set('hourly', { lastAt: 570 * 60_000 })
+  assert.equal(await next(), 630)
+  store.set('hourly', { lastAt: 530 * 60_000 })
+  assert.equal(await next(), 600)
+})
+
+test('review.open: a look-alike letter (the Kelvin sign) in a repository name is another repository', async (t) => {
+  const dir = gitRepo('https://github.com/o/K8s')
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const { deps, opened } = fakeDeps([ws(dir)], { run: async (cmd, args, o) => (args[0] === 'remote' ? { code: 0, stdout: 'https://github.com/o/\u212A8s', stderr: '' } : run(cmd, args, o)) })
+  const pulls = createPulls(deps, async () => fakeAdapter())
+  await assert.rejects(pulls.open({ ref: { ...ref, path: 'o/k8s' } }), /as a local project first/)
+  assert.deepEqual(opened, [])
 })

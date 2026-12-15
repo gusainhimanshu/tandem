@@ -253,3 +253,24 @@ test('threads: a comment with a summary marker says when anyone but its author e
     assert.deepEqual(threads.map((t) => t.comments[0]!.editedByOther), [true, true, true, true, true, undefined], how)
   }
 })
+
+test('awaitingMyReview: one search over every repository; an item that names no pull request of a GitHub repository is left out', async () => {
+  const on = (repository_url: unknown, number: unknown) => ({ repository_url, number })
+  const { transport, sent } = fake(() => ({
+    items: [
+      on('https://api.github.com/repos/a/b', 1),
+      on('https://api.github.com/repos/c/d.e', 2),
+      on('https://evil.example/repos/a/b', 3),
+      on('https://api.github.com/repos/a/../b', 4),
+      on('https://api.github.com/repos/a/..', 5),
+      on('https://api.github.com/repos/a/b', '6'),
+      on(undefined, 7),
+      null
+    ]
+  }))
+  const gh = { kind: 'github', host: 'github.com' }
+  assert.deepEqual(await github(transport).awaitingMyReview([]), [{ ...gh, path: 'a/b', number: 1 }, { ...gh, path: 'c/d.e', number: 2 }])
+  assert.equal(sent.length, 1)
+  assert.equal(new URL(sent[0]!.path, 'https://x').searchParams.get('q'), 'is:pr is:open review-requested:@me')
+  await assert.rejects(github(fake(() => ({ message: 'no list' })).transport).awaitingMyReview([]), /list/)
+})
