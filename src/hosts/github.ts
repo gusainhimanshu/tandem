@@ -1,9 +1,9 @@
 // The GitHub adapter (tasks 2, 7, 9, 10). Built here: me, pullRequestForBranch, pullRequest, files,
-// threads, comment, approve, requestChanges. The rest throw "not built" until their task. Calls are the ones docs/domain.md names.
+// threads, comment, editComment, context, approve, requestChanges. awaitingMyReview throws "not built" until its task. Calls are the ones docs/domain.md names.
 import type { Json } from '../core/deps.ts'
 import type { Anchor, ChangedFile, Comment, PullRequest, PullRequestRef, Repo, Thread, Verdict } from '../core/model.ts'
 import { notBuilt, type HostAdapter, type MakeAdapter } from './adapter.ts'
-import { HostError, type Request, type Transport } from './transport.ts'
+import { HostError, type Request, type Response, type Transport } from './transport.ts'
 
 const API = 'https://api.github.com'
 const MAX_PAGES = 100
@@ -13,6 +13,8 @@ const MAX_FILES = 3000 // GET …/files stops here
 // octocat/Hello-World#1 comments: 3.5 s), so 8 pages (up to ~800 comments) take ~7 s and leave room for
 // slower links and the reads beside it. Eight calls per open is nothing against GitHub's 5,000 an hour.
 export const THREAD_PAGES = 8
+// What context() gives a review agent at most: bytes of README, of README and docs together, and of one issue.
+export const CONTEXT = { README: 8 * 1024, ALL: 16 * 1024, DOCS: 5, ISSUE: 4 * 1024, MERGED: 20 } as const
 
 // Ids from the caller are checked before they become part of a path.
 const OWNER_REPO = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/
@@ -32,6 +34,9 @@ function prPath(ref: PullRequestRef): string {
 
 const str = (x: unknown): string => (typeof x === 'string' ? x : '')
 const num = (x: unknown): number => (typeof x === 'number' && Number.isFinite(x) ? x : 0)
+// A file from the contents API as text, at most max bytes, with no half character at the cut.
+const fileText = (file: any, max: number): string =>
+  file?.encoding === 'base64' ? Buffer.from(str(file.content), 'base64').subarray(0, Math.max(0, max)).toString('utf8').replace(/\uFFFD$/, '') : ''
 const login = (user: any): string => str(user?.login) || 'ghost'
 
 const VERDICTS: Record<string, Verdict> = { APPROVED: 'approved', CHANGES_REQUESTED: 'changes_requested', DISMISSED: 'none' }
@@ -46,6 +51,11 @@ const THREADS_QUERY = `query($owner:String!,$name:String!,$number:Int!,$cursor:S
 // shortcut: the first 100 reviewers only; a pull request with more is not known to exist on GitHub, page it if one does.
 const VERDICTS_QUERY = `query($owner:String!,$name:String!,$number:Int!){
   repository(owner:$owner,name:$name){pullRequest(number:$number){latestOpinionatedReviews(first:100){nodes{author{login} state}}}}}`
+const ISSUES_QUERY = `query($owner:String!,$name:String!,$number:Int!){
+  repository(owner:$owner,name:$name){databaseId pullRequest(number:$number){
+    closingIssuesReferences(first:10){nodes{title body url repository{databaseId}}}}}}`
+const EDITS_QUERY = `query($ids:[ID!]!){nodes(ids:$ids){...on IssueComment{databaseId author{login}
+  userContentEdits(first:100){totalCount nodes{editor{login}}}}}}`
 const MORE_COMMENTS_QUERY = `query($id:ID!,$cursor:String){node(id:$id){...on PullRequestReviewThread{
   comments(first:100,after:$cursor){pageInfo{hasNextPage endCursor}nodes{${COMMENT_FIELDS}}}}}}`
 
@@ -55,6 +65,20 @@ export function nextPath(link: string | undefined): string | null {
   if (!match) return null
   if (!match[1]!.startsWith(`${API}/`)) throw new HostError('refused: a next page on another origin')
   return match[1]!.slice(API.length)
+}
+
+// Seconds to wait after a rate limit, or undefined when the answer is not one (a plain 403 is a missing
+// permission). docs/domain.md, "Rate limits": retry-after, else the primary limit's reset, else at least 60 s.
+// The reset is compared with the answer's own Date, so this computer's clock does not matter.
+function waitFor({ status, headers, body }: Response): number | undefined {
+  if (status !== 429 && status !== 403) return undefined
+  const wait = Number(headers['retry-after'] ?? NaN)
+  if (Number.isFinite(wait) && wait >= 0) return wait
+  const left = headers['x-ratelimit-remaining'] // above 0: the primary limit is not what was hit, and its reset says nothing
+  const reset = left === undefined || left === '0' ? Number(headers['x-ratelimit-reset'] ?? NaN) : NaN
+  if (status !== 429 && left !== '0' && !Number.isFinite(reset) && !/rate limit/i.test(body)) return undefined
+  const now = (Date.parse(headers['date'] ?? '') || Date.now()) / 1000
+  return Number.isFinite(reset) ? Math.max(1, Math.ceil(reset - now)) : 60
 }
 
 // GitHub's own words for a 422 (such as "Can not approve your own pull request"), so the person sees the
@@ -75,8 +99,7 @@ export const github: MakeAdapter = (transport: Transport): HostAdapter => {
   async function send(request: Request): Promise<{ json: any; link?: string }> {
     const response = await transport(request)
     if (response.status < 200 || response.status > 299) {
-      const wait = Number(response.headers['retry-after'])
-      const retryAfter = (response.status === 429 || response.status === 403) && Number.isFinite(wait) && wait >= 0 ? wait : undefined
+      const retryAfter = waitFor(response)
       const words = response.status === 422 ? refusal(response.body) : ''
       throw new HostError(`GitHub ${request.method} ${request.path.split('?')[0]} answered ${response.status}${words}`, response.status, retryAfter)
     }
@@ -258,9 +281,20 @@ export const github: MakeAdapter = (transport: Transport): HostAdapter => {
       }
       const reviews = await some(`${path}/reviews?per_page=100`)
       const issues = await some(`${repoPath(ref)}/issues/${ref.number}/comments?per_page=100`)
+      // Who edited the comments that carry a summary marker: a summary is adopted only if nobody but its author did.
+      // One more call, and only when there is such a comment; what it does not clear counts as edited by someone else, and
+      // if it fails nothing is cleared: a pull request must open without it.
+      const marked = issues.items.filter((c) => str(c.body).includes('tandem:v1 summary'))
+      const ids = marked.map((c) => str(c.node_id)).filter(Boolean).slice(-100)
+      const clear = new Set<unknown>()
+      for (const n of ids.length > 0 ? ((await graphql(EDITS_QUERY, { ids }).catch(() => null))?.nodes ?? []) : []) {
+        const edits = n?.userContentEdits
+        if (Array.isArray(edits?.nodes) && edits.totalCount === edits.nodes.length && edits.nodes.every((e: any) => e?.editor?.login && e.editor.login === n.author?.login)) clear.add(n.databaseId)
+      }
       // Pull-request-level comments and review bodies: one thread each, with no anchor.
       for (const c of issues.items) {
-        threads.push({ id: `issuecomment-${c.id}`, outdated: false, resolved: false, comments: [toComment(c, c.id)] })
+        const comment = { ...toComment(c, c.id), ...(marked.includes(c) ? { editedByOther: !clear.has(c.id) } : {}) }
+        threads.push({ id: `issuecomment-${c.id}`, outdated: false, resolved: false, comments: [comment] })
       }
       for (const r of reviews.items) {
         // Your own PENDING review is a draft, not something posted.
@@ -301,8 +335,52 @@ export const github: MakeAdapter = (transport: Transport): HostAdapter => {
       await send({ method: 'POST', path: `${prPath(ref)}/reviews`, body: { commit_id: headSha, event: 'REQUEST_CHANGES', body } })
     },
 
-    awaitingMyReview: notBuilt,
-    editComment: notBuilt,
-    context: notBuilt
+    // A comment on the whole pull request (Tandem's summary), by the id comment() gave.
+    async editComment(ref, id, body) {
+      prPath(ref)
+      if (!/^\d{1,20}$/.test(id)) throw new HostError('refused: not a comment id')
+      if (typeof body !== 'string' || body.trim() === '') throw new HostError('refused: an empty comment')
+      await send({ method: 'PATCH', path: `${repoPath(ref)}/issues/comments/${id}`, body: { body } })
+    },
+
+    // README and docs/*.md from the target branch, so a pull request cannot rewrite its own context. Linked issues
+    // of this repository only: another one may be private, and its text must not be copied in.
+    async context(ref) {
+      const [owner, name] = ref.path.split('/')
+      const base = repoPath(ref)
+      const branch = encodeURIComponent(str((await get(prPath(ref)))?.base?.ref))
+      const orNone = async <T>(read: Promise<T>): Promise<T | null> =>
+        read.catch((error) => {
+          if (error instanceof HostError && error.status === 404) return null
+          throw error
+        })
+      const [readmeFile, listing, closed, linked] = await Promise.all([
+        orNone(get(`${base}/readme?ref=${branch}`)),
+        orNone(get(`${base}/contents/docs?ref=${branch}`)),
+        get(`${base}/pulls?state=closed&sort=updated&direction=desc&per_page=50`),
+        graphql(ISSUES_QUERY, { owner: owner!, name: name!, number: ref.number })
+      ])
+      const readme = fileText(readmeFile, CONTEXT.README)
+      let left = CONTEXT.ALL - Buffer.byteLength(readme)
+      const docs: { path: string; text: string }[] = []
+      const files = (Array.isArray(listing) ? listing : []).filter((f) => f?.type === 'file' && /\.md$/i.test(str(f.name))).slice(0, CONTEXT.DOCS)
+      for (const f of files) {
+        if (left <= 0) break
+        const text = fileText(await orNone(get(`${base}/contents/docs/${encodeURIComponent(f.name)}?ref=${branch}`)), left)
+        left -= Buffer.byteLength(text)
+        docs.push({ path: `docs/${f.name}`, text })
+      }
+      const merged = (Array.isArray(closed) ? closed : []).filter((p) => p?.merged_at && Number.isSafeInteger(p.number)).slice(0, CONTEXT.MERGED)
+      const repo = linked.repository
+      const issues = (repo?.pullRequest?.closingIssuesReferences?.nodes ?? []).filter((i: any) => typeof repo.databaseId === 'number' && i?.repository?.databaseId === repo.databaseId)
+      return {
+        readme,
+        docs,
+        merged: merged.map((p) => ({ number: p.number, title: str(p.title) })),
+        issues: issues.map((i: any) => ({ title: str(i.title), body: Buffer.from(str(i.body)).subarray(0, CONTEXT.ISSUE).toString('utf8').replace(/\uFFFD$/, ''), url: str(i.url) }))
+      }
+    },
+
+    awaitingMyReview: notBuilt
   }
 }

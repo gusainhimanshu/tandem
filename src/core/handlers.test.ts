@@ -309,7 +309,7 @@ function manyWorkspaces(n: number, opts: { remote?: (i: number) => string | null
         if (opts.failOf?.(number)) throw new Error('github.com answered 502')
         return r
       },
-      pullRequest: async () => ({ ref: r, title: `PR ${number}` }) as never
+      pullRequest: async () => ({ ref: r, title: `PR ${number}`, head: { sha: HEAD, branch: 'b' } }) as never
     })
   }
   return { workspaces, fakeRun, adapterFor, hostCalls, most: () => most }

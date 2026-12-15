@@ -5,6 +5,7 @@ import type { Deny, Deps, ToolEvent } from './core/deps.ts'
 import * as guard from './core/guard.ts'
 import * as review from './core/review.ts'
 import * as triggers from './core/triggers.ts'
+import { denyCall } from './mcp/server.ts'
 import * as tickets from './mcp/tickets.ts'
 import { TOOL_NAMES } from './mcp/tools.ts'
 
@@ -15,7 +16,10 @@ export const parts: Parts = { guard, tickets, triggers, review }
 // never posts or approves, and pass every other tool, so it never blocks the user's agents. Review
 // terminals cannot be told apart then; their other tools are held by the launch flags alone.
 export function failSafe(event: ToolEvent): Deny | undefined {
-  return TOOL_NAMES.has(event.tool) ? { deny: "Tandem's review guard is not ready, so its tools are off. Try again shortly." } : undefined
+  if (!TOOL_NAMES.has(event.tool)) return undefined
+  const deny = "Tandem's review guard is not ready, so its tools are off. Try again shortly."
+  if (event.callId !== undefined) denyCall(event.callId, deny) // the call may come all the same: refused, not an intruder's
+  return { deny }
 }
 
 export function register(orca: OrcaWorkerApi, deps: Deps, p: Parts = parts, guardReady: () => boolean = () => true): void {

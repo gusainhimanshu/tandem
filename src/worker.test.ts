@@ -49,7 +49,7 @@ function fakeParts(calls: string[], overrides: Overrides = {}): Parts {
       noteDone: () => { calls.push('triggers.noteDone') }
     },
     review: { noteStatus: () => step('review.noteStatus') }
-  }
+  } as unknown as Parts // hooks.ts and worker.ts call these functions only
 }
 
 const deps = { log() {} } as unknown as Deps

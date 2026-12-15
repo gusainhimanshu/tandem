@@ -11,6 +11,7 @@ import { repoFromRemote } from '../core/repos.ts'
 import type { HostAdapter } from '../hosts/adapter.ts'
 import { authFor } from '../hosts/auth.ts'
 import { HostError } from '../hosts/transport.ts'
+import { reviewsOf } from './review.ts'
 import { toolsOff } from './tools.ts'
 
 declare module 'orca' {
@@ -130,7 +131,8 @@ export function createPulls(
           if (!ref) return null
           const pr = await adapter.pullRequest(ref)
           // shortcut: the model carries no updated time, so a row shows when it was listed; upgrade if the panel sorts by it.
-          return { ref: pr.ref, title: pr.title, updatedAt: deps.now() }
+          const review = await reviewsOf(deps, adapterFor).state(pr.ref, pr.head.sha)
+          return { ref: pr.ref, title: pr.title, updatedAt: deps.now(), ...(review ? { review } : {}) }
         } catch (error) {
           // A HostError names the call and status only; anything else is not repeated. Counted as not checked.
           deps.log(`prs.list: ${repo.host}/${repo.path} not checked: ${error instanceof HostError ? error.message : 'error'}`)
@@ -178,9 +180,14 @@ export function createPulls(
         switchOn(deps, ref)
       ])
       const until = await allowanceUntil(deps, ref, pr.head.sha)
+      const { summary, commentId, review } = await reviewsOf(deps, adapterFor).view(ref, pr.head.sha, threads, more, me)
       for (const thread of threads) {
+        // The trusted summary is given as `summary`, never again as a comment. Another comment with a summary marker stays,
+        // as an agent's: nothing vouches for it, and it is not the person's own words either.
+        if (!thread.anchor) thread.comments = thread.comments.filter((c) => commentId === undefined || c.id !== commentId)
         thread.comments = thread.comments.map(({ agent: _, ...c }) => {
-          const { agent } = readMarker(c.body) // only Tandem's exact last-line marker; no marker = not known to be an agent
+          const marker = readMarker(c.body) // only Tandem's exact last-line marker; no marker = not known to be an agent
+          const agent = marker.agent ?? marker.summary?.agent
           return agent ? { ...c, agent } : c
         })
       }
@@ -188,9 +195,11 @@ export function createPulls(
         pr,
         files: files.map(({ patch: _, ...f }) => f), // diffs come one file at a time (pr.file): answers stay under 1 MiB
         complete,
-        threads,
+        threads: threads.filter((t) => t.comments.length > 0),
         moreComments: more,
         me,
+        ...(summary === undefined ? {} : { summary }),
+        ...(review ? { review } : {}),
         agentsMayApprove,
         ...(until === undefined ? {} : { allowanceUntil: until })
       }

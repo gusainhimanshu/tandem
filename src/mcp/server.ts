@@ -14,6 +14,7 @@ export type Ticket = { agent: string; terminalId?: string; workspaceId: string |
 
 let open: Ticket[] = []
 let late: string[] = [] // callIds of tickets that ran out of time: their call is a late approval, not an intruder
+let denied = new Map<string, string>() // callIds the guard denied, with the reason: an agent may send the call all the same
 let waiting: (() => void)[] = []
 
 // Only finite numbers: JSON.parse reads 1e400 as Infinity, which JSON writes as null.
@@ -44,6 +45,15 @@ export function addTicket(event: ToolEvent, callId: string, at: number): void {
   waiting = []
 }
 
+// The guard denied this call, so it gets no ticket. Orca 1.4.309 does not hold Claude Code to a deny (task 9 probe):
+// the call still comes, and is refused as denied, not taken for an intruder's.
+export function denyCall(callId: string, reason: string): void {
+  denied.set(callId, reason)
+  if (denied.size > MAX_TICKETS) denied.delete(denied.keys().next().value!)
+  for (const wake of waiting) wake()
+  waiting = []
+}
+
 export function dropTicket(callId: string): void {
   open = open.filter((t) => t.callId !== callId)
 }
@@ -51,15 +61,17 @@ export function dropTicket(callId: string): void {
 export function clearTickets(): void {
   open = []
   late = []
+  denied = new Map()
 }
 
-export type Taken = { ticket: Ticket } | { refused: 'none' | 'mismatch' | 'late' }
+export type Taken = { ticket: Ticket } | { refused: 'none' | 'mismatch' | 'late' | 'denied'; why?: string }
 
 // The open ticket with this callId, if its tool and input match. Used up either way: one call per ticket.
 export function take(callId: unknown, name: string, args: unknown, now: number): Taken {
   for (const t of open) if (now - t.at >= TICKET_MS) late = [...late, t.callId].slice(-MAX_TICKETS)
   open = open.filter((t) => now - t.at < TICKET_MS)
   if (typeof callId !== 'string' || callId === '') return { refused: 'none' }
+  if (denied.has(callId)) return { refused: 'denied', why: denied.get(callId)! }
   if (late.includes(callId)) {
     late = late.filter((id) => id !== callId)
     return { refused: 'late' }
@@ -109,6 +121,7 @@ export function createServer(opts: { now(): number; runTool: RunTool; onTrip(): 
     }
     if ('refused' in taken) {
       if (taken.refused === 'late') return refuse(LATE)
+      if (taken.refused === 'denied') return refuse(taken.why!)
       if (!tripped) {
         tripped = true
         opts.onTrip()
