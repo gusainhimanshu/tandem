@@ -139,7 +139,7 @@ interface HostAdapter {
   pullRequestForBranch(repo: Repo, branch: string, headSha: string): Promise<PullRequestRef | null>
   awaitingMyReview(repos: Repo[]): Promise<{ rows: Row[]; complete: boolean }>
     // GitHub and GitLab: one list for every repository; `repos` is used by Bitbucket only. Rows hold ref, title and the
-    // host's updated time. complete: false = cut short (GitHub: after 3 pages of 100), or the host says it is not the whole list
+    // host's updated time. complete: false = cut short (GitHub: after the 100 changed last), or the host says it is not the whole list
   pullRequest(ref: PullRequestRef): Promise<PullRequest>
   files(ref: PullRequestRef): Promise<{ files: ChangedFile[]; complete: boolean }>
   threads(ref: PullRequestRef): Promise<{ threads: Thread[]; more: number | null }>

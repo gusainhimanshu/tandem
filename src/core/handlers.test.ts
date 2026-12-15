@@ -9,6 +9,7 @@ import { test } from 'node:test'
 import { createComments } from '../handlers/comments.ts'
 import { createPulls, LIST_LIMITS, pointerName } from '../handlers/pulls.ts'
 import type { HostAdapter } from '../hosts/adapter.ts'
+import { github } from '../hosts/github.ts'
 import { HostError } from '../hosts/transport.ts'
 import type { Deps, Run, Workspace } from './deps.ts'
 import type { Comment, PullRequestRef, Row } from './model.ts'
@@ -439,6 +440,15 @@ test("prs.list: a host that hangs, at its sign-in or at its list, or fails costs
   }
   const signedOut = await createPulls(fakeDeps([]).deps, async () => { throw new HostError('Not signed in', 401) }).list()
   assert.deepEqual([signedOut.waiting, signedOut.waitingIncomplete], [[], undefined], 'no sign-in is no failure')
+})
+
+test("prs.list with GitHub's own adapter: 101 waiting give 100 rows and say there are more; a slow page is a list not read, never none waiting", async () => {
+  const items = Array.from({ length: 100 }, (_, i) => ({ repository_url: 'https://api.github.com/repos/x/y', number: i + 1 }))
+  const page = { status: 200, headers: {}, body: JSON.stringify({ total_count: 101, incomplete_results: false, items }) }
+  for (const [transport, rows] of [[async () => page, 100], [never, 0]] as const) {
+    const out = await createPulls(fakeDeps([]).deps, async (repo) => (repo.kind === 'github' ? github(transport) : onGitHub({})(repo)), undefined, SHORT).list()
+    assert.deepEqual([out.waiting.length, out.waitingIncomplete], [rows, true])
+  }
 })
 
 test('prs.list asks the host every time: after a failure, after a sign-in, and after a good answer', async () => {

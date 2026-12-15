@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { Anchor } from '../core/model.ts'
-import { github, SEARCH_PAGES, THREAD_PAGES } from './github.ts'
+import { github, THREAD_PAGES } from './github.ts'
 import type { Request, Transport } from './transport.ts'
 
 const H = '1111111111111111111111111111111111111111'
@@ -276,30 +276,18 @@ test('awaitingMyReview: one search over every repository; an item that names no 
   await assert.rejects(github(fake(() => ({ message: 'no list' })).transport).awaitingMyReview([]), /list/)
 })
 
-test('awaitingMyReview: further pages are read up to a cap; a list that is cut short says so', async () => {
-  // `total` pull requests wait, 100 to a page; `over` changes one page's answer.
-  const search = (total: number, over: (page: number) => unknown = () => ({})) =>
-    fake((r) => {
-      const page = Number(new URL(r.path, 'https://x').searchParams.get('page'))
-      const change = over(page)
-      if (change === undefined) return undefined
-      const items = Array.from({ length: Math.max(0, Math.min(100, total - (page - 1) * 100)) }, (_, i) => ({ repository_url: 'https://api.github.com/repos/a/b', number: (page - 1) * 100 + i + 1 }))
-      return { total_count: total, incomplete_results: false, items, ...(change as object) }
-    })
+test('awaitingMyReview: one page of 100; a list that is cut short, or that GitHub calls incomplete, says so', async () => {
+  const search = (total: number, incomplete_results = false) =>
+    fake(() => ({ total_count: total, incomplete_results, items: Array.from({ length: Math.min(100, total) }, (_, i) => ({ repository_url: 'https://api.github.com/repos/a/b', number: i + 1 })) }))
   const ask = async (f: ReturnType<typeof fake>) => {
     const { rows, complete } = await github(f.transport).awaitingMyReview([])
-    return [new Set(rows.map((r) => r.ref.number)).size, rows.length, complete, f.sent.length]
+    return [rows.length, complete, f.sent.length]
   }
-  assert.deepEqual(await ask(search(100)), [100, 100, true, 1])
-  assert.deepEqual(await ask(search(101)), [101, 101, true, 2])
-  const all = SEARCH_PAGES * 100
-  assert.deepEqual(await ask(search(all)), [all, all, true, SEARCH_PAGES])
-  assert.deepEqual(await ask(search(all + 1)), [all, all, false, SEARCH_PAGES])
-  assert.deepEqual(await ask(search(5, () => ({ incomplete_results: true }))), [5, 5, false, 1])
-  assert.deepEqual(await ask(search(0, () => ({ incomplete_results: true }))), [0, 0, false, 1])
-  assert.deepEqual(await ask(search(101, (page) => (page === 2 ? undefined : {}))), [100, 100, false, 2], 'a later page that fails keeps the first')
-  assert.deepEqual(await ask(search(101, (page) => (page === 2 ? { items: [] } : {}))), [100, 100, false, 2])
-  const twice = { items: [{ repository_url: 'https://api.github.com/repos/a/b', number: 1 }] }
-  assert.deepEqual(await ask(search(2, () => twice)), [1, 1, false, SEARCH_PAGES], 'one on two pages is one row')
-  await assert.rejects(github(search(1, () => undefined).transport).awaitingMyReview([]), /404/)
+  assert.deepEqual(await ask(search(0)), [0, true, 1])
+  assert.deepEqual(await ask(search(100)), [100, true, 1])
+  assert.deepEqual(await ask(search(101)), [100, false, 1])
+  assert.deepEqual(await ask(search(301)), [100, false, 1])
+  assert.deepEqual(await ask(search(5, true)), [5, false, 1])
+  assert.deepEqual(await ask(search(0, true)), [0, false, 1])
+  await assert.rejects(github(fake(() => undefined).transport).awaitingMyReview([]), /404/)
 })

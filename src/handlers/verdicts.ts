@@ -48,6 +48,7 @@ export function createVerdicts(deps: Deps, adapterFor: (repo: Repo) => Promise<H
       if (verdict === 'approve') await actions.approve(person, ref, headOf(input), body)
       else await actions.requestChanges(person, ref, headOf(input), body ?? '')
       deps.post('pr.changed', { ref })
+      deps.post('prs.changed', null) // it no longer waits for this review
       return { ok: true }
     },
 

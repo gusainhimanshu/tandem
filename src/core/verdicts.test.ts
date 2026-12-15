@@ -317,11 +317,17 @@ test('repoKey lower-cases ASCII letters only: the Kelvin sign and other look-ali
   assert.equal(key('o/\u212A'), 'github.com/o/\u212A')
 })
 
-test('a verdict tells open tabs that this pull request changed; a refused one tells nothing', async () => {
+test("a verdict, a person's or an agent's, tells the tabs of that pull request and the lists; a refused one tells nothing", async () => {
   const s = setup()
+  const told = [['pr.changed', { ref }], ['prs.changed', null]]
   await assert.rejects(s.verdicts.post({ ref, verdict: 'approve', headSha: H2 }), /changed since it was read/)
+  refused(await s.agentApprove({ url: URL7, headSha: H1 }), /Only people approve here/)
   assert.deepEqual(s.posts, [])
   await s.verdicts.post({ ref, verdict: 'approve', headSha: H1 })
+  assert.deepEqual(s.posts.splice(0), told)
   await s.verdicts.post({ ref, verdict: 'request_changes', body: 'Fix it', headSha: H1 })
-  assert.deepEqual(s.posts, [['pr.changed', { ref }], ['pr.changed', { ref }]])
+  assert.deepEqual(s.posts.splice(0), told)
+  await s.verdicts.allowOnce({ ref, headSha: H1 })
+  assert.equal((await s.agentApprove({ url: URL7, headSha: H1 })).isError, undefined)
+  assert.deepEqual(s.posts, told)
 })
