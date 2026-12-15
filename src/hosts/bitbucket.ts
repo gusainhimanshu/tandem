@@ -2,7 +2,7 @@
 // everywhere (me, a comment's author, a reviewer): nicknames are neither unique nor fixed.
 import type { Json } from '../core/deps.ts'
 import type { Anchor, ChangedFile, Comment, PullRequest, PullRequestRef, Repo, Row, Verdict } from '../core/model.ts'
-import { byBranch, type HostAdapter, type MakeAdapter } from './adapter.ts'
+import type { HostAdapter, MakeAdapter, OpenPull } from './adapter.ts'
 import { CONTEXT } from './github.ts'
 import { HostError, type Request, type Transport } from './transport.ts'
 
@@ -244,16 +244,16 @@ export const bitbucket: MakeAdapter = (transport: Transport): HostAdapter => {
 
     // A name with a quote or a backslash in it would change the question: it is left out, and refused when asked alone.
     async pullRequestsForBranches(repo, branches) {
-      return byBranch(branches.filter((b) => !/[\x00-\x20\x7f"\\]/.test(b)), async (some) => {
-        const q = encodeURIComponent(`state="OPEN" AND source.branch.name IN (${some.map((b) => `"${b}"`).join(',')})`)
-        const { items, done } = await pages(`${repoPath(repo)}/pullrequests?q=${q}&pagelen=50`, 2)
-        return {
-          whole: () => done,
-          pulls: items
-            .filter((p) => !fromFork(p) && Number.isSafeInteger(p?.id))
-            .map((p) => ({ branch: str(p.source?.branch?.name), headSha: str(p.source?.commit?.hash), ref: { kind: 'bitbucket', host: 'bitbucket.org', path: repo.path, number: p.id }, title: str(p.title), updatedAt: Date.parse(str(p.updated_on)) || 0 }))
-        }
-      })
+      const out = new Map<string, OpenPull[]>(branches.filter((b) => !/[\x00-\x20\x7f"\\]/.test(b)).map((b) => [b, []]))
+      if (out.size === 0) return out
+      const q = encodeURIComponent(`state="OPEN" AND source.branch.name IN (${[...out.keys()].map((b) => `"${b}"`).join(',')})`)
+      const { items, done } = await pages(`${repoPath(repo)}/pullrequests?q=${q}&pagelen=50`, 2)
+      if (!done) return new Map()
+      for (const p of items) {
+        if (fromFork(p) || !Number.isSafeInteger(p?.id)) continue
+        out.get(str(p.source?.branch?.name))?.push({ headSha: str(p.source?.commit?.hash), ref: { kind: 'bitbucket', host: 'bitbucket.org', path: repo.path, number: p.id }, title: str(p.title), updatedAt: Date.parse(str(p.updated_on)) || 0 })
+      }
+      return out
     },
 
     async pullRequest(ref): Promise<PullRequest> {

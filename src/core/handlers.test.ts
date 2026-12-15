@@ -9,6 +9,7 @@ import { test, type TestContext } from 'node:test'
 import { createComments } from '../handlers/comments.ts'
 import { createPulls, LIST_LIMITS, pointerName, register } from '../handlers/pulls.ts'
 import type { HostAdapter } from '../hosts/adapter.ts'
+import { bitbucket } from '../hosts/bitbucket.ts'
 import { github } from '../hosts/github.ts'
 import { HostError, type Transport } from '../hosts/transport.ts'
 import type { Deps, Run, Workspace } from './deps.ts'
@@ -765,4 +766,100 @@ test('review.open reads the workspaces with the same limit as prs.list, and says
   const open = createPulls(fakeDeps(f.workspaces, { run: f.fakeRun }).deps, async () => fakeAdapter(), undefined, { EACH_MS: 100 }).open({ ref })
   await assert.rejects(open, /could be read in time/)
   assert.equal(f.most(), LIST_LIMITS.LOOKUPS)
+})
+
+// ---- a host or a git that does not do its part ----
+
+// Bitbucket's own adapter over a host that refuses a long address, as bitbucket.org did at 4,700 characters, and any question with `bad` in it.
+function bitbucketHost(bad?: string) {
+  const asked: { names: string[]; chars: number }[] = []
+  let running = 0
+  let most = 0
+  const transport: Transport = async (r) => {
+    if (r.path === '/user') return { status: 200, headers: {}, body: '{"account_id":"me","uuid":"{00000000-0000-4000-8000-000000000001}"}' }
+    const q = new URL(r.path, 'https://x').searchParams.get('q')!
+    if (q.includes('reviewers.uuid')) return { status: 200, headers: {}, body: '{"values":[]}' }
+    const names = [...q.matchAll(/"([^"]+)"/g)].map((m) => m[1]!).filter((n) => n !== 'OPEN')
+    asked.push({ names, chars: r.path.length })
+    most = Math.max(most, ++running)
+    await new Promise((resolve) => setTimeout(resolve, 2))
+    running--
+    if (r.path.length > 4_000 || (bad !== undefined && names.includes(bad))) return { status: 400, headers: {}, body: '{}' }
+    const end = (hash: string, name = 'main') => ({ branch: { name }, commit: { hash }, repository: { full_name: 'o/r0' } })
+    return { status: 200, headers: {}, body: JSON.stringify({ values: names.map((n) => ({ id: Number(/\d+/.exec(n)![0]) + 1, title: n, updated_on: '2026-01-01T00:00:00Z', source: end(HEAD.slice(0, 12), n), destination: end('d'.repeat(12)) })) }) }
+  }
+  return { asked, most: () => most, adapterFor: async (repo: { kind: string }) => (repo.kind === 'bitbucket' ? bitbucket(transport) : onGitHub({})(repo)) }
+}
+
+test('prs.list: long branch names, plain or not Latin, go in smaller questions, none refused and none alone; at most 8 at once to one host', async () => {
+  for (const name of [(i: number) => `b${i}-${'x'.repeat(70)}`, (i: number) => `b${i}-${'\u0939'.repeat(25)}`]) {
+    const f = fewRepos(300, () => 'https://bitbucket.org/o/r0')
+    f.workspaces.forEach((w, i) => (w.branch = name(i)))
+    const host = bitbucketHost()
+    const { deps } = fakeDeps(f.workspaces, { run: async () => ({ code: 0, stdout: 'https://bitbucket.org/o/r0', stderr: '' }) })
+    const out = await createPulls(deps, host.adapterFor).list()
+    assert.deepEqual([out.mine.length, out.unchecked], [300, undefined])
+    assert.ok(host.asked.every(({ names, chars }) => chars < 3_700 && names.length > 1 && names.length <= 50))
+    assert.equal(host.most(), LIST_LIMITS.LOOKUPS)
+  }
+})
+
+test('prs.list: one branch the host refuses leaves only its own workspace unchecked', async () => {
+  const f = fewRepos(50, () => 'https://bitbucket.org/o/r0')
+  const host = bitbucketHost('b7')
+  const { deps } = fakeDeps(f.workspaces, { run: async () => ({ code: 0, stdout: 'https://bitbucket.org/o/r0', stderr: '' }) })
+  const out = await createPulls(deps, host.adapterFor).list()
+  assert.deepEqual([out.mine.length, out.unchecked], [49, 1])
+  assert.ok(host.asked.length < 15, `${host.asked.length} questions`)
+})
+
+test("prs.list: Bitbucket's waiting list is not whole when a workspace's git did not answer; without Bitbucket nothing is missing", async () => {
+  const f = manyWorkspaces(2, { hang: 1, remote: () => 'https://bitbucket.org/o/r0' })
+  const ask = async (adapterFor: Parameters<typeof createPulls>[1]) => (await createPulls(fakeDeps(f.workspaces, { run: f.fakeRun }).deps, adapterFor, undefined, { GIT_MS: 50 }).list()).waitingIncomplete
+  assert.equal(await ask(bitbucketHost().adapterFor), true)
+  assert.equal(await ask(onGitHub({})), undefined)
+})
+
+test('prs.list: eight git reads that hang, as many as run at once, leave only their own workspaces unchecked', async (t) => {
+  const f = manyWorkspaces(40, { delayOf: (i) => (i < 8 ? 60_000 : 75) })
+  const { out, ms } = await onFakeClock(t, () => createPulls(fakeDeps(f.workspaces, { run: f.fakeRun }).deps, f.adapterFor).list())
+  assert.deepEqual([out.mine.length, out.unchecked], [32, 8])
+  assert.ok(ms < LIST_LIMITS.ALL_MS)
+})
+
+test('review.open: a host that does not answer, and a workspace that cannot be shown, do not keep the tab from opening', async (t) => {
+  const dirs = [gitRepo(), gitRepo()]
+  t.after(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })))
+  const broken = { hangs: never, fails: () => Promise.reject(new Error('no window')), throws: () => { throw new Error('no such call') } }
+  for (const [how, show] of Object.entries(broken)) {
+    const { deps, opened, logs } = fakeDeps(dirs.map((d, i) => ws(d, `w${i}`)))
+    const pulls = createPulls(deps, async () => fakeAdapter({ pullRequest: never }), undefined, { SOON_MS: 30 }, show)
+    assert.deepEqual(await pulls.open({ ref }), { opened: true }, how)
+    assert.deepEqual(opened.map((o) => o.workspaceId), ['w0'])
+    assert.match(logs.join(), /the workspace was not shown/)
+  }
+  const { deps, opened } = fakeDeps([ws(dirs[0]!)])
+  await assert.rejects(createPulls(deps, never, undefined, { EACH_MS: 30 }).open({ ref }), /timed out/)
+  assert.deepEqual(opened, [])
+})
+
+test('pr.get stays under 1 MiB whatever is long: the file list, the description, or both with comments; what is cut is said', async () => {
+  const files = Array.from({ length: 3_000 }, (_, i) => ({ path: `${i}/${'p'.repeat(170)}`, oldPath: `${i}/${'q'.repeat(170)}`, status: 'renamed' as const, additions: 0, deletions: 0 }))
+  const ask = async (body: string, list: typeof files, comments: string[]) => {
+    const pullRequest = async () => ({ ref, title: 'T', body, head: { sha: HEAD, branch: 'b' }, base: { sha: 'd'.repeat(40), branch: 'main' } }) as never
+    const threads: Thread[] = comments.map((text, i) => ({ id: `t${i}`, outdated: false, resolved: false, comments: [{ ...comment(text), id: String(i) }] }))
+    const out = await createPulls(fakeDeps([]).deps, async () => fakeAdapter({ pullRequest, files: async () => ({ files: list, complete: true }), threads: async () => ({ threads, more: 0 }) })).get({ ref })
+    assert.ok(Buffer.byteLength(JSON.stringify(out)) < MIB)
+    return out
+  }
+  const all = await ask('\u0939'.repeat(MIB), files, Array(60).fill('y'.repeat(20_000)))
+  assert.ok(all.files.length > 1_000 && all.files.length < 3_000)
+  assert.equal(all.complete, false)
+  assert.match(all.pr.body, /^\u0939{10000,}\n\n\[The rest of the description is not shown/)
+  assert.ok(all.threads.length > 0)
+  assert.equal(all.threads.length + all.moreComments!, 60)
+  const usual = await ask('\u0939'.repeat(65_536), files.slice(0, 500), [])
+  assert.deepEqual([usual.pr.body.length, usual.files.length, usual.complete], [65_536, 500, true], 'the longest description GitHub takes is whole')
+  const huge = await ask('', [], ['z'.repeat(1_000_000), ...Array(50).fill('short')])
+  assert.deepEqual([huge.threads.length, huge.moreComments], [50, 1], 'one huge comment hides only itself')
 })

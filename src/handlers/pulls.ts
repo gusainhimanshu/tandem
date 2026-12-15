@@ -10,7 +10,7 @@ import type { ChangedFile, HostKind, PullRequest, PullRequestRef, Repo, ReviewSt
 import { repoFromRemote } from '../core/repos.ts'
 import { runKey } from '../core/review.ts'
 import { nextCheckAt } from '../core/triggers.ts'
-import type { HostAdapter, OpenPull } from '../hosts/adapter.ts'
+import { BRANCHES, type HostAdapter, type OpenPull } from '../hosts/adapter.ts'
 import { authFor } from '../hosts/auth.ts'
 import { HostError } from '../hosts/transport.ts'
 import { reviewsOf } from './review.ts'
@@ -75,14 +75,24 @@ export function pointerName(ref: PullRequestRef): string {
 }
 
 // prs.list knows the user's own pull requests within ALL_MS (Orca gives a panel request 30 s): git says each workspace's
-// repository, for at most half of it, then each repository is asked about all its branches at once. At most LOOKUPS git
-// reads, and LOOKUPS questions to one host, at a time, each given EACH_MS, the focused workspace first.
+// repository, for at most half of it, then each repository is asked about up to 50 branches at once (BRANCHES). At most
+// LOOKUPS git reads at a time, each given GIT_MS, and LOOKUPS of these questions to one host, each given EACH_MS; the
+// focused workspace first.
 // The waiting list is asked for at the same time: each host has EACH_MS for its list. Then the rows' reviews, ALL_MS.
+// SOON_MS is what review.open gives a step that only makes it nicer: which workspace fits best, and showing it.
 // LISTS and LIST_BYTES bound the file lists kept for pr.file: pull requests, and the size of their patches.
-export const LIST_LIMITS = { LOOKUPS: 8, EACH_MS: 6_000, ALL_MS: 10_000, LISTS: 20, LIST_BYTES: 32 * 1024 * 1024 }
+export const LIST_LIMITS = { LOOKUPS: 8, GIT_MS: 2_000, SOON_MS: 3_000, EACH_MS: 6_000, ALL_MS: 10_000, LISTS: 20, LIST_BYTES: 32 * 1024 * 1024 }
 // Orca takes a request's answer of at most 1 MiB of JSON (docs/platform.md). This leaves room for what is not counted.
+// pr.get's description and file list have their own share of it, and comments get what is left. No description GitHub
+// takes (65,536 characters) reaches BODY_BYTES.
 export const ANSWER_BYTES = 900 * 1024
+const BODY_BYTES = 200 * 1024
+const FILES_BYTES = 500 * 1024
+const CUT = '\n\n[The rest of the description is not shown. Open it on the host.]'
 const bytesOf = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
+
+// The question itself was refused, as too long or as something the host cannot read: not a host that fails.
+const REFUSED = [400, 413, 414, 422]
 
 // The self-hosted GitLabs the user added.
 export async function gitlabHosts(deps: Pick<Deps, 'storage'>): Promise<string[]> {
@@ -111,7 +121,7 @@ export function createPulls(
     const added = await gitlabHosts(deps)
     // On this machine: 'local' for a worktree, null for a project-group folder. Not SSH or a remote runtime.
     const local = (await deps.workspaces()).filter((w) => w.hostId === null || w.hostId === 'local').sort((x, y) => Number(y.id === first) - Number(x.id === first))
-    const msOf = (ws: Workspace) => (ws.id === first ? limits.ALL_MS : limits.EACH_MS) // the focused workspace may use all there is
+    const msOf = (ws: Workspace) => (ws.id === first ? limits.ALL_MS : Math.min(limits.GIT_MS, limits.EACH_MS)) // the focused workspace may use all there is
     const repos = await each(local, 'a workspace', msOf, async (ws, ms) => {
       const remote = await deps.run('git', ['remote', 'get-url', 'origin'], { cwd: ws.path, timeoutMs: ms })
       if (remote.code === null) throw new HostError('timed out')
@@ -171,19 +181,21 @@ export function createPulls(
       { kind: 'bitbucket', host: 'bitbucket.org', path: '' },
       ...(await gitlabHosts(deps)).map((host): Repo => ({ kind: 'gitlab', host, path: '' }))
     ]
-    async function ask(host: Repo, repos: Repo[]): Promise<{ rows: Row[]; complete: boolean }> {
+    async function ask(host: Repo, repos: Repo[], whole: boolean): Promise<{ rows: Row[]; complete: boolean }> {
       const adapter = await adapterFor(host).catch((error) => {
         if (error instanceof HostError) return null // not signed in: the panel's host list says so
         throw error
       })
       if (!adapter) return { rows: [], complete: true }
-      return adapter.awaitingMyReview(repos.filter((r, i) => repos.findIndex((x) => sameRepo(x, r)) === i))
+      const { rows, complete } = await adapter.awaitingMyReview(repos.filter((r, i) => repos.findIndex((x) => sameRepo(x, r)) === i))
+      return { rows, complete: complete && whole }
     }
     const lists = await Promise.all(
       hosts.map(async (host) => {
         // Bitbucket alone has no list across repositories: it gets those open in Orca. The others get the host that is asked.
-        const repos = host.kind === 'bitbucket' ? (await local()).flatMap(({ repo }) => (repo?.kind === 'bitbucket' ? [repo] : [])) : [host]
-        return within(limits.EACH_MS, ask(host, repos)).catch((error) => {
+        // A workspace whose git did not answer may be one of them.
+        const read = host.kind === 'bitbucket' ? (await local()).map(({ repo }) => repo) : [host]
+        return within(limits.EACH_MS, ask(host, read.flatMap((repo) => (repo?.kind === host.kind ? [repo] : [])), !read.includes(undefined))).catch((error) => {
           deps.log(`waiting list: ${host.host} not read: ${error instanceof HostError ? error.message : 'error'}`)
           return { rows: [], complete: false }
         })
@@ -221,20 +233,47 @@ export function createPulls(
     }
     const msOf = (focus: boolean) => (focus ? limits.ALL_MS : limits.EACH_MS)
     const askHost = async (mine: { repo: Repo; at: number[] }[]) => {
-      // One question per repository. Without it (an old GitLab), or for a branch it leaves open, the workspace is asked for alone.
-      const answers = await each(mine, 'a repository', ({ at }) => msOf(local[at[0]!]!.ws.id === first), async ({ repo, at }) => {
-        const ask = async () => (await (await adapterFor(repo)).pullRequestsForBranches?.(repo, [...new Set(at.map((i) => local[i]!.ws.branch!))])) ?? new Map<string, OpenPull[]>()
-        return ask().catch(failed(repo))
-      }, left())
       const alone: number[] = []
-      mine.forEach(({ at }, k) => {
-        if (!answers[k]) return
-        for (const i of at) {
-          const open = answers[k]!.get(local[i]!.ws.branch!)
-          if (open && open.length < 2) found[i] = open[0] ?? null
-          else alone.push(i) // two for one branch: the workspace's head says which
+      // One question per repository and group of its branches, each branch with the workspaces on it.
+      type Question = { repo: Repo; branches: [string, number[]][] }
+      let questions = mine.flatMap(({ repo, at }): Question[] => {
+        const on = new Map<string, number[]>()
+        for (const i of at) on.set(local[i]!.ws.branch!, [...(on.get(local[i]!.ws.branch!) ?? []), i])
+        const groups: Question[] = []
+        let chars = Infinity
+        for (const entry of on) {
+          chars += encodeURIComponent(`"${entry[0]}",`).length
+          if (chars > BRANCHES.CHARS || groups.at(-1)!.branches.length >= BRANCHES.COUNT) {
+            groups.push({ repo, branches: [] })
+            chars = encodeURIComponent(`"${entry[0]}",`).length
+          }
+          groups.at(-1)!.branches.push(entry)
         }
+        return groups
       })
+      while (questions.length > 0) {
+        const answers = await each(questions, 'a repository', ({ branches }) => msOf(local[branches[0]![1][0]!]!.ws.id === first), async ({ repo, branches }): Promise<Map<string, OpenPull[]> | 'refused'> => {
+          const ask = async (): Promise<Map<string, OpenPull[]> | 'refused'> => (await (await adapterFor(repo)).pullRequestsForBranches?.(repo, branches.map(([branch]) => branch))) ?? new Map<string, OpenPull[]>()
+          return ask().catch((error) => (error instanceof HostError && REFUSED.includes(error.status) ? 'refused' : failed(repo)(error)))
+        }, left())
+        const again: Question[] = []
+        questions.forEach(({ repo, branches }, k) => {
+          const answer = answers[k]
+          if (answer === undefined) return
+          if (answer === 'refused' && branches.length > 1) {
+            // One name the host does not take must not cost the others their answer: asked again in halves.
+            const half = branches.length >> 1
+            again.push({ repo, branches: branches.slice(0, half) }, { repo, branches: branches.slice(half) })
+            return
+          }
+          for (const [branch, at] of branches) {
+            const open = answer === 'refused' ? undefined : answer.get(branch)
+            if (open && open.length < 2) for (const i of at) found[i] = open[0] ?? null
+            else alone.push(...at) // not answered, or two for one branch: the workspace's head says which
+          }
+        })
+        questions = again
+      }
       const asked = await each(alone, 'a workspace', (i) => msOf(local[i]!.ws.id === first), async (i, ms): Promise<OpenPull | null> => {
         const { ws } = local[i]!
         const repo = local[i]!.repo!
@@ -316,10 +355,14 @@ export function createPulls(
           return agent ? { ...c, agent } : c
         })
       }
+      let room = FILES_BYTES
+      const listed = files.map(({ patch: _, ...f }) => f).filter((f) => (room -= bytesOf(f) + 1) >= 0) // diffs come one file at a time (pr.file)
+      let body = pr.body
+      while (body && bytesOf(body) > BODY_BYTES) body = body.slice(0, body.length >> 1)
       const answer = {
-        pr,
-        files: files.map(({ patch: _, ...f }) => f), // diffs come one file at a time (pr.file): answers stay under 1 MiB
-        complete,
+        pr: body === pr.body ? pr : { ...pr, body: body + CUT },
+        files: listed,
+        complete: complete && listed.length === files.length,
         ...(problem === undefined ? {} : { filesProblem: problem }),
         threads: [] as Thread[],
         moreComments: more,
@@ -329,15 +372,17 @@ export function createPulls(
         agentsMayApprove,
         ...(until === undefined ? {} : { allowanceUntil: until })
       }
-      // Comments are added while there is room; the rest are counted as not shown, so the pull request always opens.
-      let room = ANSWER_BYTES - bytesOf(answer)
+      // Comments are added while there is room; one that does not fit is counted as not shown, and the next is tried.
+      room = ANSWER_BYTES - bytesOf(answer)
       let cut = 0
       for (const thread of threads) {
-        room -= bytesOf({ ...thread, comments: [] })
+        let own = bytesOf({ ...thread, comments: [] }) + 1 // the thread itself, with its first comment
         thread.comments = thread.comments.filter((c) => {
-          room -= bytesOf(c) + 1
-          if (room < 0) cut++
-          return room >= 0
+          const bytes = bytesOf(c) + 1 + own
+          if (bytes > room) return (cut++, false)
+          room -= bytes
+          own = 0
+          return true
         })
       }
       answer.threads = threads.filter((t) => t.comments.length > 0)
@@ -373,7 +418,7 @@ export function createPulls(
     // Writes the pointer file in the repository's own workspace and opens the review tab on it.
     async open(input: unknown): Promise<{ opened: true }> {
       const ref = checkRef(input)
-      const adapter = await adapterFor(ref) // a host the user connected, or refused here
+      const adapter = await within(limits.EACH_MS, adapterFor(ref)) // a host the user connected, or refused here
       const name = pointerName(ref)
       // Only a workspace of this repository: a file written into some other folder would show in that folder (and its git
       // status, if it has no exclude). The one in focus, else one on the pull request's own branch, else the first.
@@ -382,7 +427,7 @@ export function createPulls(
       const fitting = local.filter((r) => r.repo && sameRepo(r.repo, ref)).map((r) => r.ws)
       let ws = fitting.find((w) => w.id === first) ?? fitting[0]
       if (ws && ws.id !== first && fitting.length > 1) {
-        const pr = await adapter.pullRequest(ref).catch(() => null) // only to choose better: the tab reads it again
+        const pr = await within(limits.SOON_MS, adapter.pullRequest(ref)).catch(() => null) // only to choose better: the tab reads it again
         if (pr && !pr.fromFork) ws = fitting.find((w) => w.branch?.replace(/^refs\/heads\//, '') === pr.head.branch) ?? ws
       }
       if (!ws && local.some((r) => r.repo === undefined)) throw new HostError("Not every workspace in Orca could be read in time. Try again.")
@@ -402,7 +447,9 @@ export function createPulls(
       if (existing && !existing.isFile()) throw new HostError('refused: the review file in .tandem is not a plain file')
       await writeFile(file, JSON.stringify({ v: 1, host: ref.host, repo: ref.path, number: ref.number }))
       await deps.openEditor({ workspaceId: ws.id, path: `.tandem/${name}` })
-      if (ws.id !== first) await show(ws.id) // the file is open in a workspace the person is not looking at
+      // The tab is open, in a workspace the person is not looking at. Showing that workspace is a courtesy: its failure is no error.
+      const other = ws.id
+      if (other !== first) await within(limits.SOON_MS, (async () => show(other))()).catch((error) => deps.log(`review.open: the workspace was not shown: ${String(error)}`))
       return { opened: true }
     }
   }
