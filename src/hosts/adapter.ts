@@ -34,7 +34,3 @@ export interface HostAdapter {
 }
 
 export type MakeAdapter = (transport: Transport) => HostAdapter
-
-export const notBuilt = (): never => {
-  throw new Error('not built')
-}

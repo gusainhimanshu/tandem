@@ -35,8 +35,8 @@ function fakeHost(head = H1) {
   return { calls, posted, actions: createActions(async () => adapter) }
 }
 
-const person = { kind: 'person', login: 'me' } as const
-const agent = { kind: 'agent', name: 'claude', login: 'me' } as const
+const person = { kind: 'person' } as const
+const agent = { kind: 'agent', name: 'claude' } as const
 const at = (a: Partial<Anchor>): Anchor => ({ path: 'src/a.ts', side: 'new', newLine: 2, headSha: H1, baseSha: BASE, ...a })
 
 test("a person's comment is sent as typed, on the anchor the diff gives, and has no agent", async () => {

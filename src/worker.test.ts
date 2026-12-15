@@ -24,7 +24,7 @@ function fakeOrca(calls: string[], logs: string[] = []) {
   return { orca: orca as any, hooks, events, hostCalls }
 }
 
-type Overrides = { deny?: boolean; ticketInput?: unknown; throwIn?: string; launch?: unknown }
+type Overrides = { deny?: boolean; throwIn?: string; launch?: unknown }
 function fakeParts(calls: string[], overrides: Overrides = {}): Parts {
   const step = (name: string) => {
     calls.push(name)
@@ -37,10 +37,7 @@ function fakeParts(calls: string[], overrides: Overrides = {}): Parts {
       launchFlags: () => { calls.push('guard.launchFlags'); return overrides.launch as any }
     },
     tickets: {
-      record: (e: ToolEvent) => {
-        step('tickets.record')
-        return overrides.ticketInput === undefined ? undefined : { ...e, input: overrides.ticketInput as any }
-      },
+      record: () => step('tickets.record'),
       close: () => step('tickets.close')
     },
     triggers: {
@@ -81,12 +78,6 @@ test('agent.tool.before: without a deny, tickets.record runs after guard.decide 
   register(orca, deps, fakeParts(calls))
   assert.equal(hooks['agent.tool.before']!(tool, next), undefined)
   assert.deepEqual(calls, ['guard.decide', 'tickets.record'])
-})
-
-test('agent.tool.before: an event changed by tickets.record goes on through next', () => {
-  const { orca, hooks } = fakeOrca([])
-  register(orca, deps, fakeParts([], { ticketInput: { command: 'ls', _ticket: 'x' } }))
-  assert.deepEqual(hooks['agent.tool.before']!(tool, next), { continued: { ...tool, input: { command: 'ls', _ticket: 'x' } } })
 })
 
 test('agent.tool.after: tickets.close runs before triggers.notePush', () => {

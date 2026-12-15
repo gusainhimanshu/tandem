@@ -32,15 +32,15 @@ export function register(orca: OrcaWorkerApi, deps: Deps, p: Parts = parts, guar
     }
   }
 
-  orca.hooks.on('agent.tool.before', (event, next) => {
+  orca.hooks.on('agent.tool.before', (event) => {
     const tool = event as ToolEvent
     if (!guardReady()) return failSafe(tool)
     try {
       // Decide before anything else; a denied call makes no ticket.
       const denied = p.guard.decide(tool, deps)
       if (denied) return denied
-      const changed = p.tickets.record(tool, deps)
-      return changed ? next(changed as typeof event) : undefined
+      p.tickets.record(tool, deps)
+      return undefined
     } catch (error) {
       deps.log(`agent.tool.before failed: ${String(error)}`)
       return failSafe(tool)

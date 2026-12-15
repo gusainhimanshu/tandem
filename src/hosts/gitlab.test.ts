@@ -424,9 +424,19 @@ test('approve names the head; its note is a comment beside it, posted only once 
   const moved = fake(() => answer(409, { message: 'SHA does not match HEAD of source branch: abc' }))
   await assert.rejects(gitlab(moved.transport).approve(ref, H, 'x'), /409: SHA does not match HEAD/)
   assert.equal(moved.sent.length, 1)
+})
 
-  const lost = fake((_r, path) => (path === `${M}/approve` ? answer(201, {}) : answer(500)))
-  await assert.rejects(gitlab(lost.transport).approve(ref, H, 'x'), /Approved on GitLab, but the comment that goes with it was not posted/)
+test('an approval whose comment is not posted is taken back, so none stands without its record; the wait of a rate limit is kept', async () => {
+  const limited = answer(429, {}, { 'retry-after': '9' })
+  const run = async (undo: Answer) => {
+    const { transport, sent } = fake((_r, path) => (path === `${M}/approve` ? answer(201, {}) : path === `${M}/unapprove` ? undo : limited))
+    const error = (await gitlab(transport).approve(ref, H, 'x').then(() => assert.fail('not refused'), (e) => e)) as HostError
+    assert.deepEqual([error.status, error.retryAfter], [429, 9])
+    assert.deepEqual(sent.map((r) => `${r.method} ${r.path}`), [`POST ${M}/approve`, `POST ${M}/notes`, `POST ${M}/unapprove`])
+    return error.message
+  }
+  assert.match(await run(answer(201, {})), /^Not approved: the approval was taken back, because the comment that goes with it was not posted/)
+  assert.match(await run(limited), /^The approval STANDS on GitLab with no record of who gave it and could not be taken back/)
 })
 
 test('approve refused: the approval-password case is sent to the browser, and no password is asked for or sent', async () => {

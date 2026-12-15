@@ -1,4 +1,4 @@
-// All three adapters, by host kind. One that is not built yet throws "not built" when made.
+// All three adapters, by host kind.
 import type { HostKind } from '../core/model.ts'
 import type { MakeAdapter } from './adapter.ts'
 import { bitbucket } from './bitbucket.ts'

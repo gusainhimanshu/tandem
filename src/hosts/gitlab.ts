@@ -406,6 +406,7 @@ export const gitlab: MakeAdapter = (transport: Transport): HostAdapter => {
     },
 
     // GitLab itself refuses a head that moved (409). An approval carries no text there, so the note is a comment beside it.
+    // One whose comment fails is taken back, as on Bitbucket: the comment is the only record that an agent gave it.
     async approve(ref, headSha, note) {
       const path = mrPath(ref)
       if (!SHA.test(headSha)) throw new HostError('refused: not a commit SHA')
@@ -423,8 +424,10 @@ export const gitlab: MakeAdapter = (transport: Transport): HostAdapter => {
         )
       })
       if (note) {
-        await adapter.comment(ref, null, note).catch((error) => {
-          throw new HostError(`Approved on GitLab, but the comment that goes with it was not posted: ${error instanceof HostError ? error.message : 'error'}`)
+        await adapter.comment(ref, null, note).catch(async (error) => {
+          const undone = await send({ method: 'POST', path: `${path}/unapprove` }).then(() => true, () => false)
+          const state = undone ? 'Not approved: the approval was taken back, because' : 'The approval STANDS on GitLab with no record of who gave it and could not be taken back:'
+          throw new HostError(`${state} the comment that goes with it was not posted: ${error instanceof HostError ? error.message : 'error'}`, error?.status, error?.retryAfter)
         })
       }
     },

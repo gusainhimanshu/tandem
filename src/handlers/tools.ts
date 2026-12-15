@@ -15,7 +15,7 @@ import { authFor } from '../hosts/auth.ts'
 import type { Server as HttpServer } from 'node:http'
 import { createListener, listen, PORT } from '../mcp/http.ts'
 import { createServer, type RunTool, type Server, type ToolResult } from '../mcp/server.ts'
-import { checkRef, createPulls, LIST_LIMITS } from './pulls.ts'
+import { checkRef, createPulls, gitlabHosts, LIST_LIMITS } from './pulls.ts'
 import { reviewsOf } from './review.ts'
 
 declare module 'orca' {
@@ -41,10 +41,6 @@ const COMMENT_FIELDS = ['url', 'path', 'line', 'side', 'headSha', 'text', 'code'
 export function createTools(deps: Deps, adapterFor: (repo: Repo) => Promise<HostAdapter>) {
   const pulls = createPulls(deps, adapterFor, undefined, { ...LIST_LIMITS, LISTS: 0 }) // the agent tools name no head: keep no lists
   const actions = createActions(adapterFor, deps)
-  const gitlabHosts = async () => {
-    const added = await deps.storage.get('hosts')
-    return (Array.isArray(added) ? added : []).flatMap((h: any) => (typeof h?.host === 'string' ? [h.host] : []))
-  }
   const fields = (input: Json): Record<string, unknown> => {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw refused('the input must be an object')
     return input as Record<string, unknown>
@@ -58,7 +54,7 @@ export function createTools(deps: Deps, adapterFor: (repo: Repo) => Promise<Host
     if (isReview && !guard.REVIEW_TOOLS.includes(`mcp__tandem__${name}`)) throw refused(`a review terminal never uses ${name}`)
     if (isReview && !(t && guard.isRunning(t.runId))) throw refused('this review has ended')
     if (name === 'tandem_submit_review') return text(await reviewsOf(deps, adapterFor).submit(ticket.terminalId, i))
-    const ref = name === 'tandem_get_pull_request' && i.run !== undefined ? reviewsOf(deps, adapterFor).refOf(ticket.terminalId, i.run) : refFromUrl(i.url, await gitlabHosts())
+    const ref = name === 'tandem_get_pull_request' && i.run !== undefined ? reviewsOf(deps, adapterFor).refOf(ticket.terminalId, i.run) : refFromUrl(i.url, await gitlabHosts(deps))
     if (t && t.pr !== runKey(ref)) throw refused('this review is of another pull request')
     switch (name) {
       case 'tandem_get_pull_request': {
@@ -83,8 +79,7 @@ export function createTools(deps: Deps, adapterFor: (repo: Repo) => Promise<Host
         const anchor = anchorOf(i)
         const agentText: AgentText = {}
         for (const k of ['text', 'code', 'lang', 'suggestion'] as const) if (i[k] !== undefined) agentText[k] = i[k] as string
-        const login = await (await adapterFor(ref)).me()
-        const posted = await actions.comment({ kind: 'agent', name: ticket.agent, login }, ref, anchor, agentText)
+        const posted = await actions.comment({ kind: 'agent', name: ticket.agent }, ref, anchor, agentText)
         return text({ posted: posted.url, ...(posted.notice ? { notice: posted.notice } : {}) })
       }
       case 'tandem_approve': {
@@ -92,8 +87,7 @@ export function createTools(deps: Deps, adapterFor: (repo: Repo) => Promise<Host
         if (unknown.length > 0) throw refused(`unknown field ${unknown.join(', ')}: an approval is url and headSha`)
         if (!ticket.terminalId) throw refused('approving needs an agent in an Orca terminal')
         if (typeof i.headSha !== 'string' || i.headSha === '') throw refused('headSha is the head commit you read, from tandem_get_pull_request')
-        const login = await (await adapterFor(ref)).me()
-        await actions.approve({ kind: 'agent', name: ticket.agent, login }, ref, i.headSha)
+        await actions.approve({ kind: 'agent', name: ticket.agent }, ref, i.headSha)
         deps.post('pr.changed', { ref })
         deps.post('prs.changed', null)
         return text({ approved: i.headSha })

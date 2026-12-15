@@ -8,7 +8,7 @@ import { giveAllowance, repoKey, setSwitch } from '../core/policy.ts'
 import { repoFromRemote } from '../core/repos.ts'
 import type { HostAdapter } from '../hosts/adapter.ts'
 import { authFor } from '../hosts/auth.ts'
-import { checkRef } from './pulls.ts'
+import { checkRef, gitlabHosts } from './pulls.ts'
 
 declare module 'orca' {
   interface PluginRequests {
@@ -27,11 +27,10 @@ export function createVerdicts(deps: Deps, adapterFor: (repo: Repo) => Promise<H
 
   // A repository Tandem lists: the origin of a local workspace (prs.list's rows come from these), as written there.
   async function known(want: Repo): Promise<Repo> {
-    const added = await deps.storage.get('hosts')
-    const gitlabHosts = (Array.isArray(added) ? added : []).flatMap((h: any) => (typeof h?.host === 'string' ? [h.host] : []))
+    const added = await gitlabHosts(deps)
     for (const ws of (await deps.workspaces()).filter((w) => w.hostId === null || w.hostId === 'local')) {
       const remote = await deps.run('git', ['remote', 'get-url', 'origin'], { cwd: ws.path, timeoutMs: 10_000 })
-      const r = remote.code === 0 ? repoFromRemote(remote.stdout.trim(), gitlabHosts) : null
+      const r = remote.code === 0 ? repoFromRemote(remote.stdout.trim(), added) : null
       if (r && r.kind === want.kind && repoKey(r) === repoKey(want)) return r
     }
     throw refused('not a repository Tandem lists')
@@ -44,7 +43,7 @@ export function createVerdicts(deps: Deps, adapterFor: (repo: Repo) => Promise<H
       const { verdict, body } = input as { verdict?: unknown; body?: unknown }
       if (verdict !== 'approve' && verdict !== 'request_changes') throw refused('a verdict is approve or request_changes')
       if (body !== undefined && typeof body !== 'string') throw refused('the text must be text')
-      const person = { kind: 'person' as const, login: await (await adapterFor(ref)).me() }
+      const person = { kind: 'person' as const }
       if (verdict === 'approve') await actions.approve(person, ref, headOf(input), body)
       else await actions.requestChanges(person, ref, headOf(input), body ?? '')
       deps.post('pr.changed', { ref })

@@ -21,7 +21,7 @@ export function personBody(text: string): string {
 export type AgentText = { text?: string; code?: string; lang?: string; suggestion?: string }
 const FIELDS = ['text', 'code', 'lang', 'suggestion']
 // Info strings Tandem writes besides `suggestion`. None is handed to a viewer (mermaid, geojson, stl, math).
-const LANGS = new Set('c cpp cs css diff go html java js json jsx kt md php py rb rs sh sql swift toml ts tsx xml yaml'.split(' '))
+export const LANGS = 'c cpp cs css diff go html java js json jsx kt md php py rb rs sh sql swift toml ts tsx xml yaml'
 
 // An agent's body: its text escaped whole, its code and suggestion each in a fence built here, a visible
 // line, then the marker as the last line.
@@ -34,7 +34,7 @@ export function agentBody(input: AgentText, agent: string): string {
   const { text = '', code, lang = '', suggestion } = given as AgentText
   const parts = [
     agentProse(text).trim(),
-    code === undefined ? '' : fence(LANGS.has(lang) ? lang : '', code),
+    code === undefined ? '' : fence(LANGS.split(' ').includes(lang) ? lang : '', code),
     suggestion === undefined ? '' : fence('suggestion', suggestion)
   ].filter(Boolean)
   if (parts.length === 0) throw new Error('refused: a comment needs text')
