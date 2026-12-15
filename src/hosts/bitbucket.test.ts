@@ -73,6 +73,23 @@ test('fromFork: a source repository that differs, is missing or has no name is a
   await assert.rejects(noSource.approve(ref, H), /the pull request changed/)
 })
 
+test('a deleted fork, as Bitbucket answers it (404 on the commits, and the target has not got the head): opens as a fork, and nothing can be posted at its head', async () => {
+  const gone = (source: unknown, more: (c: string) => unknown = () => undefined) =>
+    fake((c) => more(c) ?? (c === `GET ${P}` ? pull({ source }) : c === `GET ${P}/commits` || c.endsWith('/diffstat') || c === `GET ${R}/commit/${H.slice(0, 12)}` ? fail(404) : undefined))
+  for (const source of [end(H.slice(0, 12), null), end(H.slice(0, 12), 'someone/fixture-repo')]) {
+    const { transport, calls } = gone(source)
+    const adapter = bitbucket(transport)
+    const pr = await adapter.pullRequest(ref)
+    assert.deepEqual([pr.fromFork, pr.head.sha, pr.base.sha], [true, '', B])
+    await assert.rejects(adapter.approve(ref, H), /the pull request changed/)
+    await assert.rejects(adapter.comment(ref, anchor, 'Nit.'), /the pull request changed/)
+    assert.deepEqual(calls().filter((c) => !c.startsWith('GET')), [])
+  }
+  // Only "not there" is an answer: a failed read is an error, and so is a head missing from a list that was given.
+  await assert.rejects(bitbucket(gone(end(H.slice(0, 12)), (c) => (c === `GET ${P}/commits` ? fail(500) : undefined)).transport).pullRequest(ref), /answered 500/)
+  await assert.rejects(bitbucket(gone(end(H.slice(0, 12)), (c) => (c === `GET ${P}/commits` ? { values: [{ hash: B }] } : undefined)).transport).pullRequest(ref), /no single commit/)
+})
+
 test('a 555 on the diff is "not shown" for every file, never an empty diff; any other failure is an error', async () => {
   const stat = { values: [file('src/a.ts'), file('src/b.ts')] }
   const answer = (diff: unknown) => bitbucket(fake((c) => (c.endsWith('/diffstat') ? stat : c.endsWith('/diff') ? diff : undefined)).transport)
@@ -84,13 +101,27 @@ test('a 555 on the diff is "not shown" for every file, never an empty diff; any 
     assert.deepEqual(parsePatch(f), { rows: [], notShown: NOT_SHOWN })
   }
   await assert.rejects(answer(fail(500)).files(ref), /answered 500/)
-  await assert.rejects(bitbucket(fake((c) => (c.endsWith('/diffstat') ? { status: 555, body: '' } : c.endsWith('/diff') ? '' : undefined)).transport).files(ref), /diffstat answered 555/)
+  await assert.rejects(bitbucket(fake((c) => (c.endsWith('/diffstat') ? { status: 555, body: '' } : c.endsWith('/diff') ? '' : undefined)).transport).files(ref), /could not list the changed files/)
+})
+
+test('a 555, or no answer, on diffstat blocks no verdict and no comment on the whole pull request; the list of files is an error, never empty', async () => {
+  const { transport, calls } = fake((c) => (c.endsWith('/diffstat') ? { status: 555, body: '' } : c.endsWith('/diff') ? '' : undefined))
+  const adapter = bitbucket(transport)
+  const actions = createActions(async () => adapter)
+  const person = { kind: 'person' as const, login: 'alice-fixture' }
+  await actions.approve(person, ref, H)
+  await actions.requestChanges(person, ref, H, 'Split this.')
+  await actions.comment(person, ref, null, 'Too large.')
+  assert.equal(calls().filter((c) => c.startsWith('POST')).length, 4)
+  await assert.rejects(adapter.files(ref), /could not list the changed files/)
+  await assert.rejects(bitbucket(fake((c) => (c.endsWith('/diffstat') ? fail(500) : undefined)).transport).pullRequest(ref), /answered 500/)
 })
 
 test(`a diff that takes longer than ${DIFF_MS / 1000} s is "not shown" too`, async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { transport } = fake((c) => (c.endsWith('/diffstat') ? { values: [file('src/a.ts')] } : undefined))
   const read = bitbucket((r) => (r.path.endsWith('/diff') ? new Promise(() => {}) : transport(r))).files(ref)
+  await new Promise((resolve) => setImmediate(resolve)) // the list has come, the diff has not
   t.mock.timers.tick(DIFF_MS)
   assert.equal('patch' in (await read).files[0]!, false)
 })
@@ -190,10 +221,28 @@ test('the head is read again right before a line comment and a verdict: moved, o
     await assert.rejects(adapter.requestChanges(ref, H, 'text'), /the pull request changed|no single commit/)
     assert.deepEqual(calls().filter((c) => !c.startsWith('GET')), [])
   }
-  // Read last, with nothing between it and the approval.
+  // The pull request is read last, with nothing between it and the approval.
   const { transport, calls } = fake()
   await bitbucket(transport).approve(ref, H)
-  assert.deepEqual(calls(), [`GET ${P}`, `GET ${P}/commits`, `POST ${P}/approve`])
+  assert.deepEqual(calls(), [`GET ${P}/commits`, `GET ${P}`, `POST ${P}/approve`])
+})
+
+test('a push between the two reads of the head is seen, whichever comes first: nothing is sent', async () => {
+  const next = '3'.repeat(40)
+  for (const send of [
+    (a: ReturnType<typeof bitbucket>) => a.approve(ref, H),
+    (a: ReturnType<typeof bitbucket>) => a.requestChanges(ref, H, 'text'),
+    (a: ReturnType<typeof bitbucket>) => a.comment(ref, anchor, 'Nit.')
+  ]) {
+    let reads = 0 // the first read of either kind is before the push, every later one after it
+    const { transport, calls } = fake((c) => {
+      if (c === `GET ${P}`) return pull({ source: end((reads++ ? next : H).slice(0, 12)) })
+      if (c === `GET ${P}/commits`) return { values: reads++ ? [{ hash: next }, { hash: H }] : [{ hash: H }] }
+      return undefined
+    })
+    await assert.rejects(send(bitbucket(transport)), /the pull request changed/)
+    assert.deepEqual(calls().filter((c) => !c.startsWith('GET')), [])
+  }
 })
 
 test('the whole SHA comes from the commits of the pull request, else from the target repository', async () => {
@@ -213,9 +262,31 @@ test('the text of a verdict is a comment posted after it: a refused verdict leav
   await assert.rejects(bitbucket(refused.transport).approve(ref, H, 'Approved at …'), /answered 400: You cannot approve this\.$/) // the host's own words
   assert.equal(refused.calls().includes(`POST ${P}/comments`), false)
 
-  const lost = fake((c) => (c === `POST ${P}/comments` ? fail(403) : undefined))
-  await assert.rejects(bitbucket(lost.transport).approve(ref, H, 'Approved at …'), /^HostError: Approved, but the comment that goes with it was not posted/)
-  await assert.rejects(bitbucket(lost.transport).requestChanges(ref, H, ' '), /needs text/)
+  await assert.rejects(bitbucket(ok.transport).requestChanges(ref, H, ' '), /needs text/)
+})
+
+test('an approval whose comment is not posted is taken back, so none stands without its record; the wait of a rate limit is kept', async () => {
+  const limited = { status: 429, body: '', headers: { 'retry-after': '9' } }
+  const run = async (undo: unknown, call: 'approve' | 'requestChanges') => {
+    const { transport, calls } = fake((c) => (c === `POST ${P}/comments` ? limited : c === `DELETE ${P}/approve` ? undo : undefined))
+    const error: HostError = await bitbucket(transport)[call](ref, H, 'text').then(() => assert.fail('not refused'), (e) => e)
+    assert.deepEqual([error.status, error.retryAfter], [429, 9])
+    return { message: error.message, undone: calls().includes(`DELETE ${P}/approve`) }
+  }
+  const back = await run({ status: 204, body: '' }, 'approve')
+  assert.match(back.message, /^Not approved: the approval was taken back/)
+  assert.equal(back.undone, true)
+  assert.match((await run(limited, 'approve')).message, /^The approval STANDS on Bitbucket/)
+  const asked = await run({ status: 204, body: '' }, 'requestChanges')
+  assert.match(asked.message, /^Changes were asked for, but the comment/)
+  assert.equal(asked.undone, false)
+})
+
+test("Bitbucket's own words are shown for a refusal (400, 403, 409, 422) and for nothing else", async () => {
+  for (const status of [400, 403, 409, 422, 401, 404, 429, 500, 503]) {
+    const error: HostError = await bitbucket(fake(() => fail(status, 'the words')).transport).me().then(() => assert.fail('not refused'), (e) => e)
+    assert.equal(error.message.includes('the words'), [400, 403, 409, 422].includes(status), String(status))
+  }
 })
 
 test('through the shared actions: an agent cannot ping @{account_id}, and its approval leaves a comment naming the head', async () => {
@@ -333,6 +404,7 @@ test('context: README and docs at the target commit, capped; merged titles; no l
   assert.deepEqual(context.docs.map((d) => [d.path, d.text.length]), [['docs/a b.md', 6 * 1024], ['docs/lfs.md', 0], ['docs/c.md', 2 * 1024]])
   assert.deepEqual([context.merged, context.issues], [[{ number: 3, title: 'Before' }], []])
   assert.ok(sent.some((r) => r.path === `${src}/docs/a%20b.md`))
+  assert.match(sent.find((r) => r.path.startsWith(`${R}/pullrequests?`))!.path, /[?&]state=MERGED&/) // open ones are not "merged"
 })
 
 test('a reference or id that is not one is refused before any call', async () => {

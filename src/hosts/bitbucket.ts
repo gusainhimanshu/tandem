@@ -10,7 +10,7 @@ const API = 'https://api.bitbucket.org/2.0'
 // Each bound is in sequential calls: pr.get must answer in 30 s, and Bitbucket allows 1,000 calls an hour.
 export const FILE_PAGES = 20 // of 100 files
 export const COMMENT_PAGES = 8 // of 100 comments
-// Bitbucket answers 555 only after its own long wait; a diff that takes longer than this is "not shown" as well.
+// Bitbucket answers 555 only after its own long wait; a diff that takes longer than this counts as one.
 export const DIFF_MS = 15_000
 // A comment nobody edited has updated_on a few milliseconds after created_on (16 in Bitbucket's own example).
 const UNEDITED_MS = 100
@@ -114,24 +114,43 @@ export const bitbucket: MakeAdapter = (transport: Transport): HostAdapter => {
       throw error
     })
 
+  // null when Bitbucket times out computing it (555) or takes longer than DIFF_MS.
+  async function inTime<T>(read: Promise<T>): Promise<T | null> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const tooSlow = new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), DIFF_MS)))
+    const answer = read.catch((error) => {
+      if (error instanceof HostError && error.status === 555) return null
+      throw error
+    })
+    return Promise.race([answer, tooSlow]).finally(() => clearTimeout(timer))
+  }
+
   // A pull request names its commits by 12 characters; a verdict and a summary need the whole SHA. The head is looked
-  // for in the pull request's own commits, which a fork's head is in, then in the target repository.
+  // for in the pull request's own commits, which a fork's head is in, then in the target repository. '' = Bitbucket has it
+  // in neither (a deleted fork: 404 on its commits): the pull request can be read, and nothing can be posted at its head.
   async function whole(repo: Repo, hash: string, commits?: string): Promise<string> {
-    if (hash === '' || SHA.test(hash)) return hash // '' = Bitbucket no longer knows it: nothing can be posted at it
+    if (hash === '' || SHA.test(hash)) return hash
     if (!/^[0-9a-f]{7,63}$/.test(hash)) throw new HostError('Bitbucket: a commit that is not a commit')
     const listed = commits ? ((await orNone(get(`${commits}/commits?pagelen=100&fields=values.hash`)))?.values ?? []) : []
     const found = new Set<string>(listed.map((c: any) => str(c?.hash)).filter((h: string) => SHA.test(h) && h.startsWith(hash)))
-    if (found.size === 0) found.add(str((await get(`${repoPath(repo)}/commit/${hash}?fields=hash`))?.hash))
+    if (found.size === 0) {
+      const commit = await orNone(get(`${repoPath(repo)}/commit/${hash}?fields=hash`))
+      if (commit === null && listed.length === 0) return ''
+      found.add(str(commit?.hash))
+    }
     const [sha] = found
     if (found.size !== 1 || !SHA.test(sha!) || !sha!.startsWith(hash)) throw new HostError(`Bitbucket: no single commit ${hash}`)
     return sha!
   }
   const head = (ref: PullRequestRef, pr: any) => whole(ref, str(pr?.source?.commit?.hash), prPath(ref))
 
-  // No comment or verdict can name a commit here, so the head is read again right before each.
+  // No comment or verdict can name a commit here, so the head is read again right before each. The pull request is read
+  // last: first that the short name it will give can only mean headSha, then that it still gives it.
   async function stillAt(ref: PullRequestRef, headSha: string): Promise<void> {
     if (!SHA.test(headSha)) throw new HostError('refused: not a commit SHA')
-    if ((await head(ref, await get(prPath(ref)))) !== headSha) throw new HostError('refused: the pull request changed since it was read. Read it again.')
+    const only = (await whole(ref, headSha.slice(0, 12), prPath(ref))) === headSha
+    const now = only ? str((await get(prPath(ref)))?.source?.commit?.hash) : ''
+    if (now.length < 12 || !headSha.startsWith(now)) throw new HostError('refused: the pull request changed since it was read. Read it again.')
   }
 
   const toComment = (c: any): Comment => {
@@ -143,13 +162,16 @@ export const bitbucket: MakeAdapter = (transport: Transport): HostAdapter => {
   }
 
   // A verdict carries no text here: what is said with it is a comment of its own, posted after the verdict so that a
-  // refused verdict leaves none behind.
-  async function verdict(ref: PullRequestRef, headSha: string, call: 'approve' | 'request-changes', done: string, text?: string): Promise<void> {
+  // refused verdict leaves none behind. An approval whose comment fails is taken back: the comment is the only record
+  // that an agent gave it. A change request stands: only a person gives one, and is told.
+  async function verdict(ref: PullRequestRef, headSha: string, call: 'approve' | 'request-changes', text?: string): Promise<void> {
     await stillAt(ref, headSha)
     await send({ method: 'POST', path: `${prPath(ref)}/${call}` })
     if (!text) return
-    await send({ method: 'POST', path: `${prPath(ref)}/comments`, body: body(text) }).catch((error) => {
-      throw new HostError(`${done}, but the comment that goes with it was not posted: ${error instanceof HostError ? error.message : 'error'}`, (error as HostError).status)
+    await send({ method: 'POST', path: `${prPath(ref)}/comments`, body: body(text) }).catch(async (error) => {
+      const undone = call === 'approve' && (await send({ method: 'DELETE', path: `${prPath(ref)}/approve` }).then(() => true, () => false))
+      const state = undone ? 'Not approved: the approval was taken back, because' : call === 'approve' ? 'The approval STANDS on Bitbucket with no record of who gave it and could not be taken back:' : 'Changes were asked for, but'
+      throw new HostError(`${state} the comment that goes with it was not posted: ${error instanceof HostError ? error.message : 'error'}`, error?.status, error?.retryAfter)
     })
   }
 
@@ -177,8 +199,11 @@ export const bitbucket: MakeAdapter = (transport: Transport): HostAdapter => {
       const [headSha, baseSha, stat] = await Promise.all([
         head(ref, pr),
         whole(ref, str(pr?.destination?.commit?.hash)),
-        pages(`${prPath(ref)}/diffstat?pagelen=100`, FILE_PAGES) // Bitbucket gives no size; cut short, files() says so
+        // Bitbucket gives no size, and a verdict must not wait for one. Cut short, files() says so; missing (too large, or
+        // a deleted fork), files() fails, so a screen never shows this size of 0.
+        orNone(inTime(pages(`${prPath(ref)}/diffstat?pagelen=100`, FILE_PAGES)))
       ])
+      const sized = stat?.items ?? []
       const verdicts = new Map<string, Verdict>()
       for (const p of Array.isArray(pr.participants) ? pr.participants : []) {
         const given = VERDICTS[str(p?.state)]
@@ -198,9 +223,9 @@ export const bitbucket: MakeAdapter = (transport: Transport): HostAdapter => {
         base: { sha: baseSha, branch: str(pr.destination?.branch?.name) },
         reviewers: [...verdicts].map(([login, verdict]) => ({ login, verdict })),
         size: {
-          files: stat.items.length,
-          additions: stat.items.reduce((n, f) => n + num(f?.lines_added), 0),
-          deletions: stat.items.reduce((n, f) => n + num(f?.lines_removed), 0)
+          files: sized.length,
+          additions: sized.reduce((n, f) => n + num(f?.lines_added), 0),
+          deletions: sized.reduce((n, f) => n + num(f?.lines_removed), 0)
         }
       }
     },
@@ -208,14 +233,10 @@ export const bitbucket: MakeAdapter = (transport: Transport): HostAdapter => {
     // The list from diffstat, each file's lines from the one diff Bitbucket gives. A diff too large (555) or too slow leaves
     // every file without a patch: "not shown".
     // shortcut: no second try file by file (?path=); add it if such pull requests turn up.
+    // No list is an error, not an empty one: the tab reads an empty list as "changes no files", complete or not.
     async files(ref) {
-      let timer: ReturnType<typeof setTimeout> | undefined
-      const tooSlow = new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), DIFF_MS)))
-      const diff = send({ method: 'GET', path: `${prPath(ref)}/diff` }).catch((error) => {
-        if (error instanceof HostError && error.status === 555) return null
-        throw error
-      })
-      const [list, text] = await Promise.all([pages(`${prPath(ref)}/diffstat?pagelen=100`, FILE_PAGES), Promise.race([diff, tooSlow])]).finally(() => clearTimeout(timer))
+      const [list, text] = await Promise.all([inTime(pages(`${prPath(ref)}/diffstat?pagelen=100`, FILE_PAGES)), inTime(send({ method: 'GET', path: `${prPath(ref)}/diff` }))])
+      if (!list) throw new HostError('Bitbucket could not list the changed files in time (555): the pull request is too large. Open it on the host.', 555)
       const shown = patches(text ?? '')
       const files = list.items.map((f): ChangedFile => {
         const at = f?.new ?? f?.old
@@ -284,11 +305,11 @@ export const bitbucket: MakeAdapter = (transport: Transport): HostAdapter => {
       await send({ method: 'PUT', path: `${prPath(ref)}/comments/${id}`, body: body(text) })
     },
 
-    approve: (ref, headSha, note) => verdict(ref, headSha, 'approve', 'Approved', note),
+    approve: (ref, headSha, note) => verdict(ref, headSha, 'approve', note),
 
     async requestChanges(ref, headSha, text) {
       if (typeof text !== 'string' || text.trim() === '') throw new HostError('refused: asking for changes needs text')
-      await verdict(ref, headSha, 'request-changes', 'Changes were asked for', text)
+      await verdict(ref, headSha, 'request-changes', text)
     },
 
     // README and docs/*.md at the target branch's commit, so a pull request cannot rewrite its own context. Bitbucket has
