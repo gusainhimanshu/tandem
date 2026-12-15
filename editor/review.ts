@@ -3,7 +3,7 @@
 // page only as text nodes or ordinary attributes through h() below: never parsed as HTML, never an href,
 // never an event attribute (Threats, T8). Links open only https URLs on the pull request's own host.
 import type { PluginRequestOutput } from 'orca'
-import type { Anchor, Bullet, ChangedFile, Comment, HostKind, PullRequestRef, ReviewState, Summary, Thread } from '../src/core/model.ts'
+import type { Anchor, Bullet, ChangedFile, Checks, Comment, HostKind, MergeOutcome, PullRequestRef, ReviewState, Summary, Thread } from '../src/core/model.ts'
 import { summaryProblem, TOPIC_MAX } from '../src/core/summary.ts'
 
 type PrAnswer = PluginRequestOutput<'pr.get'>
@@ -144,6 +144,10 @@ export type Tab = {
   noteSig?: string // what the notice says now: it is not rebuilt (nor its focus lost) when nothing changed
   gate?: () => void // draws the phase onto the bar's verdict controls; run again when the phase may have changed
   asks?: { text: string; open: boolean } // the "Ask for changes" text while its box is open
+  own?: boolean // the pull request on screen is your own (pr.get gave merging): Merge and "Ask the agent for changes"
+  way?: string // the way chosen in "Merge as", kept across a Refresh while the repository still allows it
+  merge?: { head: string; outcome: 'pending' | 'merged'; actual?: string } // a merge sent from this tab: every verdict control is off until a Refresh
+  sentBack?: { head: string; line?: string } // the last send-back, for its line to paste while its request is open
 }
 const tabs = new WeakMap<Env, Tab>()
 const tabOf = (env: Env) => tabs.get(env) ?? (tabs.set(env, { changed: false, ready: false, busy: 0, refreshing: false, sending: false, look: false, seen: 0, seq: 0 }), tabs.get(env)!)
@@ -174,7 +178,7 @@ export function holdTyping(area: HTMLTextAreaElement, sending: boolean) {
 export const mayApprove = (t: PhaseOf & Pick<Tab, 'unread'>) => phaseOf(t) === 'fresh' && !t.unread
 const whyNot = (t: Tab): string => {
   const phase = phaseOf(t)
-  return phase === 'fresh' && t.unread ? 'The changed files could not be read, so there is nothing to approve yet.'
+  return phase === 'fresh' && t.unread ? `The changed files could not be read, so there is nothing to ${t.own ? 'merge' : 'approve'} yet.`
     : phase === 'refreshing' ? 'Refreshing…'
     : phase === 'stale' ? `New commits (${short(newerOf(t)!)}): refresh to see them before you decide.`
     : phase === 'look' ? `Now showing ${short(t.head!)}: look at it, then press "Decide on ${short(t.head!)}" at the top.`
@@ -283,7 +287,8 @@ function decideButton(env: Env): HTMLElement {
       n?.focus({ preventScroll: true })
       t.look = false
       t.gate?.()
-      drawNote(env, mayApprove(t) ? `Approve and Ask for changes are on for ${short(t.head!)}.` : `Ask for changes is on for ${short(t.head!)}. Approve waits until its files can be read.`)
+      const [yes, ask] = t.own ? ['Merge', 'Ask the agent for changes'] : ['Approve', 'Ask for changes']
+      drawNote(env, mayApprove(t) ? `${yes} and ${ask} are on for ${short(t.head!)}.` : `${ask} is on for ${short(t.head!)}. ${yes} waits until its files can be read.`)
     },
   }, `Decide on ${short(t.head!)}`)
 }
@@ -303,6 +308,34 @@ const MARKER = /\n?\[\/\/\]: # \(tandem:v1 [^\n]*\)\s*$/ // Tandem's marker line
 export const CUT_NOTE = '[The rest of the comment is not shown. Open it on the host.]'
 // Orca's limit for comment.post: above the worker's own (COMMENT_MS in src/handlers/comments.ts), within Orca's 120 s.
 export const COMMENT_WAIT_MS = 120_000
+
+// ---- Your own pull request (docs/architecture.md, "Your own pull request: Merge and send back"). Every sentence here
+// is that section's, word for word.
+const HOST_NAME: Record<HostKind, string> = { github: 'GitHub', gitlab: 'GitLab', bitbucket: 'Bitbucket' }
+// The target branch is host text: cut at 40 characters, the whole of it in `title` where it is drawn.
+export const branchText = (b: string) => (b.length > 40 ? `${b.slice(0, 39)}…` : b)
+// The checks as the host reports them for the head on screen; warn: in the warning tone. Tandem decides nothing from them.
+export function checksSentence(c: Checks): { text: string; warn: boolean } {
+  if ('problem' in c) return { text: `Tandem could not read this commit's checks: ${c.problem}`, warn: true }
+  if (c.failed + c.running > 0) {
+    const parts = [c.failed && `${c.failed} failed`, c.running && `${c.running} running`, c.passed && `${c.passed} passed`].filter(Boolean)
+    return { text: `Checks: ${parts.join(', ')}. The repository may still let this merge.`, warn: true }
+  }
+  return c.passed ? { text: `Checks: all ${c.passed} passed.`, warn: false } : { text: 'No checks ran on this commit.', warn: false }
+}
+// "Merged …" for the head that was named, or the alarm when the host merged another commit. Bitbucket names a commit by
+// its first 12 characters: the same commit when the named head starts with it, and only then.
+export function mergedSentence(named: string, actual: string, branch: string): string {
+  const same = actual.length >= 7 && named.startsWith(actual)
+  return same ? `Merged ${short(named)} into ${branchText(branch)}.` : `Merged ${short(actual)}, not ${short(named)}: a push came in during the merge.`
+}
+// The send-back's answer, always starting with what is certain.
+export function sentBackSentence(a: { kept: boolean; why?: string }, fork: boolean, host: string): string {
+  if (a.kept) return "Posted as your comment. No agent has read it yet: one on this branch gets it the next time it reads this pull request with Tandem's tools. To tell it now, paste this into its terminal:"
+  if (fork) return "Posted as your comment. This pull request comes from a fork, so Tandem's tools do not give it to an agent: tell the agent yourself."
+  return `Posted as your comment, but Tandem could not keep it for the agent's tools: ${(a.why ?? 'no reason was given').replace(/\.$/, '')}. Do not post it again; tell the agent to read your comment on ${host}.`
+}
+const timedOut = (x: unknown) => (x as { code?: unknown } | null)?.code === 'timeout'
 export function agentParts(body: string): { kind: 'text' | 'code' | 'suggestion'; text: string }[] {
   const out: { kind: 'text' | 'code' | 'suggestion'; text: string }[] = []
   const lines = body.replace(MARKER, '').split(/\r?\n/)
@@ -493,10 +526,16 @@ function briefBlock(
 // The bar that stays on screen: the agent's recommendation (never a verdict), checks left, the one-off allowance,
 // Ask for changes and Approve. Approve is pressed only by a person: nothing here calls it on its own.
 function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Brief | undefined, fresh: boolean, left: HTMLElement, now: () => number): HTMLElement {
-  const { pr, me } = data
+  const { pr } = data
   const head = pr.head.sha // fixed for this bar: a verdict always names the head on screen
   const tab = tabOf(env)
   tab.gate = undefined
+  // Your own open pull request: the worker adds `merging` there and only there. Authorship unknown: the bar as before.
+  const mine = pr.state === 'open' ? data.merging : undefined
+  tab.own = !!mine
+  // A merge sent from this tab is settled by this read: the host now says merged, or it is still open (or closed).
+  const sent = tab.merge
+  tab.merge = undefined
   const rec = !summary ? null
     : !fresh ? h('p', { class: 'rec' }, icon('agent'), h('span', {}, `Agent's recommendation is for ${summary.headSha ? short(summary.headSha) : 'an unknown head'}, not this head.`, h('span', { class: 'sub' }, 'Run the AI review again for this head.')))
     : h('p', { class: 'rec' }, icon('agent'), h('span', {}, 'Agent recommends: ', h('b', {}, summary.recommendation ? REC[summary.recommendation] : 'comment only'), h('span', { class: 'sub' }, `${summary.agent ?? 'The agent'}. It has not approved; a person decides.`)))
@@ -517,6 +556,7 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
 
   if (pr.state !== 'open') {
     append(acts, [h('p', { class: 'muted' }, `This pull request is ${pr.state}: there is nothing to decide.`)])
+    if (sent && pr.state === 'merged') say(mergedSentence(sent.head, sent.actual ?? head, pr.base.branch ?? ''))
     // What the person was writing in "Ask for changes" is not lost with the box: its text, with no Send, to copy or
     // discard. If the pull request is opened again, a Refresh brings the box back with it.
     const kept = tab.asks
@@ -531,25 +571,29 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
     }
     return bar
   }
-  // Your own pull request: the host decides whether you may, and its answer is shown as it comes.
-  const own = pr.author === me ? h('p', { class: 'own muted' }, 'You opened this pull request; the host may refuse your verdict.') : null
 
-  // Every verdict control (Approve, Ask for changes and its Send, the one-off allowance) acts in the 'fresh' phase
-  // only (phaseOf). `gate` draws the phase onto them; `act` checks it again when one is pressed. Approve also stays
-  // off while the last verdict the host took from this person is an approval of this head.
+  // Every verdict control (Approve, Ask for changes and its Send, the one-off allowance; on your own pull request Merge,
+  // "Merge as", Ask the agent for changes and its Post request) acts in the 'fresh' phase only (phaseOf). `gate` draws
+  // the phase onto them; `act` checks it again when one is pressed. Approve also stays off while the last verdict the
+  // host took from this person is an approval of this head. After a merge was sent, all stay off until a Refresh.
   let onceBtn: HTMLElement | null = null
+  let ready = false
+  const held = () => phaseOf(tab) !== 'fresh' || tab.merge !== undefined
+  const way = () => (mine && mine.ways.length === 1 ? mine.ways[0]!.id : tab.way)
+  const mergeWhy = () => (!mine || tab.merge ? '' : mine.off ?? (way() ? '' : 'Choose how to merge first.'))
   const gate = () => {
-    if (!approve) return // still being drawn
-    const off = phaseOf(tab) !== 'fresh'
-    setText(why, whyNot(tab))
-    for (const b of [ask, sendBtn]) if (b) (b as HTMLButtonElement).disabled = off
+    if (!ready) return // still being drawn
+    const off = held()
+    setText(why, whyNot(tab) || (phaseOf(tab) === 'fresh' && !tab.unread ? mergeWhy() : ''))
+    for (const b of [ask, sendBtn, wayList]) if (b) (b as HTMLButtonElement).disabled = off
     if (onceBtn) (onceBtn as HTMLButtonElement).disabled = !mayApprove(tab)
     if (askArea) holdTyping(askArea, tab.sending)
-    ;(approve as HTMLButtonElement).disabled = !mayApprove(tab) || (tab.verdict?.kind === 'approve' && tab.verdict.head === head)
+    if (approve) (approve as HTMLButtonElement).disabled = !mayApprove(tab) || (tab.verdict?.kind === 'approve' && tab.verdict.head === head)
+    if (mergeBtn) (mergeBtn as HTMLButtonElement).disabled = off || !mayApprove(tab) || !!mergeWhy()
   }
   // Every send from the bar: in the fresh phase only, one at a time, and a Refresh waits for it and reads what it changed.
   const act = async (send: () => Promise<void>, approving = false) => {
-    if (approving ? !mayApprove(tab) : phaseOf(tab) !== 'fresh') return
+    if (held() || (approving && !mayApprove(tab))) return
     tab.sending = true
     tab.busy++
     gate()
@@ -565,35 +609,136 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
     }
   }
   let approve: HTMLElement | undefined
-  let why: HTMLElement
+  let mergeBtn: HTMLElement | undefined
+  let wayList: HTMLElement | undefined
+  const why = h('span', { class: 'why' })
 
-  // The one-off allowance: an agent may approve this head once, for its time left.
-  const once = h('span', { class: 'once' })
-  let until = data.allowanceUntil ?? 0
-  const drawOnce = () => {
-    once.replaceChildren()
-    const mins = Math.ceil((until - now()) / 60_000)
-    if (mins > 0) {
-      append(once, [h('span', { class: 'muted' }, icon('agent'), `An agent may approve ${short(head)} once, for ${mins} more ${mins === 1 ? 'minute' : 'minutes'}`)])
-      const t = setTimeout(() => once.isConnected !== false && drawOnce(), 30_000) as { unref?: () => void }
-      t.unref?.() // never keeps a test process alive
-      return
-    }
-    if (data.agentsMayApprove && !pr.fromFork) return append(once, [h('span', { class: 'muted' }, 'Agents may approve in this repository.')])
-    const b = h('button', {
-      class: 'btn btn-ghost', type: 'button', 'data-k': 'once',
-      onclick: () =>
-        act(async () => {
-          until = ((await env.request('approval.allowOnce', { ref, headSha: head })) as { until: number }).until
-          onceBtn = null
-          drawOnce()
-        }, true),
-    }, icon('agent'), 'Let an agent approve this head once')
-    onceBtn = b
-    append(once, [b])
-    gate()
+  // Ask for changes (or, on your own pull request, Ask the agent for changes) needs text: a box opens above the bar.
+  // Its text lives in the tab, not the box: a Refresh, a refusal and a pull request that closed all keep it.
+  let form: HTMLElement | null = null
+  let sendBtn: HTMLElement | null = null
+  let askArea: HTMLTextAreaElement | null = null
+  const ask = h('button', {
+    class: 'btn btn-secondary', type: 'button', 'aria-expanded': 'false', 'data-k': 'ask-open',
+    onclick: () => void (!held() && openAsk()),
+  }, mine ? 'Ask the agent for changes' : 'Ask for changes')
+  const closeForm = () => {
+    form?.parentNode?.removeChild(form)
+    form = sendBtn = askArea = null
+    ask.setAttribute('aria-expanded', 'false')
   }
-  drawOnce()
+  function openAsk(focus = true) {
+    if (form) return
+    const id = `v${++uid}`
+    const kept = (tab.asks ??= { text: '', open: true })
+    kept.open = true
+    const area = h('textarea', { id, rows: 3, 'data-k': 'ask', oninput: () => (kept.text = area.value) }) as HTMLTextAreaElement
+    area.value = kept.text
+    askArea = area
+    sendBtn = h('button', { class: 'btn btn-secondary', type: 'submit', 'data-k': 'ask-send' }, mine ? 'Post request' : 'Send: ask for changes')
+    const err = h('p', { class: 'err', role: 'alert' })
+    const send = async (e?: Event) => {
+      e?.preventDefault()
+      if (held()) return // the box takes text in every phase; it sends in the fresh one only, from the button or Ctrl+Enter
+      if (!area.value.trim()) return setText(err, 'Say what needs to change first.')
+      err.replaceChildren()
+      await (mine ? sendBack(area.value) : post('request_changes', area.value))
+    }
+    area.addEventListener('keydown', (e) => {
+      const k = e as KeyboardEvent
+      if (k.key === 'Enter' && (k.ctrlKey || k.metaKey) && !k.isComposing && !k.repeat) void send(k) // a held key is not a press
+    })
+    const close = () => {
+      tab.asks = undefined
+      closeForm()
+      ask.focus()
+    }
+    form = h('form', { class: 'box ask', onsubmit: (e) => void send(e) },
+      h('label', { for: id }, mine ? `What should the agent change in #${ref.number}?` : `What needs to change in #${ref.number}`), area, err,
+      h('div', { class: 'acts' }, sendBtn, h('button', { class: 'btn btn-ghost', type: 'button', onclick: close }, 'Cancel')),
+      mine ? h('p', { class: 'muted hint' }, "Posted as your comment. An agent on this branch gets it from Tandem's tools the next time it reads this pull request.") : null)
+    bar.insertBefore(form, bar.childNodes[0] ?? null)
+    ask.setAttribute('aria-expanded', 'true')
+    gate()
+    if (focus) area.focus()
+  }
+
+  if (mine) {
+    // ---- Your own pull request: Merge and Ask the agent for changes; Approve, Ask for changes and the one-off are not drawn.
+    const host = HOST_NAME[ref.kind]
+    const branch = pr.base.branch ?? ''
+    const into = h('span', { class: 'into', title: branch }, `into ${branchText(branch)}`)
+    // The way: none to choose with one; with several, "Merge as" starts on the last way used here, else the host's pick.
+    if (mine.ways.length === 1) append(into, [`, as ${mine.ways[0]!.words}`])
+    else if (mine.ways.length > 1) {
+      if (!mine.ways.some((w) => w.id === tab.way)) tab.way = mine.chosen && mine.ways.some((w) => w.id === mine.chosen) ? mine.chosen : undefined
+      const id = `v${++uid}`
+      const list = h('select', { id, 'data-k': 'merge-as', onchange: () => ((tab.way = (list as HTMLSelectElement).value || undefined), gate()) },
+        tab.way ? null : h('option', { value: '' }, ''), ...mine.ways.map((w) => h('option', { value: w.id }, w.words)))
+      ;(list as HTMLSelectElement).value = tab.way ?? ''
+      wayList = list
+      append(into, [' ', h('label', { for: id }, 'Merge as'), ' ', list])
+    }
+    const checks = checksSentence(mine.checks)
+    const where = h('span', { class: 'mergeto' }, into, h('span', { class: checks.warn ? 'mergechecks warn' : 'mergechecks muted' }, checks.text))
+    // One press, with the head on the button. A held key and the second click of a double-click are not presses.
+    mergeBtn = h('button', {
+      class: 'btn btn-primary', type: 'button', 'data-k': 'merge', onkeydown: onePress,
+      onclick: (e) => {
+        if ((e as MouseEvent).detail > 1 || !mayApprove(tab) || mergeWhy()) return
+        const chosen = way()!
+        void act(async () => {
+          let out: MergeOutcome
+          try {
+            out = (await env.request('merge.post', { ref, headSha: head, way: chosen }, { timeoutMs: COMMENT_WAIT_MS })) as MergeOutcome
+          } catch (x) {
+            if (!timedOut(x)) throw x
+            out = { outcome: 'pending' } // any timeout of merge.post: the host may have merged it
+          }
+          if (out.outcome === 'pending') {
+            tab.merge = { head, outcome: 'pending' }
+            return say(`${host} has not said whether this merged. Refresh to see.`)
+          }
+          tab.merge = { head, outcome: 'merged', actual: out.head }
+          closeForm()
+          acts.replaceChildren() // merged: nothing more to offer
+          say(mergedSentence(head, out.head, branch))
+        }, true)
+      },
+    }, icon('check'), `Merge ${short(head)}`)
+    append(acts, [where, why, ask, mergeBtn])
+  } else {
+    // ---- Someone else's pull request: as before.
+    const drawOnce = () => {
+      once.replaceChildren()
+      const mins = Math.ceil((until - now()) / 60_000)
+      if (mins > 0) {
+        append(once, [h('span', { class: 'muted' }, icon('agent'), `An agent may approve ${short(head)} once, for ${mins} more ${mins === 1 ? 'minute' : 'minutes'}`)])
+        const t = setTimeout(() => once.isConnected !== false && drawOnce(), 30_000) as { unref?: () => void }
+        t.unref?.() // never keeps a test process alive
+        return
+      }
+      if (data.agentsMayApprove && !pr.fromFork) return append(once, [h('span', { class: 'muted' }, 'Agents may approve in this repository.')])
+      const b = h('button', {
+        class: 'btn btn-ghost', type: 'button', 'data-k': 'once',
+        onclick: () =>
+          act(async () => {
+            until = ((await env.request('approval.allowOnce', { ref, headSha: head })) as { until: number }).until
+            onceBtn = null
+            drawOnce()
+          }, true),
+      }, icon('agent'), 'Let an agent approve this head once')
+      onceBtn = b
+      append(once, [b])
+      gate()
+    }
+    // The one-off allowance: an agent may approve this head once, for its time left.
+    const once = h('span', { class: 'once' })
+    let until = data.allowanceUntil ?? 0
+    drawOnce()
+    approve = h('button', { class: 'btn btn-primary', type: 'button', 'data-k': 'approve', onclick: () => void post('approve') }, icon('check'), 'Approve')
+    append(acts, [once, h('span', { class: 'at muted' }, `On ${short(head)}`), why, ask, approve])
+  }
 
   // What the host last took from this person at this head; kept across a Refresh at the same head.
   const sayVerdict = () => tab.verdict?.head === head && say(tab.verdict.kind === 'approve' ? `Approved at ${short(head)}.` : `Asked for changes at ${short(head)}.`)
@@ -604,61 +749,48 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
       tab.verdict = { head, kind: verdict }
       if (verdict === 'request_changes') tab.asks = undefined
       sayVerdict()
-      if (form) (form.parentNode?.removeChild(form), (form = sendBtn = null), ask.setAttribute('aria-expanded', 'false'))
+      if (form) (closeForm(), undefined)
     }, verdict === 'approve')
 
-  // Ask for changes needs text: a box opens above the bar.
-  let form: HTMLElement | null = null
-  let sendBtn: HTMLElement | null = null
-  let askArea: HTMLTextAreaElement | null = null
-  const ask = h('button', {
-    class: 'btn btn-secondary', type: 'button', 'aria-expanded': 'false',
-    onclick: () => void (phaseOf(tab) === 'fresh' && openAsk()),
-  }, 'Ask for changes')
-  function openAsk(focus = true) {
-      if (form) return
-      const id = `v${++uid}`
-      const kept = (tab.asks ??= { text: '', open: true })
-      kept.open = true
-      const area = h('textarea', { id, rows: 3, 'data-k': 'ask', oninput: () => (kept.text = area.value) }) as HTMLTextAreaElement
-      area.value = kept.text
-      askArea = area
-      sendBtn = h('button', { class: 'btn btn-secondary', type: 'submit' }, 'Send: ask for changes')
-      const err = h('p', { class: 'err', role: 'alert' })
-      const send = async (e?: Event) => {
-        e?.preventDefault()
-        if (phaseOf(tab) !== 'fresh') return // the box takes text in every phase; it sends in the fresh one only, from the button or Ctrl+Enter
-        if (!area.value.trim()) return setText(err, 'Say what needs to change first.')
-        err.replaceChildren()
-        await post('request_changes', area.value)
-      }
-      area.addEventListener('keydown', (e) => {
-        const k = e as KeyboardEvent
-        if (k.key === 'Enter' && (k.ctrlKey || k.metaKey) && !k.isComposing && !k.repeat) void send(k) // a held key is not a press
-      })
-      const close = () => {
-        tab.asks = undefined
-        form?.parentNode?.removeChild(form)
-        form = sendBtn = null
-        ask.setAttribute('aria-expanded', 'false')
-        ask.focus()
-      }
-      form = h('form', { class: 'box ask', onsubmit: (e) => void send(e) },
-        h('label', { for: id }, `What needs to change in #${ref.number}`), area, err,
-        h('div', { class: 'acts' }, sendBtn, h('button', { class: 'btn btn-ghost', type: 'button', onclick: close }, 'Cancel')))
-      bar.insertBefore(form, bar.childNodes[0] ?? null)
-      ask.setAttribute('aria-expanded', 'true')
-      sendBtn.setAttribute('data-k', 'ask-send')
-      gate()
-      if (focus) area.focus()
+  // Ask the agent for changes: the person's comment, and the request kept for the agent. A timeout is told as a
+  // timed-out comment is; a refusal is the host's words, and the text stays in its box.
+  const pasteBox = (line: string) => {
+    const box = h('input', { type: 'text', class: 'paste', readonly: true, 'aria-label': 'The line to paste into the agent\'s terminal', 'data-k': 'paste', onfocus: () => (box as HTMLInputElement).select?.() }) as HTMLInputElement
+    box.value = line
+    box.readOnly = true
+    return box
   }
-  why = h('span', { class: 'why' })
-  approve = h('button', { class: 'btn btn-primary', type: 'button', 'data-k': 'approve', onclick: () => void post('approve') }, icon('check'), 'Approve')
-  ask.setAttribute('data-k', 'ask-open')
-  append(acts, [own, once, h('span', { class: 'at muted' }, `On ${short(head)}`), why, ask, approve])
+  const sayRequest = (sentence: string, line?: string) => {
+    say(sentence)
+    if (line) append(result, [' ', pasteBox(line)])
+  }
+  const sendBack = (text: string) =>
+    act(async () => {
+      let a: { kept: boolean; why?: string; line?: string }
+      try {
+        a = (await env.request('changes.ask', { ref, headSha: head, body: text }, { timeoutMs: COMMENT_WAIT_MS })) as typeof a
+      } catch (x) {
+        if (timedOut(x)) throw new Error('No answer in time. It may have been posted: look on the host before you send it again. Your text is kept.')
+        throw x
+      }
+      tab.asks = undefined
+      closeForm()
+      tab.sentBack = a.kept ? { head, ...(a.line ? { line: a.line } : {}) } : undefined
+      sayRequest(sentBackSentence(a, pr.fromFork, HOST_NAME[ref.kind]), a.kept ? a.line : undefined)
+    })
+
+  ready = true
   tab.gate = gate
   if (tab.asks?.open) openAsk(false) // the box was open before the refresh: open it again with its text
   sayVerdict()
+  if (mine) {
+    // After a Refresh: the newest open request, and whether an agent has read it. Its line to paste while it is unread.
+    const last = data.requests?.at(-1)
+    if (last) {
+      const line = !last.read && tab.sentBack?.head === last.headSha ? tab.sentBack.line : undefined
+      sayRequest(`Asked the agent for changes at ${short(last.headSha)}. ${last.read ? 'An agent has read it.' : 'No agent has read it yet.'}`, line)
+    } else tab.sentBack = undefined
+  }
   gate()
   return bar
 }
