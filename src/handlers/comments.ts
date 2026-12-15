@@ -20,8 +20,7 @@ export function createComments(adapterFor: (repo: Repo) => Promise<HostAdapter>)
       const ref = checkRef(input)
       const { anchor, body } = input as { anchor: unknown; body: string }
       if (typeof anchor !== 'object' || anchor === null) throw refused('a line comment needs its line') // the tab only comments on lines
-      const login = await (await adapterFor(ref)).me()
-      return actions.comment({ kind: 'person', login }, ref, anchor as Anchor, body)
+      return actions.comment({ kind: 'person' }, ref, anchor as Anchor, body)
     }
   }
 }

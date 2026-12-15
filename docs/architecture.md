@@ -103,7 +103,7 @@ type ChangedFile = { path: string; oldPath?: string; status: 'added' | 'modified
   additions: number; deletions: number; patch?: string }      // no patch = not shown, never "empty"
 type Anchor = { path: string; oldPath?: string; side: 'new' | 'old'; newLine?: number; oldLine?: number
   headSha: string; baseSha: string; startSha?: string }
-type Actor = { kind: 'person'; login: string } | { kind: 'agent'; name: string; login: string }
+type Actor = { kind: 'person' } | { kind: 'agent'; name: string }
 type Comment = { id: string; login: string; agent?: string; body: string; createdAt: string; url: string
   editedByOther?: boolean                                     // false only when the host showed that nobody but its author ever edited it
   notice?: string }                                           // on the answer to a post only: what was posted otherwise than asked
@@ -305,7 +305,7 @@ async function approve(actor: Actor, ref: PullRequestRef, expectedHead: string) 
 - **A review run never approves** (decided 14 Dec 2026). A review terminal has no `tandem_approve`, and the worker never approves on a review's recommendation, whatever the switch says. The review recommends, the summary says "It has not approved; a person decides", and the person's own Approve button is one click away at the reviewed head. So with the switch on, an agent approves only when an agent in an Orca terminal that is not one of Tandem's review terminals calls `tandem_approve` for the head it names. That is **any** agent in an Orca terminal, automations and agents started by other agents included: Tandem cannot tell which of them a person is driving.
 - **No double spend.** Approvals are serialised per pull request in memory, and the allowance is deleted from storage **before** the host is called. Two `tandem_approve` calls cannot both pass on one allowance. If the host call then fails, the allowance is gone and the person presses the button again.
 - The switch (`repo:<host>/<path>` → `{ agentsMayApprove }`) and the allowance (`allowance:<pr>` → `{ headSha, until }`) are written only by `plugin.request` handlers, that is by a person pressing a control. No agent tool writes them, and the tool list is tested for that.
-- An agent approval is recorded on the host: in the review body on GitHub, as a companion comment naming the head SHA on GitLab and Bitbucket.
+- An agent approval is recorded on the host: in the review body on GitHub, as a companion comment naming the head SHA on GitLab and Bitbucket. An approval whose comment cannot be posted is taken back there, and the answer says so.
 
 ### Optional later: a bot account, so you can approve what your agents open
 
@@ -393,7 +393,7 @@ Both screens are built to the chosen look from the first task that touches them.
 ## Tests and CI
 
 - **Pure modules** (`src/core`, `src/hosts`, `src/mcp`) import nothing from `orca`. They take plain dependencies (`storage`, `run`, `fetch`, `now`, `launchAgent`…, typed in `src/core/deps.ts`) that `src/worker.ts` and `src/handlers/*` fill from Orca. Their tests sit beside them and use `node:test`. Time is always the injected `now`.
-- **Host adapters without live tokens**: tests give an adapter a fake `Transport` that answers from recorded files in `src/hosts/fixtures/<host>/` (taken from the hosts' documentation examples or recorded once by hand, names and ids scrubbed) and records what was sent. One shared contract suite lists all three adapters from the start and expects the same model out of each. It skips an adapter whose stub throws "not built", so finishing an adapter needs no edit to the suite. A test fails the build if a fixture holds anything shaped like a token.
+- **Host adapters without live tokens**: tests give an adapter a fake `Transport` that answers from recorded files in `src/hosts/fixtures/<host>/` (taken from the hosts' documentation examples or recorded once by hand, names and ids scrubbed) and records what was sent. One shared contract suite lists all three adapters from the start and expects the same model out of each. It never skips one: an adapter with no fixtures fails. A test fails the build if a fixture holds anything shaped like a token.
 - **Orca-facing code** (handlers, panel, tab) is tested with `orca/testing` (`mountWorker`, `mount`, `mockEditorHost`) and `orca plugin check`.
 - **CI**: `.github/workflows/ci.yml` on `ubuntu-latest`, Node 24, on every pull request: `npm ci`; Orca's CLI unpacked from its pinned Linux `.deb` (SHA-256 checked, `dpkg-deb -x`, not installed); `orca plugin types .`, then `tsc -p .` over the whole program against Orca's own typings; `npm test` (`node --test` over `src/*.test.ts` and the pure modules' tests); then `orca plugin validate .`, `check .` and `test .`. Tests that import `orca/testing` run only under `orca plugin test`. To move to a newer Orca, change `ORCA_VERSION` and `ORCA_DEB_SHA256` together.
 

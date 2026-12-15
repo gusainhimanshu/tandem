@@ -2,12 +2,11 @@
 // TOOL_NAMES is the one list hooks.ts (failSafe) and the tickets match against: exact names, one entry per
 // tool and per spelling an agent sends, no prefix or pattern. Claude Code 2.1.346 and Codex 0.177.4 both
 // send `mcp__tandem__tandem_<name>` (task 6 probe), so there is one spelling.
+import { LANGS } from '../core/marker.ts'
 import { LIMITS, RECOMMENDATIONS, TOPIC_MAX, TOPIC_REQUIRED } from '../core/summary.ts'
 
 const TOOLS = ['get_pull_request', 'get_diff', 'get_context', 'comment', 'review', 'submit_review', 'approve']
 export const TOOL_NAMES: ReadonlySet<string> = new Set(TOOLS.map((tool) => `mcp__tandem__tandem_${tool}`))
-
-export const LANGS = 'c cpp cs css diff go html java js json jsx kt md php py rb rs sh sql swift toml ts tsx xml yaml'
 
 export const MAX_COMMENTS = 20 // line comments of one review
 

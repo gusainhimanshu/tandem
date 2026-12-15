@@ -7,9 +7,8 @@ import { TOOL_NAMES } from './tools.ts'
 
 // agent.tool.before, step 2. Tickets only for exact full names: no suffix or pattern.
 // The event is never changed.
-export function record(event: ToolEvent, deps: Deps): ToolEvent | undefined {
+export function record(event: ToolEvent, deps: Deps): void {
   if (TOOL_NAMES.has(event.tool) && typeof event.callId === 'string' && event.callId !== '') addTicket(event, event.callId, deps.now())
-  return undefined
 }
 
 // agent.tool.after, step 1. A refused call fires no after (probed): its ticket lasts until TICKET_MS.

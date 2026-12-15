@@ -155,7 +155,8 @@ const button = (n: FNode, text: string | RegExp) => {
   assert.ok(b, `a button ${text}`)
   return b
 }
-const tick = () => new Promise((r) => setTimeout(r, 0))
+// Not setTimeout(0): on Windows 20 of those take about 310 ms, longer than the tab waits for quiet (PROBE_WAIT_MS).
+const tick = () => new Promise((r) => setImmediate(r))
 const settle = async () => {
   for (let i = 0; i < 20; i++) await tick()
 }
@@ -1906,11 +1907,12 @@ test('should-fix 4: a newer head learnt by a look while a Refresh reads is not f
   assert.ok(decide(t), 'and it waits for the second press')
 })
 
-test('should-fix 4: two reads that disagree and cannot be put in order make the tab look once more', async () => {
+test('should-fix 4: two reads that disagree and cannot be put in order make the tab look once more', async ({ mock }) => {
   const m = manual()
   const t = await m.opened()
+  mock.timers.enable({ apis: ['setTimeout'] }) // the tab's waits end when this test says so, never by a slow computer
   prChanged(t.env, ref)
-  await new Promise((r) => setTimeout(r, PROBE_WAIT_MS + 50))
+  mock.timers.tick(PROBE_WAIT_MS)
   await settle() // read 1: the look
   void button(header(t), 'Refresh').fire('click')
   await settle() // read 2: the Refresh
@@ -1918,7 +1920,10 @@ test('should-fix 4: two reads that disagree and cannot be put in order make the 
   assert.equal(button(bar(t), 'Approve').disabled, false)
   await m.answer(1, NEW) // the earlier look answers late, and names another head
   assert.equal(noteOf(t).textContent, `Refreshed. Still at ${short(H)}.`, 'not believed as it is, and no "changed": no event came')
-  await new Promise((r) => setTimeout(r, PROBE_WAIT_MS + 50))
+  mock.timers.tick(PROBE_WAIT_MS - 1)
+  await settle()
+  assert.equal(m.pending.length, 3, 'not before the wait is over')
+  mock.timers.tick(1)
   await settle()
   assert.equal(m.pending.length, 4, 'and not thrown away: one more look has begun')
   assert.doesNotMatch(noteOf(t).textContent, /changed/, 'the notice does not say it changed: no event came, the tab only looked again')
