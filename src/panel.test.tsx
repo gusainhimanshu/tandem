@@ -333,11 +333,31 @@ test('no Forget token when none is stored, even signed in with a token source', 
 
 test('when prs.list could not check every workspace, one line under the list says how many, and Check now asks again', async () => {
   const calls: Call[] = []
-  panel = await mount(panelModule, { host: host({ 'auth.status': signedIn, 'prs.list': (n: number) => (n === 1 ? { ...list, unchecked: 41 } : list) }, calls) })
+  panel = await mount(panelModule, { host: host({ 'auth.status': signedIn, 'prs.list': (n: number) => (n <= 2 ? { ...list, unchecked: 41 } : list) }, calls) })
+  await panel.settled()
   assert.ok(panel.find({ text: '41 workspaces were not checked in time, so the list may be incomplete. Check now tries again.' }))
+  assert.equal(sent(calls, 'prs.list').length, 2, 'the opening list was asked for once more by itself, and only once')
   await panel.press({ role: 'button', text: 'Check now' })
-  assert.equal(sent(calls, 'prs.list').length, 2)
+  assert.equal(sent(calls, 'prs.list').length, 3)
   assert.equal(panel.find({ text: /not checked in time/ }), null)
+})
+
+test('an opening list with workspaces not checked is asked for once more by itself, and the second answer is shown', async () => {
+  const calls: Call[] = []
+  const first = { mine: [], waiting: [], nextCheckAt: 0, unchecked: 113 }
+  panel = await mount(panelModule, { host: host({ 'auth.status': signedIn, 'prs.list': (n: number) => (n === 1 ? first : list) }, calls) })
+  await panel.settled()
+  assert.equal(sent(calls, 'prs.list').length, 2)
+  assert.ok(panel.find({ text: /#214 Rate-limit public share links/ }))
+  assert.equal(panel.find({ text: /not checked in time/ }), null)
+})
+
+test('"No pull requests" is not said while some workspaces were not checked', async () => {
+  const partial = { mine: [], waiting: [], nextCheckAt: 0, unchecked: 113 }
+  panel = await mount(panelModule, { host: host({ 'auth.status': signedIn, 'prs.list': partial }, []) })
+  await panel.settled()
+  assert.equal(panel.find({ type: 'EmptyState' }), null, JSON.stringify(panel.summary()))
+  assert.ok(panel.find({ text: /113 workspaces were not checked in time/ }))
 })
 
 test('Check now asks the sign-in again too, so a gh sign-in made after the panel opened shows', async () => {

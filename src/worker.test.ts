@@ -1,5 +1,6 @@
 // The hook order (docs/architecture.md, "Hooks and the event: one handler each, in a fixed order")
 // and the worker's start order, with stub parts and a fake `orca`. Runs under plain `node --test`.
+import './core/temp.fixture.ts' // first: review-run folders and temp files go to a folder of the test's own, never this computer's
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'

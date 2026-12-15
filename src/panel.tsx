@@ -79,7 +79,12 @@ const clearToken = () => set(token, { value: '', for: '' })
 export function setup(ctx: PanelContext) {
   clearToken()
   ctx.subscriptions.push(plugin.on('prs.changed', () => void loadPrs()))
-  void reload(false) // opening the panel is a load, not a person asking again
+  // Opening the panel is a load, not a person asking again. A first list with workspaces not checked in time (a cold
+  // start with many workspaces) is asked for once more by itself; the first answer stays on screen meanwhile.
+  void reload(false).then(() => {
+    const p = read(prs)
+    if (p.state === 'ok' && p.value.unchecked) return loadPrs()
+  })
   return clearToken
 }
 
@@ -333,7 +338,7 @@ function Pulls({ anySignedIn }: { anySignedIn: boolean }) {
   return (
     <Stack gap="md">
       {mine.length + waiting.length === 0 ? (
-        waitingIncomplete ? null : anySignedIn ? (
+        waitingIncomplete || unchecked ? null : anySignedIn ? ( // "none" is not known while some were not checked
           <EmptyState icon="branch" title="No pull requests" description="None of your open workspaces has a pull request, and none is waiting for your review. Tandem looks only in the repository your origin remote points at, so a pull request from your fork to another project is not found." />
         ) : (
           <EmptyState icon="branch" title="Sign in to see pull requests" description="Connect a git host above, or sign in to gh or glab." />
