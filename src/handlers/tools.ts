@@ -57,12 +57,12 @@ export function createTools(deps: Deps, adapterFor: (repo: Repo) => Promise<Host
     if (isReview && !guard.REVIEW_TOOLS.includes(`mcp__tandem__${name}`)) throw refused(`a review terminal never uses ${name}`)
     if (isReview && !(t && guard.isRunning(t.runId))) throw refused('this review has ended')
     if (name === 'tandem_submit_review') return text(await reviewsOf(deps, adapterFor).submit(ticket.terminalId, i))
-    const ref = refFromUrl(i.url, await gitlabHosts())
+    const ref = name === 'tandem_get_pull_request' && i.run !== undefined ? reviewsOf(deps, adapterFor).refOf(ticket.terminalId, i.run) : refFromUrl(i.url, await gitlabHosts())
     if (t && t.pr !== runKey(ref)) throw refused('this review is of another pull request')
     switch (name) {
       case 'tandem_get_pull_request': {
-        // What a person allowed is not an agent's to read; an earlier summary is among the comments already.
-        const { agentsMayApprove: _, allowanceUntil: __, summary: ___, review: ____, ...read } = await pulls.get({ ref })
+        // What a person allowed is not an agent's to read.
+        const { agentsMayApprove: _, allowanceUntil: __, review: ___, ...read } = await pulls.get({ ref })
         return text(DATA + JSON.stringify(read))
       }
       case 'tandem_get_diff':

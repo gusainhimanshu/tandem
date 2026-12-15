@@ -216,10 +216,29 @@ test("rate limits: retry-after, else the primary limit's reset, else 60 s; a pla
     [403, { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': reset, date }, '{"message":"API rate limit exceeded"}', 90],
     [429, { 'x-ratelimit-remaining': '4000', 'x-ratelimit-reset': reset, date }, '{}', 60],
     [403, { 'x-ratelimit-remaining': '4000', 'x-ratelimit-reset': reset, date }, '{"message":"You have exceeded a secondary rate limit"}', 60],
+    [403, { 'x-ratelimit-reset': reset, date }, '{}', 90], // the reset alone
+    [403, {}, '{"message":"rate limit"}', 60],
+    [403, {}, '{}', undefined],
     [403, { 'x-ratelimit-remaining': '4000', 'x-ratelimit-reset': reset, date }, '{"message":"Resource not accessible"}', undefined],
     [500, {}, '{"message":"rate limit"}', undefined]
   ]
   for (const [status, headers, body, wait] of cases) {
     await assert.rejects(github(async () => ({ status, headers, body })).me(), (e: any) => (assert.equal(e.retryAfter, wait, body), true))
   }
+})
+
+test('threads: a comment with a summary marker says when anyone but its author edited it, or that cannot be told', async () => {
+  const body = '[//]: # (tandem:v1 summary head=x)'
+  const comments = [1, 2, 3, 4, 5, 6].map((id) => ({ id, node_id: `n${id}`, user: { login: 'me' }, body: id === 6 ? 'plain' : body }))
+  const edits = (totalCount: number, ...editors: (string | null)[]) => ({ totalCount, nodes: editors.map((login) => ({ editor: login && { login } })) })
+  const nodes = [edits(0), edits(2, 'me', 'me'), edits(2, 'me', 'teammate'), edits(1, null), edits(101, 'me')].map((userContentEdits, i) => ({ databaseId: i + 1, author: { login: 'me' }, userContentEdits }))
+  const { transport, sent } = fake((r) => {
+    if (r.path.includes('/issues/7/comments')) return comments
+    if (r.path.includes('/reviews')) return []
+    if ((r.body as any)?.variables?.ids) return { data: { nodes } }
+    return { data: { repository: { pullRequest: { baseRefOid: B, comments: { totalCount: 6 }, reviewThreads: { pageInfo: {}, nodes: [] } } } } }
+  })
+  const { threads } = await github(transport).threads(ref)
+  assert.deepEqual(threads.map((t) => t.comments[0]!.editedByOther), [undefined, undefined, true, true, true, undefined])
+  assert.deepEqual((sent.at(-1)!.body as any).variables.ids, ['n1', 'n2', 'n3', 'n4', 'n5'])
 })

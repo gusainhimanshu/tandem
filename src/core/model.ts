@@ -38,7 +38,8 @@ export type Anchor = {
   startSha?: string
 }
 export type Actor = { kind: 'person'; login: string } | { kind: 'agent'; name: string; login: string }
-export type Comment = { id: string; login: string; agent?: string; body: string; createdAt: string; url: string }
+// editedByOther: on a comment with a summary marker, someone but its author edited it, or that cannot be ruled out.
+export type Comment = { id: string; login: string; agent?: string; body: string; createdAt: string; url: string; editedByOther?: boolean }
 export type Thread = { id: string; anchor?: Anchor; outdated: boolean; resolved: boolean; comments: Comment[] }
 export type Bullet = {
   topic: 'product' | 'recent' | 'change' | 'risk' | 'check' | 'size'

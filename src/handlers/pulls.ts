@@ -180,11 +180,14 @@ export function createPulls(
         switchOn(deps, ref)
       ])
       const until = await allowanceUntil(deps, ref, pr.head.sha)
-      const reviews = reviewsOf(deps, adapterFor)
-      const [summary, review] = await Promise.all([reviews.summary(ref, threads, me), reviews.state(ref, pr.head.sha)])
+      const { summary, commentId, review } = await reviewsOf(deps, adapterFor).view(ref, pr.head.sha, threads, more, me)
       for (const thread of threads) {
+        // The trusted summary is given as `summary`, never again as a comment. Another comment with a summary marker stays,
+        // as an agent's: nothing vouches for it, and it is not the person's own words either.
+        if (!thread.anchor) thread.comments = thread.comments.filter((c) => commentId === undefined || c.id !== commentId)
         thread.comments = thread.comments.map(({ agent: _, ...c }) => {
-          const { agent } = readMarker(c.body) // only Tandem's exact last-line marker; no marker = not known to be an agent
+          const marker = readMarker(c.body) // only Tandem's exact last-line marker; no marker = not known to be an agent
+          const agent = marker.agent ?? marker.summary?.agent
           return agent ? { ...c, agent } : c
         })
       }
@@ -192,7 +195,7 @@ export function createPulls(
         pr,
         files: files.map(({ patch: _, ...f }) => f), // diffs come one file at a time (pr.file): answers stay under 1 MiB
         complete,
-        threads,
+        threads: threads.filter((t) => t.comments.length > 0),
         moreComments: more,
         me,
         ...(summary === undefined ? {} : { summary }),

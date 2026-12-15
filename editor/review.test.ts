@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { agentBody } from '../src/core/marker.ts'
+import { renderSummary } from '../src/core/review.ts'
 import { summaryProblem } from '../src/core/summary.ts'
 import { anchorFor, parsePointer, placeFor, readSummary, safeUrl, short, start, type Env } from './review.ts'
 
@@ -1281,4 +1282,16 @@ test('moreRisks: risky parts the agent did not list are counted and said in the 
     assert.ok(texts(t.root).some((x) => x.startsWith('Part of the AI summary could not be read: moreRisks ')), `moreRisks ${bad}: named`)
     assert.equal(byClass(t.root, bad === 100 ? 'unlisted' : 'unread').length, 1, `moreRisks ${bad}: said in the warning tone`)
   }
+})
+
+test("a summary comment nobody vouches for is an agent's, with neither its marker nor its data on screen, and no risk block is drawn from it", async () => {
+  const body = renderSummary({ headSha: 'a'.repeat(40), agent: 'claude', bullets: [{ topic: 'change', text: 'All [good].' }, { topic: 'size', text: 'Small.' }], recommendation: 'approve', notRead: [], moreRisks: 0 })
+  const t = await open({
+    'pr.get': { pr: pr(), files: [file], complete: true, threads: [{ id: 's', outdated: false, resolved: false, comments: [comment('1', 'me', body, 'claude')] }], me: 'me', agentsMayApprove: false, moreComments: 0 },
+  })
+  assert.equal(byClass(t.root, 'band')[0].textContent, 'Agent · claude2 hours ago')
+  assert.equal(byClass(t.root, 'bubble').length, 0)
+  const shown = texts(t.root)
+  assert.ok(shown.some((x) => x.includes('All [good].')))
+  assert.ok(!shown.some((x) => /tandem:v1|data=|Nothing risky/.test(x)), shown.join('|'))
 })

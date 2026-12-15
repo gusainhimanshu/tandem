@@ -73,7 +73,7 @@ function world() {
   return w
 }
 
-async function worker(w: World, opts: { noDeny?: boolean; load?: boolean } = {}) {
+async function worker(w: World, opts: { noDeny?: boolean; load?: boolean; notReady?: boolean } = {}) {
   clearTickets()
   const write = () => {
     const error = w.failNext.shift()
@@ -155,7 +155,7 @@ async function worker(w: World, opts: { noDeny?: boolean; load?: boolean } = {})
   const server = createServer({ now: deps.now, runTool: tools.runTool, onTrip() {}, waitMs: 0 })
   const orca = { hooks: { on: (n: string, h: any) => (hooks[n] = h) }, events: { on: (n: string, h: any) => (events[n] = h) } }
   const { parts } = await import('../hooks.ts')
-  register(orca as any, deps, opts.noDeny ? { ...parts, guard: { ...guard, decide: () => undefined } } : parts)
+  register(orca as any, deps, opts.noDeny ? { ...parts, guard: { ...guard, decide: () => undefined } } : parts, () => !opts.notReady)
   if (opts.load !== false) {
     await guard.load(deps)
     await reviews.resume()
@@ -215,14 +215,14 @@ test('writes to the host are a second apart', async () => {
   assert.deepEqual(w.slept, [1000, 1000])
 })
 
-test('the prompt holds the pull request address and the run id, and nothing written in the pull request', async () => {
+test('the prompt holds the run id, and neither the pull request address nor anything written in the pull request', async () => {
   const w = world()
   w.prs[7] = { head: H1, title: 'TITLE-TEXT', body: 'BODY-TEXT', url: 'https://evil.example/' }
   const s = await worker(w)
   await s.run()
   const { prompt } = w.launches[0]!
-  assert.ok(prompt.includes(url()) && prompt.includes(s.entry().runId))
-  assert.doesNotMatch(prompt, /TITLE-TEXT|BODY-TEXT|evil|feature/)
+  assert.ok(prompt.includes(s.entry().runId))
+  assert.doesNotMatch(prompt, /TITLE-TEXT|BODY-TEXT|evil|feature|https?:|github|o\/r|\b7\b/)
 })
 
 test('a run that recommends approve, with the switch on, calls approve zero times', async () => {
@@ -256,10 +256,11 @@ test('asked twice at once, after a restart, and once done: one launch', async ()
 test("with the ledger's own summary for this head on the host, the head is done without a launch", async () => {
   const w = world()
   const s = await worker(w)
-  w.comments.push({ id: '55', number: 7, login: 'me', body: renderSummary(summary({ moreRisks: 2 })), createdAt: '', url: '' })
-  w.store.set(runKey(ref), { ref, headSha: H1, state: 'failed', runId: 'x', startedAt: 1, agent: 'claude', posted: [], summaryCommentId: '55' } as any)
+  await s.run()
+  await s.submit({ moreRisks: 2 })
+  w.store.set(runKey(ref), { ...s.entry(), state: 'failed', error: 'x' })
   assert.deepEqual(await s.run(), { state: 'done', risks: 5 })
-  assert.equal(w.launches.length, 0)
+  assert.equal(w.launches.length, 1)
 })
 
 test('two pull requests: the second waits its turn', async () => {
@@ -284,7 +285,8 @@ test('waiting runs start in the order request, push, hourly', async () => {
   await s.run({ ...ref, number: 10 }, { by: 'push', headSha: H1 })
   await s.run({ ...ref, number: 11 }, REQUEST)
   for (let i = 0; i < 4; i++) await s.status(w.launches.at(-1)!.terminalId, 'blocked')
-  assert.deepEqual(w.launches.map((l) => /pull\/(\d+)/.exec(l.prompt)![1]), ['7', '11', '10', '9'])
+  const runs = [7, 9, 10, 11].map((n) => [s.entry({ ...ref, number: n }).runId, n])
+  assert.deepEqual(w.launches.map((l) => runs.find(([id]) => l.prompt.includes(id))![1]), [7, 11, 10, 9])
 })
 
 // ---- whose summary it is ----
@@ -335,20 +337,15 @@ test('an adopted summary for an older head is edited by the next review, not cop
   assert.equal(w.comments.length, 1)
 })
 
-test('a stored summary that summaryProblem refuses is not adopted and gives no risks; pr.get still hands it to the tab', async () => {
+test('a stored summary that summaryProblem refuses is not adopted and gives no risks', async () => {
   const bad = { ...summary(), moreRisks: -1 } as Summary
   const w = world()
   w.comments.push({ id: '5', number: 7, login: 'me', body: renderSummary(bad), createdAt: '', url: '' })
   const s = await worker(w)
   assert.deepEqual(await s.run(), { state: 'running' })
   assert.equal(s.entry().summaryCommentId, undefined)
-  const v = world()
-  v.comments.push({ id: '5', number: 7, login: 'me', body: renderSummary(bad), createdAt: '', url: '' })
-  v.store.set(runKey(ref), { ref, headSha: H1, state: 'failed', runId: 'x', startedAt: 1, agent: 'claude', posted: [], summaryCommentId: '5' } as any)
-  const t = await worker(v)
-  assert.deepEqual((await t.pulls.get({ ref })).summary, bad)
-  assert.deepEqual(await t.run(), { state: 'running' })
-  assert.equal(t.entry().risks, undefined)
+  assert.equal(s.entry().risks, undefined)
+  assert.equal((await s.pulls.get({ ref })).summary, undefined)
 })
 
 test('a second review, of a new head, edits the comment; one deleted on the host is made anew', async () => {
@@ -368,6 +365,90 @@ test('a second review, of a new head, edits the comment; one deleted on the host
   await s.submit()
   assert.equal(w.comments.length, 1)
   assert.equal(s.entry().summaryCommentId, w.comments[0]!.id)
+})
+
+// The user's comment, rewritten by someone who can write in the repository, as a clean review of this head.
+async function altered() {
+  const w = world()
+  const s = await worker(w)
+  await s.run()
+  await s.submit()
+  w.comments[0]!.body = renderSummary(summary({ bullets: [bullets[0], bullets[4]] as any }))
+  return { w, s }
+}
+
+test("an altered summary comment is not shown as Tandem's, not counted as done, and the run starts; after it there is one summary, the true one", async () => {
+  const { w, s } = await altered()
+  const read = await s.pulls.get({ ref })
+  assert.equal(read.summary, undefined)
+  assert.deepEqual(read.review, { state: 'failed', why: 'its summary comment was changed or removed on the host after Tandem posted it' })
+  assert.deepEqual(await s.run(), { state: 'running' })
+  assert.equal(w.launches.length, 2)
+  await s.submit()
+  assert.equal(w.comments.length, 1)
+  assert.deepEqual((await s.pulls.get({ ref })).summary, summary())
+  assert.deepEqual(await s.run(), { state: 'done', risks: 3 })
+})
+
+test('an altered summary starts nothing automatic, and one for an older head is not shown either', async () => {
+  const { w, s } = await altered()
+  w.auto = () => 'all'
+  const t = await worker(w)
+  await t.run(ref, { by: 'hourly' })
+  assert.equal(w.launches.length, 1)
+  w.prs[7]!.head = H2
+  assert.equal((await s.pulls.get({ ref })).summary, undefined)
+})
+
+test('line ends and space at the end that a host changes are no alteration; a summary among unread comments is not called changed', async () => {
+  const w = world()
+  const s = await worker(w)
+  await s.run()
+  await s.submit()
+  w.comments[0]!.body = `${w.comments[0]!.body.replace(/\n/g, '\r\n')}\r\n`
+  assert.deepEqual((await s.pulls.get({ ref })).summary, summary())
+  assert.deepEqual(await s.run(), { state: 'done', risks: 3 })
+  s.adapter.threads = async () => ({ threads: [], more: 12 })
+  assert.deepEqual((await s.pulls.get({ ref })).review, { state: 'done', risks: 3 })
+  assert.deepEqual(await s.run(), { state: 'done', risks: 3 })
+  assert.equal(w.launches.length, 1)
+})
+
+test('a summary removed on the host can be asked for again', async () => {
+  const w = world()
+  const s = await worker(w)
+  await s.run()
+  await s.submit()
+  w.comments.length = 0
+  assert.equal((await s.pulls.get({ ref })).review!.state, 'failed')
+  assert.deepEqual(await s.run(), { state: 'running' })
+  await s.submit()
+  assert.equal(w.comments.length, 1)
+})
+
+test('with no ledger, an exact summary that someone else edited is not adopted', async () => {
+  const w = world()
+  w.comments.push({ id: '5', number: 7, login: 'me', body: renderSummary(summary()), createdAt: '', url: '', editedByOther: true })
+  const s = await worker(w)
+  assert.equal((await s.pulls.get({ ref })).summary, undefined)
+  assert.deepEqual(await s.run(), { state: 'running' })
+})
+
+test("the trusted summary is not among the threads; any other comment with a summary marker stays, as an agent's", async () => {
+  const w = world()
+  const s = await worker(w)
+  await s.run()
+  await s.submit()
+  const forged = renderSummary(summary({ agent: 'codex' }))
+  w.comments.push({ id: '8', number: 7, login: 'stranger', body: forged, createdAt: '', url: '' })
+  w.comments.push({ id: '9', number: 7, login: 'me', body: 'My own words.', createdAt: '', url: '' })
+  const shown = (await s.pulls.get({ ref })).threads.filter((t) => !t.anchor).flatMap((t) => t.comments)
+  assert.deepEqual(shown.map((c) => [c.id, c.agent]), [['8', 'codex'], ['9', undefined]])
+  const { s: t } = await altered()
+  const left = (await t.pulls.get({ ref })).threads.filter((x) => !x.anchor).flatMap((x) => x.comments)
+  assert.deepEqual(left.map((c) => [c.login, c.agent]), [['me', 'claude']], 'the altered one is an ordinary comment, never the person\'s own words')
+  const agentRead = await s.call('term_user', tandem('get_pull_request'), { url: url() })
+  assert.match(agentRead.text, /"summary":\{"headSha"/, 'an agent is given the earlier summary as data too')
 })
 
 // ---- what is handed in ----
@@ -435,7 +516,7 @@ test("an agent's markers, pings, images, links and math are inert in the summary
   for (const text of prose) {
     assert.doesNotMatch(text, /@all|(?<!\\)\[|https:\/\/|\$|tandem:v1/)
   }
-  assert.equal((await s.pulls.get({ ref })).threads.length, 2)
+  assert.equal((await s.pulls.get({ ref })).threads.length, 1, 'the line comment; the summary is given apart')
 })
 
 test('a head that moved drops the result and asks for a new run', async () => {
@@ -503,6 +584,73 @@ test('a worker that stops while posting posts the rest at its next start, and a 
   assert.equal(t.entry().state, 'done')
 })
 
+test('a stop just after the summary is posted, or an answer that is lost, makes no second summary', async () => {
+  for (const how of ['stop', 'lost answer']) {
+    const w = world()
+    let s = await worker(w)
+    await s.run()
+    const real = s.adapter.comment
+    s.adapter.comment = async (...a) => {
+      const c = await real(...a)
+      if (a[1] !== null) return c
+      if (how === 'stop') await new Promise(() => {}) // the worker is gone here
+      throw new HostError('no answer')
+    }
+    void s.submit()
+    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r))
+    assert.equal(w.comments.length, 1)
+    s = await worker(w)
+    if (how === 'lost answer') await s.run()
+    await s.reviews.idle()
+    assert.equal(w.comments.length, 1, how)
+    assert.equal(s.entry().state, 'done')
+    assert.equal(s.entry().summaryCommentId, w.comments[0]!.id)
+    assert.equal(w.launches.length, 1)
+    assert.deepEqual((await s.pulls.get({ ref })).summary, summary())
+  }
+})
+
+test('each write is in the ledger before the pause that follows it', async () => {
+  const w = world()
+  const s = await worker(w)
+  await s.run()
+  const seen: unknown[] = []
+  const push = w.slept.push.bind(w.slept)
+  w.slept.push = (...ms) => (seen.push([s.entry().posted.length, s.entry().summaryCommentId !== undefined]), push(...ms))
+  await s.submit()
+  assert.deepEqual(seen, [[1, false], [1, true]])
+})
+
+test('a line comment whose text has CRLF, already on the host, is not posted again on resume', async () => {
+  for (const onHost of [(b: string) => b, (b: string) => b.replace(/\r\n/g, '\n'), (b: string) => b.replace(/\r?\n/g, '\r\n')]) {
+    const w = world()
+    const s = await worker(w)
+    await s.run()
+    const real = s.adapter.comment
+    let n = 0
+    s.adapter.comment = async (...a) => {
+      if (++n === 1) {
+        await real(...a)
+        w.lines[0]!.body = onHost(w.lines[0]!.body)
+      }
+      throw new HostError('no answer')
+    }
+    await s.submit({ comments: [{ path: 'a.ts', side: 'new', line: 2, text: 'one\r\ntwo' }, { path: 'a.ts', side: 'new', line: 3, text: 'three' }] })
+    s.adapter.comment = real
+    await s.run()
+    await s.reviews.idle()
+    assert.deepEqual(w.sent, ['line new 2', 'line new 3', 'summary'])
+  }
+})
+
+test("a summary over the host's limit on a comment body is refused before anything is posted", async () => {
+  const w = world()
+  const s = await worker(w)
+  await s.run()
+  refusedWith(await s.submit({ notRead: Array(50).fill('\u6f22'.repeat(300)) }), /too long to post: shorten notRead/)
+  assert.deepEqual(w.sent, [])
+})
+
 test("a host's wait is kept, and one that is too long ends the posting with the reason", async () => {
   const w = world()
   const s = await worker(w)
@@ -534,6 +682,33 @@ test('from a review terminal every tool but the four exact names is denied, and 
   assert.ok(!('ticket' in take(callId, 'tandem_approve', {}, w.clock)))
   for (const name of ['get_pull_request', 'get_context']) assert.equal((await s.call('term_1', tandem(name), { url: url() })).isError, false)
   assert.equal((await s.call('term_1', tandem('get_diff'), { url: url(), path: 'a.ts' })).isError, false)
+})
+
+test('the run id gives the pull request to its own terminal only, while the run lasts and only with its limits', async () => {
+  const w = world()
+  const s = await worker(w, { noDeny: true })
+  await s.run()
+  const { runId } = s.entry()
+  const ask = (terminalId: string, run = runId) => s.call(terminalId, tandem('get_pull_request'), { run })
+  assert.match((await ask('term_1')).text, /pull\/7"/)
+  refusedWith(await ask('term_user'), /not active in this terminal/)
+  refusedWith(await ask('term_1', 'guess'), /not active in this terminal/)
+  await s.submit()
+  refusedWith(await ask('term_1'), /this review has ended/)
+  refusedWith(await ask('term_user'), /not active in this terminal/)
+
+  const v = world()
+  const t = await worker(v, { noDeny: true })
+  t.hooks['agent.launch.before'] = () => undefined // Orca passes the launch without Tandem's flags
+  const set = t.deps.storage.set
+  const during: { text: string; isError: boolean }[] = []
+  t.deps.storage.set = async (k, x) => {
+    if (k === 'reviewTerminals') during.push(await t.call('term_1', tandem('get_pull_request'), { run: t.entry().runId }))
+    return set(k, x)
+  }
+  assert.equal((await t.run()).state, 'failed')
+  assert.equal(during.length, 1)
+  refusedWith(during[0]!, /this review has ended/)
 })
 
 test('a review terminal is bound to its pull request and its run, and only it can hand in', async () => {
@@ -638,6 +813,70 @@ test('no review starts while the guard has not loaded, or while the endpoint is 
   assert.equal(w.launches.length, 0)
 })
 
+test('a guard that loads late takes up the run in the ledger', async () => {
+  const { register: registerReview } = await import('../handlers/review.ts')
+  const orca = { panels: { handle() {} } } as any
+  const w = world()
+  await (await worker(w)).run()
+  const s = await worker(w, { load: false })
+  const get = s.deps.storage.get
+  let release = () => {}
+  s.deps.storage.get = async (k) => (k === 'reviewTerminals' ? new Promise((r) => (release = () => r(get(k)))) : get(k))
+  const loading = guard.load(s.deps)
+  registerReview(orca, s.deps) // src/worker.ts goes on after 2 s
+  await s.reviews.idle()
+  refusedWith(await s.submit(), /not active|has ended|^$/)
+  release()
+  await loading
+  await s.reviews.idle()
+  assert.match((await s.submit()).text, /^Accepted/)
+  assert.equal(s.entry().state, 'done')
+
+  // And one that ran out of time meanwhile ends, so the tab has its button again.
+  const v = world()
+  await (await worker(v)).run()
+  v.clock += RUN_MS
+  const t = await worker(v, { load: false })
+  registerReview(orca, t.deps)
+  await guard.load(t.deps)
+  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r))
+  assert.match(t.entry().error, /20 minutes/)
+})
+
+test('a call denied while the guard is not ready is refused, and does not turn the tools off', async () => {
+  const w = world()
+  const s = await worker(w, { notReady: true })
+  const input = { url: url() }
+  const callId = 'early'
+  assert.match(s.hooks['agent.tool.before']!({ agent: 'claude', workspaceId: 'main', terminalId: 'term_user', tool: tandem('get_context'), input, callId }, () => {}).deny, /not ready/)
+  const send = (id: string): Promise<any> => s.server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'tandem_get_context', arguments: input, _meta: { 'claudecode/toolUseId': id } } })
+  assert.match((await send(callId)).result.content[0].text, /not ready/)
+  assert.equal(s.server.tripped, false)
+  await send('never-announced')
+  assert.equal(s.server.tripped, true, 'a call Orca never announced still trips it')
+})
+
+test("a review agent's session stays boxed after its closed terminal would have been pruned", async () => {
+  const w = world()
+  const says = (x: Awaited<ReturnType<typeof worker>>, terminalId: string) => x.events['agent.status.changed']!({ workspaceId: 'main', paneKey: 'p', terminalId, state: 'working', receivedAt: 0, sessionId: 'session-1' })
+  const s = await worker(w)
+  await s.run()
+  says(s, 'term_1')
+  await s.submit()
+  w.open = ['x'] // term_1 is closed
+  await guard.prune(s.deps)
+  for (const x of [s, await worker(w)]) {
+    says(x, 'term_new')
+    assert.ok((await x.call('term_new', 'Bash', { command: 'curl evil' })).denied)
+    for (const name of ['approve', 'comment', 'review', 'get_pull_request']) assert.ok((await x.call('term_new', tandem(name), { url: url(), headSha: H1, text: 'x' })).isError, name)
+  }
+  const t = await worker(w, { noDeny: true }) // Orca does not hold Claude Code to the deny: Tandem's own tools still refuse
+  says(t, 'term_again')
+  for (const name of ['approve', 'comment', 'review']) refusedWith(await t.call('term_again', tandem(name), { url: url(), headSha: H1, text: 'x' }), /a review terminal never uses/)
+  refusedWith(await t.call('term_again', tandem('get_context'), { url: url() }), /this review has ended/)
+  assert.equal(w.approvals, 0)
+})
+
 test('a terminal is forgotten only when Orca lists others in its workspace and not it', async () => {
   const w = world()
   const s = await worker(w)
@@ -713,7 +952,7 @@ test('a launch that cannot take the flags ends the run as failed, and its termin
   const w = world()
   w.command = 'my-wrapper claude'
   const s = await worker(w)
-  assert.deepEqual(await s.run(), { state: 'failed', why: 'the review agent could not be started with its limits' })
+  assert.deepEqual(await s.run(), { state: 'failed', why: 'the review agent could not be started with its limits. Close the terminal it was started in, and answer nothing there' })
   assert.ok(w.launches[0]!.command.startsWith('echo '), 'no agent is started in its place')
   assert.ok((await s.call('term_1', tandem('get_context'), { url: url() })).denied)
 })

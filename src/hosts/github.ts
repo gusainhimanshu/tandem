@@ -54,6 +54,8 @@ const VERDICTS_QUERY = `query($owner:String!,$name:String!,$number:Int!){
 const ISSUES_QUERY = `query($owner:String!,$name:String!,$number:Int!){
   repository(owner:$owner,name:$name){databaseId pullRequest(number:$number){
     closingIssuesReferences(first:10){nodes{title body url repository{databaseId}}}}}}`
+const EDITS_QUERY = `query($ids:[ID!]!){nodes(ids:$ids){...on IssueComment{databaseId author{login}
+  userContentEdits(first:100){totalCount nodes{editor{login}}}}}}`
 const MORE_COMMENTS_QUERY = `query($id:ID!,$cursor:String){node(id:$id){...on PullRequestReviewThread{
   comments(first:100,after:$cursor){pageInfo{hasNextPage endCursor}nodes{${COMMENT_FIELDS}}}}}}`
 
@@ -72,9 +74,9 @@ function waitFor({ status, headers, body }: Response): number | undefined {
   if (status !== 429 && status !== 403) return undefined
   const wait = Number(headers['retry-after'] ?? NaN)
   if (Number.isFinite(wait) && wait >= 0) return wait
-  const limited = status === 429 || headers['x-ratelimit-remaining'] === '0' || /rate limit/i.test(body)
-  if (!limited) return undefined
-  const reset = headers['x-ratelimit-remaining'] === '0' ? Number(headers['x-ratelimit-reset'] ?? NaN) : NaN
+  const left = headers['x-ratelimit-remaining'] // above 0: the primary limit is not what was hit, and its reset says nothing
+  const reset = left === undefined || left === '0' ? Number(headers['x-ratelimit-reset'] ?? NaN) : NaN
+  if (status !== 429 && left !== '0' && !Number.isFinite(reset) && !/rate limit/i.test(body)) return undefined
   const now = (Date.parse(headers['date'] ?? '') || Date.now()) / 1000
   return Number.isFinite(reset) ? Math.max(1, Math.ceil(reset - now)) : 60
 }
@@ -279,9 +281,19 @@ export const github: MakeAdapter = (transport: Transport): HostAdapter => {
       }
       const reviews = await some(`${path}/reviews?per_page=100`)
       const issues = await some(`${repoPath(ref)}/issues/${ref.number}/comments?per_page=100`)
+      // Who edited the comments that carry a summary marker: a summary is adopted only if nobody but its author did.
+      // One more call, and only when there is such a comment; what it does not clear counts as edited by someone else.
+      const marked = issues.items.filter((c) => str(c.body).includes('tandem:v1 summary'))
+      const ids = marked.map((c) => str(c.node_id)).filter(Boolean).slice(-100)
+      const clear = new Set<unknown>()
+      for (const n of ids.length > 0 ? ((await graphql(EDITS_QUERY, { ids })).nodes ?? []) : []) {
+        const edits = n?.userContentEdits
+        if (Array.isArray(edits?.nodes) && edits.totalCount === edits.nodes.length && edits.nodes.every((e: any) => e?.editor?.login && e.editor.login === n.author?.login)) clear.add(n.databaseId)
+      }
       // Pull-request-level comments and review bodies: one thread each, with no anchor.
       for (const c of issues.items) {
-        threads.push({ id: `issuecomment-${c.id}`, outdated: false, resolved: false, comments: [toComment(c, c.id)] })
+        const comment = { ...toComment(c, c.id), ...(marked.includes(c) && !clear.has(c.id) ? { editedByOther: true } : {}) }
+        threads.push({ id: `issuecomment-${c.id}`, outdated: false, resolved: false, comments: [comment] })
       }
       for (const r of reviews.items) {
         // Your own PENDING review is a draft, not something posted.

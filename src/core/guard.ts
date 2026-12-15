@@ -17,6 +17,7 @@ export const LIST_MAX = 50 // terminal.list answers at most this many, so a full
 let terminals = new Map<string, ReviewTerminal>()
 let running = new Set<string>() // run ids whose agent may still call the four tools
 let ready = false
+let onLoaded: (() => void) | undefined
 type Pending = ReviewTerminal & { agent: string; path: string; seen: Set<string>; flagged: Set<string | undefined> }
 let pending: Pending[] = []
 
@@ -40,8 +41,14 @@ export async function load(deps: Deps): Promise<void> {
   running = active
   pending = []
   ready = true
+  onLoaded?.()
 }
 export const loaded = (): boolean => ready
+// Runs `then` each time the list has been loaded, now if it is: src/worker.ts goes on without a load that takes over 2 s.
+export function whenLoaded(then: () => void): void {
+  onLoaded = then
+  if (ready) then()
+}
 
 // Which automatic runs may start (task 10): 'all' only when both the hook deny and the refusing permission mode
 // are proven live, 'no-forks' while they are not tried, 'none' if either failed. The button is not affected.
@@ -107,7 +114,9 @@ export async function launch(deps: Deps, run: ReviewTerminal & { agent: string; 
     // Another launch of this agent here in the same instant was taken for it: it is the person's, not a review.
     for (const id of p.seen) if (id !== terminalId) terminals.delete(id)
     terminals.set(terminalId, terminal)
-    return { terminalId, flagged: p.flagged.has(terminalId) || p.flagged.has(undefined) }
+    const flagged = p.flagged.has(terminalId) || p.flagged.has(undefined)
+    if (!flagged) end(run.runId) // at once: without its limits it must learn nothing, not even which pull request
+    return { terminalId, flagged }
   } finally {
     pending = pending.filter((x) => x !== p)
     await save(deps)
@@ -135,14 +144,16 @@ export function noteSession(event: StatusEvent & { sessionId?: string }, deps: D
 const save = (deps: Deps) => deps.storage.set(TERMINALS_KEY, Object.fromEntries(terminals) as Json)
 
 // Forgets terminals Orca confirms are closed: its answer for their workspace holds other terminals, is not a full
-// page, and does not hold them. A failed or an empty listing proves nothing, so the terminal stays guarded.
+// page, and does not hold them. A failed or an empty listing proves nothing, so the terminal stays guarded. One whose
+// session is known is kept even then: the session can be resumed in another terminal (noteSession).
+// shortcut: so the list grows by one small entry a review; give entries an age if it ever gets large.
 export async function prune(deps: Deps): Promise<void> {
   let changed = false
   for (const workspaceId of new Set([...terminals.values()].map((t) => t.workspaceId))) {
     const open = await deps.terminals(workspaceId).catch(() => [])
     if (open.length === 0 || open.length >= LIST_MAX) continue
     for (const [id, t] of terminals) {
-      if (t.workspaceId !== workspaceId || running.has(t.runId) || open.some((o) => o.id === id)) continue
+      if (t.workspaceId !== workspaceId || t.session !== undefined || running.has(t.runId) || open.some((o) => o.id === id)) continue
       terminals.delete(id)
       changed = true
     }
