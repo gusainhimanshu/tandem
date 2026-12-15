@@ -363,9 +363,10 @@ test('prs.list: each workspace ends in one state: listed + not checked + no pull
   // Every 10th takes longer than its limit but still finishes before the deadline; every 7th has no known remote.
   const slow = (i: number) => i % 10 === 0
   const noRemote = (i: number) => i % 7 === 0
-  const f = manyWorkspaces(200, { delayOf: (i) => (slow(i) ? 60 : 1), remote: (i) => (noRemote(i) ? null : `https://github.com/o/r${i}`) })
+  // Real timers: a fast workspace needs 2 ms of a 400 ms limit, so a loaded machine cannot push it past (it did at 40 ms).
+  const f = manyWorkspaces(200, { delayOf: (i) => (slow(i) ? 600 : 1), remote: (i) => (noRemote(i) ? null : `https://github.com/o/r${i}`) })
   const { deps } = fakeDeps(f.workspaces, { run: f.fakeRun })
-  const out = await createPulls(deps, f.adapterFor, undefined, { LOOKUPS: 8, EACH_MS: 40, ALL_MS: 5_000 }).list()
+  const out = await createPulls(deps, f.adapterFor, undefined, { LOOKUPS: 8, EACH_MS: 400, ALL_MS: 20_000 }).list()
   const ids = Array.from({ length: 200 }, (_, i) => i)
   const listed = out.mine.map((r) => r.ref.number - 1).sort((a, b) => a - b)
   assert.deepEqual(listed, ids.filter((i) => !slow(i) && !noRemote(i)))
