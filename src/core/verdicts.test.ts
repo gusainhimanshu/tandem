@@ -15,6 +15,7 @@ import { record } from '../mcp/tickets.ts'
 import { TOOL_LIST, TOOL_NAMES } from '../mcp/tools.ts'
 import type { Deps, Json, Workspace } from './deps.ts'
 import { readMarker } from './marker.ts'
+import { repoKey } from './policy.ts'
 import type { PullRequestRef } from './model.ts'
 
 const H1 = '1'.repeat(40)
@@ -294,4 +295,22 @@ test('switch on, a fork and an allowance: the allowance decides and is used up; 
   assert.equal(s.store.has('allowance:github.com/o/r#7'), false)
   refused(await s.agentApprove({ url: URL7, headSha: H1 }), /Only people approve here/)
   assert.equal(s.approved().length, 1)
+})
+
+test('tandem_get_pull_request never tells an agent about the switch or a live allowance', async () => {
+  const s = setup()
+  await s.verdicts.setAgentsMayApprove({ repo: { kind: 'github', host: 'github.com', path: 'o/r' }, value: true })
+  await s.verdicts.allowOnce({ ref, headSha: H1 })
+  const ticket = { agent: 'claude', terminalId: 't', workspaceId: 'w', callId: 'c', tool: '', input: null, canonical: '', at: 0 }
+  const adapter = { pullRequest: async () => ({ ref, head: { sha: H1 } }), files: async () => ({ files: [], complete: true }), threads: async () => ({ threads: [], more: 0 }), me: async () => 'me' } as unknown as HostAdapter
+  const text = (await createTools(s.deps, async () => adapter).runTool('tandem_get_pull_request', { url: URL7 }, ticket)).content[0]!.text
+  assert.doesNotMatch(text, /allowanceUntil|agentsMayApprove/)
+})
+
+test('repoKey lower-cases ASCII letters only: the Kelvin sign and other look-alikes never fold into a plain letter', () => {
+  const key = (path: string) => repoKey({ kind: 'github', host: 'github.com', path })
+  assert.equal(key('Owner/Tandem-Test'), key('owner/tandem-test'))
+  assert.notEqual(key('o/\u212A'), key('o/k')) // KELVIN SIGN lower-cases to k in JavaScript
+  assert.notEqual(key('o/\u0130'), key('o/i')) // LATIN CAPITAL I WITH DOT ABOVE
+  assert.equal(key('o/\u212A'), 'github.com/o/\u212A')
 })

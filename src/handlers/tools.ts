@@ -51,7 +51,7 @@ export function createTools(deps: Deps, adapterFor: (repo: Repo) => Promise<Host
     const ref = refFromUrl(i.url, await gitlabHosts())
     switch (name) {
       case 'tandem_get_pull_request': {
-        const { agentsMayApprove: _, ...read } = await pulls.get({ ref })
+        const { agentsMayApprove: _, allowanceUntil: __, ...read } = await pulls.get({ ref }) // what a person allowed is not an agent's to read
         return text(DATA + JSON.stringify(read))
       }
       case 'tandem_get_diff':

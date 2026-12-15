@@ -11,7 +11,8 @@ export const ALLOWANCE_MS = 60 * 60_000
 // case-insensitive, so the lower-cased path is its identity. GitLab must give the same for a project path
 // (paths are case-insensitive there too) and Bitbucket its lower-case workspace/repo_slug; an adapter whose
 // host is case-sensitive must not be keyed through here until it says so.
-export const repoKey = (repo: Repo) => `${repo.host}/${repo.path.toLowerCase()}`
+// ASCII letters only: toLowerCase would fold look-alikes such as the Kelvin sign (U+212A) into a plain k.
+export const repoKey = (repo: Repo) => `${repo.host}/${repo.path.replace(/[A-Z]/g, (c) => c.toLowerCase())}`
 export const switchKey = (repo: Repo) => `repo:${repoKey(repo)}`
 const allowanceKey = (ref: PullRequestRef) => `allowance:${repoKey(ref)}#${ref.number}`
 
