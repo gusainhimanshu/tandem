@@ -61,7 +61,7 @@ Putting a pull request's commits into its target branch on the host. In Tandem o
 _Avoid_: Land, ship, accept
 
 **Send-back**:
-A person's request for changes on their own pull request, posted as their comment and handed to the agent working on that branch. It is not a verdict.
+A person's request for changes on their own pull request, posted as their comment and kept for the agent working on that branch to read. It is not a verdict.
 _Avoid_: Change request (that is the verdict), feedback, rejection
 
 **Allowance**:
