@@ -335,6 +335,8 @@ export function agentParts(body: string): { kind: 'text' | 'code' | 'suggestion'
   return out
 }
 
+// The host is limiting requests: the worker waited once and says when to try again (Orca's code, not the words).
+const limited = (e: unknown) => (e as { code?: unknown } | null)?.code === 'rate_limited'
 const message = (e: unknown) => (e instanceof Error ? e.message : typeof e === 'object' && e && 'message' in e ? String((e as { message: unknown }).message) : String(e))
 
 function ago(iso: string, now: number) {
@@ -735,7 +737,7 @@ export async function start(env: Env): Promise<void> {
     if (runId !== run) return
     root.removeAttribute('aria-busy')
     const retry = h('button', { class: 'btn btn-secondary', type: 'button', onclick: () => void start(env) }, 'Try again')
-    show(h('div', { class: 'state', role: 'alert' }, h('h1', {}, 'Could not load the pull request'), h('p', {}, message(e)), retry), keptNow('the pull request did not load'))
+    show(h('div', { class: 'state', role: 'alert' }, h('h1', {}, limited(e) ? 'The host is limiting requests' : 'Could not load the pull request'), h('p', {}, message(e)), retry), keptNow('the pull request did not load'))
     return
   }
   if (runId !== run) return
@@ -783,7 +785,7 @@ async function refresh(env: Env, at: HTMLElement, button: HTMLButtonElement, any
     }
     tab.changed = tab.seen !== seen // still moving: the notice stays after the swap
   } catch (e) {
-    if (runId === run) tell(`Could not refresh: ${message(e)}`, true)
+    if (runId === run) tell(limited(e) ? `Not refreshed: ${message(e)} What is on screen stays.` : `Could not refresh: ${message(e)}`, true)
     done()
     return
   }

@@ -437,6 +437,11 @@ export function createReviews(deps: Deps, adapterFor: (repo: Repo) => Promise<Ho
       return active.ref
     },
 
+    // The head a running review is of, for its own tools; undefined once it is not the one running.
+    headOf(runId: string): string | undefined {
+      return active && active.runId === runId && guard.isRunning(runId) ? active.headSha : undefined
+    },
+
     // tandem_submit_review, from the terminal the ticket names. The answer is for the agent.
     async submit(terminalId: string | undefined, input: Record<string, unknown>): Promise<string> {
       const entry = active

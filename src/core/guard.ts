@@ -269,10 +269,21 @@ export const isRunning = (runId: string): boolean => running.has(runId)
 const save = (deps: Deps) => deps.storage.set(TERMINALS_KEY, Object.fromEntries(terminals) as Json)
 
 // Forgets terminals Orca confirms are closed: its answer for their workspace holds other terminals, is not a full
-// page, and does not hold them. A failed or an empty listing proves nothing, so the terminal stays guarded.
+// page, and does not hold them; or Orca's whole, non-empty list of workspaces no longer has their workspace. A failed,
+// cut-short or empty listing proves nothing, so the terminal stays guarded.
 export async function prune(deps: Deps): Promise<void> {
   let changed = false
+  const ids = await (deps.workspaceIds?.() ?? Promise.resolve(null)).catch(() => null)
+  const gone = (workspaceId: string) => ids !== null && ids.length > 0 && !ids.includes(workspaceId)
   for (const workspaceId of new Set([...terminals.values()].map((t) => t.workspaceId))) {
+    if (gone(workspaceId)) {
+      for (const [id, t] of terminals) {
+        if (t.workspaceId !== workspaceId || running.has(t.runId)) continue
+        terminals.delete(id)
+        changed = true
+      }
+      continue // its terminals are not asked about: Orca has no such workspace
+    }
     const open = await deps.terminals(workspaceId).catch(() => [])
     if (open.length === 0 || open.length >= LIST_MAX) continue
     for (const [id, t] of terminals) {

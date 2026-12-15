@@ -10,7 +10,8 @@ import { test } from 'node:test'
 import { createPulls } from '../handlers/pulls.ts'
 import { createTools } from '../handlers/tools.ts'
 import type { HostAdapter } from '../hosts/adapter.ts'
-import { HostError } from '../hosts/transport.ts'
+import { gitlab } from '../hosts/gitlab.ts'
+import { HostError, type Transport } from '../hosts/transport.ts'
 import { register } from '../hooks.ts'
 import { clearTickets, createServer, take, type Ticket } from '../mcp/server.ts'
 import { MAX_COMMENTS, TOOL_LIST, TOOL_NAMES } from '../mcp/tools.ts'
@@ -74,6 +75,7 @@ function world() {
     auto: undefined as undefined | typeof guard.autoAllowed,
     duringLaunch: undefined as undefined | ((terminalId: string) => void),
     failListing: false,
+    ids: 'whole' as 'whole' | 'truncated' | 'empty' | 'failed', // what Orca's workspace list answers
     cannotWrite: undefined as undefined | HostError, // the host refuses every write, as a GitLab below Tandem's oldest does
     who: { loggedIn: true, email: 'pelican.person@example.invalid' } as unknown // what the launch script stores
   }
@@ -138,6 +140,10 @@ async function worker(w: World, opts: { noDeny?: boolean; load?: boolean; notRea
     },
     settings: { get: async (k: string) => w.settings[k] },
     workspaces: async () => w.workspaces,
+    workspaceIds: async () => {
+      if (w.ids === 'failed') throw new Error('not now')
+      return w.ids === 'truncated' ? null : w.ids === 'empty' ? [] : w.workspaces.map((x) => x.id)
+    },
     run: async (_cmd: string, args: string[], o: { cwd: string }) => {
       const ws = w.workspaces.find((x) => x.path === o.cwd)!
       return { code: 0, stdout: args[0] === 'rev-parse' ? ws.head : (ws.remote ?? 'git@github.com:O/R.git'), stderr: '' }
@@ -760,6 +766,52 @@ test("an agent's markers, pings, images, links and math are inert in the summary
   assert.equal((await s.pulls.get({ ref })).threads.length, 1, 'the line comment; the summary is given apart')
 })
 
+test('a review agent reading 30 files on GitLab costs one list and the head before and after it: 5 host calls, not 90', async () => {
+  const w = world()
+  const s = await worker(w)
+  await s.run()
+  const term = w.launches.at(-1)!.terminalId
+  const paths = Array.from({ length: 30 }, (_, i) => `src/f${i}.ts`)
+  // GitLab's own files() over a fake GitLab: the diffs, the merge request, and GraphQL's line counts (not there: 404).
+  let requests = 0
+  let failOnce = true
+  const transport: Transport = async (r) => {
+    requests++
+    const path = r.path.split('?')[0]!
+    const json = (v: unknown) => ({ status: 200, headers: {}, body: JSON.stringify(v) })
+    if (path.endsWith('/diffs')) {
+      if (failOnce) return ((failOnce = false), { status: 500, headers: {}, body: '' })
+      return json(paths.map((p) => ({ old_path: p, new_path: p, diff: '@@ -1 +1,2 @@\n-a\n+b\n+c\n' })))
+    }
+    if (path.endsWith('/merge_requests/7')) return json({ diff_refs: { head_sha: H1 }, changes_count: '30' })
+    return { status: 404, headers: {}, body: '' }
+  }
+  const lab = gitlab(transport)
+  const adapter = s.adapter as unknown as Record<string, unknown>
+  const own = adapter.pullRequest as (r: PullRequestRef) => Promise<unknown>
+  let heads = 0
+  adapter.files = (r: PullRequestRef) => lab.files({ ...r, kind: 'gitlab', host: 'gitlab.com' })
+  adapter.pullRequest = (r: PullRequestRef) => ((heads++), own(r))
+  const read = (path: string) => s.call(term, tandem('get_diff'), { url: url(), path })
+  const failed = await read(paths[0]!)
+  assert.ok(failed.isError, 'the first list read fails')
+  requests = heads = 0
+  for (const path of paths) {
+    const got = await read(path)
+    assert.ok(!got.isError && got.text.includes('"rows"'), `${path}: ${got.text.slice(0, 200)}`)
+  }
+  assert.ok(requests + heads <= 5, `${requests} GitLab requests and ${heads} head reads for 30 files`)
+  assert.equal(heads, 2, 'the head before and after the one list: a failed read was not kept')
+  // Another run, even of the same pull request and head, reads its own list.
+  w.prs[7]!.head = H2
+  await s.submit()
+  const again = w.launches.at(-1)!.terminalId
+  assert.notEqual(again, term)
+  requests = heads = 0
+  await s.call(again, tandem('get_diff'), { url: url(), path: paths[0]! })
+  assert.ok(heads >= 2 && requests >= 1, 'the new run read the list again')
+})
+
 test('a head that moved drops the result and asks for a new run', async () => {
   const w = world()
   const s = await worker(w)
@@ -1132,6 +1184,32 @@ test('a terminal is forgotten only when Orca lists others in its workspace and n
   assert.equal(await kept(), true)
   w.open = ['x']
   assert.equal(await kept(), false)
+})
+
+test('terminals of workspaces Orca no longer has are forgotten, so the list does not grow run after run', async () => {
+  const w = world()
+  const s = await worker(w)
+  const stored = () => Object.keys((w.store.get('reviewTerminals') as object) ?? {}).length
+  w.failListing = true // as Orca answers terminal.list for a workspace that is gone: selector_not_found
+  for (let i = 0; i < 30; i++) {
+    w.workspaces = [{ id: `ws${i}`, kind: 'worktree', path: `/ws${i}`, branch: 'feature', hostId: 'local', head: OTHER }] as typeof w.workspaces
+    w.prs[7]!.head = i.toString(16).padStart(40, 'a')
+    await s.run()
+    await s.submit()
+  }
+  assert.ok(stored() <= 2, `${stored()} terminals kept after 30 runs in workspaces that are gone`)
+  // Nothing is forgotten on an answer that proves nothing: a cut-short, empty or failed list of workspaces.
+  const before = stored()
+  assert.ok(before >= 1, 'the last run\'s terminal, whose workspace is still there')
+  w.workspaces = [{ id: 'elsewhere', kind: 'worktree', path: '/elsewhere', branch: 'main', hostId: 'local', head: OTHER }] as typeof w.workspaces
+  for (const ids of ['truncated', 'empty', 'failed'] as const) {
+    w.ids = ids
+    await guard.prune(s.deps)
+    assert.equal(stored(), before, ids)
+  }
+  w.ids = 'whole'
+  await guard.prune(s.deps)
+  assert.equal(stored(), 0, 'a whole list without their workspace')
 })
 
 test('an agent that sends a denied call all the same is refused, and does not turn the tools off', async () => {

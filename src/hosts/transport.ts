@@ -11,7 +11,9 @@ export type Transport = (request: Request) => Promise<Response>
 export class HostError extends Error {
   readonly status: number
   readonly retryAfter?: number
-  code?: 'timeout' // a write that got no answer: Orca hands this code to the tab, which then never says "Not sent"
+  // Orca hands this code to the tab. timeout: a write that got no answer, never "Not sent". rate_limited: the host is
+  // limiting requests, which the tab says with when to try again.
+  code?: 'timeout' | 'rate_limited'
   constructor(message: string, status = 0, retryAfter?: number) {
     super(message)
     this.name = 'HostError'

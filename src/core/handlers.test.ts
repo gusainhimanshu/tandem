@@ -231,6 +231,34 @@ test("a comment the host never answers ends in the worker's own words, may have 
   assert.ok(COMMENT_MS < wait && wait <= 120_000, 'the worker answers before Orca gives up, and Orca allows that wait')
 })
 
+test('pr.get waits once as a host that limits requests says, then reads again; still limited, it says when to try again', async () => {
+  const { deps } = fakeDeps([])
+  const limited = (seconds: number) => new HostError('GitLab GET /x answered 429', 429, seconds)
+  let reads = 0
+  const flaky = (failures: number, seconds: number) => async () => fakeAdapter({ threads: async () => (reads++ < failures ? Promise.reject(limited(seconds)) : { threads: [], more: 0 }) })
+  // Limited once, for 0.05 s: waited, read again, the pull request is shown.
+  const t0 = Date.now()
+  const shown = await createPulls(deps, flaky(1, 0.05)).get({ ref })
+  assert.equal(shown.pr.head.sha, HEAD)
+  assert.ok(Date.now() - t0 >= 45, 'it waited as the host said')
+  assert.equal(reads, 2)
+  // Limited twice: one wait, one more read, then the host's limit is said, with when, and with Orca's code for it.
+  reads = 0
+  await assert.rejects(createPulls(deps, flaky(9, 0.05)).get({ ref }), (e: HostError) => e.code === 'rate_limited' && e.message === 'github.com is limiting requests. Try again in 1 second.')
+  assert.equal(reads, 2, 'tried once more, not again and again')
+  // A wait longer than pr.get may take is not waited: said at once.
+  reads = 0
+  await assert.rejects(createPulls(deps, flaky(9, 600), undefined, { LIMITED_MS: 10_000 }).get({ ref }), (e: HostError) => e.code === 'rate_limited' && /Try again in 600 seconds\./.test(e.message))
+  assert.equal(reads, 1)
+  // A limited file list is not "the files cannot be listed": the whole read waits and tries again.
+  let lists = 0
+  const files = await createPulls(deps, async () => fakeAdapter({ files: async () => (lists++ === 0 ? Promise.reject(limited(0.01)) : { files: [], complete: true }) })).get({ ref })
+  assert.equal(files.filesProblem, undefined)
+  assert.equal(lists, 2)
+  // Any other failure is not waited for.
+  await assert.rejects(createPulls(deps, async () => fakeAdapter({ threads: async () => Promise.reject(new HostError('gone', 404)) })).get({ ref }), /gone/)
+})
+
 test('review.open refuses, and writes nothing, when the repository tracks anything under .tandem', async (t) => {
   const dir = gitRepo()
   t.after(() => rmSync(dir, { recursive: true, force: true }))

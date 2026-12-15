@@ -67,6 +67,10 @@ export function makeDeps(orca: OrcaWorkerApi): Deps {
     run,
     fetch: (input, init) => fetch(input, init),
     workspaces: async () => (await call('workspace.list')).workspaces,
+    workspaceIds: async () => {
+      const { workspaces, truncated } = await call('workspace.list')
+      return truncated ? null : workspaces.map((w) => w.id)
+    },
     terminals: async (workspaceId) => (await call('terminal.list', { workspaceId })).terminals,
     launchAgent: (params) => call('agent.launch', params),
     openEditor: async (params) => {

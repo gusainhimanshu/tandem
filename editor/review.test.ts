@@ -1319,14 +1319,14 @@ test("a summary comment nobody vouches for is an agent's, with neither its marke
 const NEW = 'n'.repeat(40)
 // A worker whose answers can be held: `hold.get` / `hold.post` / `hold.verdict` make the next such call wait.
 function live(over: () => Record<string, unknown> = () => ({})) {
-  const state = { head: H, rows: rows as R[], fail: false, refuse: false }
+  const state = { head: H, rows: rows as R[], fail: false, refuse: false, failWith: undefined as Error | undefined }
   const hold: Record<string, boolean> = {}
   const held: (() => void)[] = []
   const wait = (name: string) => (hold[name] ? new Promise<void>((r) => held.push(r)) : Promise.resolve())
   const answers = {
     'pr.get': async () => {
       await wait('get')
-      if (state.fail) throw new Error('github.com answered 502.')
+      if (state.fail) throw state.failWith ?? new Error('github.com answered 502.')
       return get({ pr: pr({ head: { sha: state.head, branch: 'share-rate-limit' } }), ...over() })
     },
     'pr.file': () => ({ rows: state.rows }),
@@ -1440,6 +1440,24 @@ test('rule 3: Refresh waits while a comment or a verdict is being sent (tester I
   assert.equal(byTag(t.root, 'textarea').length, 0, 'the box became the posted comment')
   assert.ok(texts(t.root).includes('sent once'))
   assert.equal(t.calls.filter((c) => c.name === 'comment.post').length, 1)
+})
+
+test('a host limiting requests is said, with when to try again, and a Refresh keeps what is on screen', async () => {
+  const LIMITED = Object.assign(new Error('github.com is limiting requests. Try again in 40 seconds.'), { code: 'rate_limited' })
+  let t = await open({ 'pr.get': LIMITED })
+  assert.equal(byTag(t.root, 'h1')[0].textContent, 'The host is limiting requests')
+  assert.ok(texts(t.root).includes('github.com is limiting requests. Try again in 40 seconds.'))
+  assert.ok(button(t.root, 'Try again'))
+  const w = live()
+  t = await open(w.answers)
+  const before = [...t.root.childNodes]
+  w.state.fail = true
+  w.state.failWith = LIMITED
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.ok([...t.root.childNodes].every((n, i) => n === before[i]) && t.root.childNodes.length === before.length, 'the same nodes')
+  assert.match(header(t).textContent, /Not refreshed: github\.com is limiting requests\. Try again in 40 seconds\. What is on screen stays\./)
+  assert.ok(!header(t).textContent.includes('Could not'))
 })
 
 test('rule 3: a failed Refresh leaves the screen exactly as it was, with a way to try again', async () => {

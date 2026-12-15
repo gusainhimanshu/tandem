@@ -3,11 +3,12 @@
 // from the request.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { createActions, refused } from '../core/actions.ts'
+import { parsePatch } from '../core/diff.ts'
 import type { Deps, Json } from '../core/deps.ts'
 import * as guard from '../core/guard.ts'
 import type { AgentText } from '../core/marker.ts'
 import { isReviewTerminal } from '../core/policy.ts'
-import type { Anchor, PullRequestRef, Repo } from '../core/model.ts'
+import type { Anchor, ChangedFile, PullRequestRef, Repo } from '../core/model.ts'
 import { repoFromRemote } from '../core/repos.ts'
 import { runKey } from '../core/review.ts'
 import type { HostAdapter } from '../hosts/adapter.ts'
@@ -41,6 +42,26 @@ const COMMENT_FIELDS = ['url', 'path', 'line', 'side', 'headSha', 'text', 'code'
 export function createTools(deps: Deps, adapterFor: (repo: Repo) => Promise<HostAdapter>) {
   const pulls = createPulls(deps, adapterFor, undefined, { ...LIST_LIMITS, LISTS: 0 }) // the agent tools name no head: keep no lists
   const actions = createActions(adapterFor, deps)
+  // The changed files of the running review's own head, read once for that run: its agent reading 30 files costs one
+  // list (and the head before and after it), not a list per file. Only the run that is running is kept; nothing is kept
+  // across runs or heads, and a failed read is not kept.
+  let runList: { runId: string; head: string; files: Promise<ChangedFile[]> } | null = null
+  const filesOfRun = (runId: string, head: string, ref: PullRequestRef): Promise<ChangedFile[]> => {
+    if (runList?.runId === runId && runList.head === head) return runList.files
+    const files = (async () => {
+      const adapter = await adapterFor(ref)
+      const before = (await adapter.pullRequest(ref)).head.sha
+      const list = await adapter.files(ref)
+      const after = (await adapter.pullRequest(ref)).head.sha
+      if (before !== head || after !== head) throw refused('the pull request changed during this review, so its files are not shown')
+      return list.files
+    })()
+    const kept = (runList = { runId, head, files })
+    files.catch(() => {
+      if (runList === kept) runList = null
+    })
+    return files
+  }
   const fields = (input: Json): Record<string, unknown> => {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw refused('the input must be an object')
     return input as Record<string, unknown>
@@ -64,9 +85,14 @@ export function createTools(deps: Deps, adapterFor: (repo: Repo) => Promise<Host
         if (i.run !== undefined) read.pr = { ...read.pr, url: `https://${ref.host}/${ref.path}/${STYLE[ref.kind]}/${ref.number}` }
         return text(DATA + JSON.stringify(read))
       }
-      case 'tandem_get_diff':
+      case 'tandem_get_diff': {
         if (typeof i.path !== 'string' || i.path === '') throw refused('path is the file to read')
-        return text(DATA + JSON.stringify(await pulls.file({ ref, path: i.path })))
+        const head = t ? reviewsOf(deps, adapterFor).headOf(t.runId) : undefined
+        if (head === undefined) return text(DATA + JSON.stringify(await pulls.file({ ref, path: i.path })))
+        const file = (await filesOfRun(t!.runId, head, ref)).find((f) => f.path === i.path)
+        if (!file) throw refused('that file is not in this pull request')
+        return text(DATA + JSON.stringify(parsePatch(file)))
+      }
       case 'tandem_get_context':
         return text(DATA + JSON.stringify(await (await adapterFor(ref)).context(ref)))
       case 'tandem_review':
