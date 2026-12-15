@@ -64,6 +64,7 @@ Only checked on Windows. `gh` on PATH, secrets and hooks were not checked on mac
   - Orca adds its `--mcp-config` and `--plugin-dir` only to a command it knows as the agent's; this one got neither, so the script names the MCP server itself.
   - In a folder it has not seen, interactive Claude Code asks "Is this a project you created or one you trust?" and waits (reported as `waiting`). `claude -p` does not ask. It takes the prompt on standard input, makes the same hooked tool calls and exits at the end.
   - `claude -p --no-session-persistence` keeps no session: `--resume` with its id answers `No conversation found with session ID`.
+- **A `PATH` entry that is no full path means the folder a program is started in** (15 Dec 2026, Node 24 on Windows and Linux). With `.` or `node_modules/.bin` first in `PATH`, `execFile('git', …, { cwd: checkout })` ran a `git` planted in the checkout, on Windows also with `NoDefaultCurrentDirectoryInExePath` set, which stops only the search Windows adds itself. On Linux an empty entry (a `PATH` that starts or ends with `:`) does the same. The worker therefore keeps only full paths.
 - **What Claude Code tells an agent about its starting folder:** path, `Is a git repository`, branch, git user, changed files, last commits, and the project's memory. In an empty folder only the path and `Is a git repository: false` are left. In either, it also gives the email address of the Claude sign-in; `--system-prompt` does not remove it. `claude auth status --json` names it without an agent.
 
 ## 7. Timers and settings

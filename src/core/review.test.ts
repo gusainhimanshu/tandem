@@ -3,9 +3,9 @@
 // is posted; Orca is a fake that runs the launch hook and answers with a terminal.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, delimiter, dirname, join } from 'node:path'
+import { basename, delimiter, dirname, isAbsolute, join } from 'node:path'
 import { test } from 'node:test'
 import { createPulls } from '../handlers/pulls.ts'
 import { createTools } from '../handlers/tools.ts'
@@ -378,8 +378,9 @@ test("a result that holds the person's email, user name or folders ends the run,
     ['a key nobody knows', { extra: 'pelican.person' }, /name in your sign-in email/],
     ['split over two bullets', half('pelican.per', 'son'), /name in your sign-in email/],
     ['split by a line end', say('pelican.\nperson'), /name in your sign-in email/],
-    ['home', say(`In ${homedir()}`), /home or temporary folder/],
-    ['home, other slashes', say(`In ${homedir().replace(/[\\/]/g, '\\\\')}\\x`), /home or temporary folder/]
+    ['not the person\'s', say('Ask someone.else@example.invalid'), /an email address that the pull request does not show/],
+    ['home', say(`In ${homedir()}`), /the path of your (home folder|folder for temporary files)/],
+    ['home, other slashes', say(`In ${homedir().replace(/[\\/]/g, '\\\\')}\\x`), /the path of your home folder/]
   ]
   for (const [what, over, why] of cases) {
     const w = world()
@@ -387,28 +388,65 @@ test("a result that holds the person's email, user name or folders ends the run,
     await s.run()
     const answer = await s.submit(over)
     assert.match(answer.text, /cannot be posted/, what)
+    assert.match(s.entry().error, /To try again, press Run AI review again$/)
     assert.doesNotMatch(answer.text, /email|name|folder/i, 'the agent is not told what was found')
     assert.deepEqual([w.sent, s.entry().state, s.entry().result], [[], 'failed', undefined], what)
     assert.match(s.entry().error, why, what)
     assert.doesNotMatch(JSON.stringify(s.entry()), /pelican/i, 'nor is the value kept')
     assert.ok((await s.call('term_1', tandem('get_context'), { url: url() })).denied)
   }
-  assert.equal(privateIn({ a: `x ${'Made' + 'Upname'} y` }, { user: 'madeupname', paths: [] }, []), 'your user name on this computer')
 })
 
-test('what the page shows anyway, and names too common to look for, refuse nothing; the email always does', () => {
-  const me = { email: 'octo-person@example.invalid', user: 'octo', paths: ['/home/octo', '/tmp', '/root'] }
-  const known = ['octo-person/repo', 'someone', 'octo-person']
-  assert.equal(privateIn({ text: 'octo-person/repo is by octo-person, see /tmp/x' }, me, known), null)
-  assert.equal(privateIn({ text: 'octo is here' }, me, known), 'your user name on this computer')
-  assert.equal(privateIn({ text: 'octo-person@example.invalid' }, me, known), 'your sign-in email address')
-  assert.equal(privateIn({ text: '/home/octo/x' }, me, known), 'the path of your home or temporary folder')
-  for (const user of ['admin', 'test', 'dev', 'user', 'root']) assert.equal(privateIn({ text: `the ${user} role` }, { user, paths: [] }, []), null)
+const nothing = { names: [], texts: [] }
+
+test('an email address the pull request shows holds no review; any other does, with or without knowing the person\'s', () => {
+  const known = { email: 'pelican.person@example.invalid', user: 'zzzz', paths: [] }
+  const unknown = { user: 'zzzz', paths: [] } // signed in with a token: Claude Code names no address
+  const other = 'an email address that the pull request does not show'
+  const shown = { names: [], texts: ['Reported by Reporter@Example.invalid.', '+  mail: "ops@example.invalid"', 'assets/icon@2x.png'] }
+  for (const me of [known, unknown]) {
+    for (const text of ['Thanks reporter@example.invalid.', 'It mails OPS@example.invalid', 'mailto:ops@example.invalid', 'icon@2x.png is new']) assert.equal(privateIn({ text }, me, shown), null, text)
+    for (const text of ['ask x@example.invalid', 'x%40example.invalid', 'x\u200b@exam\u00adple.invalid', 'x\uff20example.invalid', 'ops@example.invalid and x@example.invalid']) assert.equal(privateIn({ text }, me, shown), other, text)
+    assert.equal(privateIn({ bullets: [{ topic: 'risk', text: 'pel@exam' }, { topic: 'risk', text: 'ple.invalid' }] }, me, shown), other, 'split over two bullets')
+    assert.equal(privateIn({ bullets: [{ text: 'ops@example.invalid' }, { text: 'next' }] }, me, shown), null, 'an address at the end of a field is not read into the next one')
+    // Code is full of @: decorators, package versions, a line that starts with one.
+    for (const c of [{ text: 'limit', suggestion: '@app.route("/x")' }, { text: 'x', code: 'import app\n@pytest.fixture\ndef f(): ...' }, { text: 'react@18.2.0 and @types/node' }]) assert.equal(privateIn({ comments: [c] }, me, shown), null, JSON.stringify(c))
+  }
+  assert.equal(privateIn({ text: 'pelican.person@example.invalid' }, known, nothing), 'your sign-in email address')
+  assert.equal(privateIn({ text: 'pelican.person@example.invalid' }, known, { names: [], texts: ['By Pelican.Person@example.invalid'] }), null, "the person's own, when the pull request shows it")
 })
 
-test('what it does not find is written down: encoded, spelled out or split by other text', () => {
+test('a user name and the name in the email are found as whole words only', () => {
+  const prose = 'This change will move the generic balance check across to billing and documents it in Markdown. It hangs no longer, alanine is spelled right.'
+  for (const user of ['ross', 'eric', 'chan', 'alan', 'hang', 'mark', 'bill', 'will', 'long', 'ann', 'admin', 'test', 'user']) {
+    assert.equal(privateIn({ text: prose }, { user, paths: [] }, nothing), null, user)
+    assert.equal(privateIn({ text: prose }, { email: `${user}@example.invalid`, user: 'zzzz', paths: [] }, nothing), null, user)
+  }
+  const kinds = [[{ user: 'ross', paths: [] }, 'your user name on this computer'], [{ email: 'ross@example.invalid', user: 'zzzz', paths: [] }, 'the name in your sign-in email address']] as const
+  for (const [me, kind] of kinds) {
+    for (const text of ['Ross wrote it', 'by ROSS', '(ross)', 'C:/x/ross/y', 'r\u200boss', 'a\nross\nb', 'ross_dir', '\uff52oss']) assert.equal(privateIn({ text }, { ...me, paths: [] }, nothing), kind, text)
+    assert.equal(privateIn({ bullets: [{ text: 'see ro' }, { text: 'ss there' }] }, { ...me, paths: [] }, nothing), kind, 'split over two bullets')
+    for (const text of ['across', 'rossini', 'ross2', '\u00e9ross']) assert.equal(privateIn({ text }, { ...me, paths: [] }, nothing), null, text)
+  }
+  assert.equal(privateIn({ text: 'octo-person/repo, by octo-person' }, { user: 'octo', email: 'octo-person@example.invalid', paths: [] }, { names: ['octo-person/repo', 'octo-person'], texts: [] }), null, 'what the page shows anyway')
+  assert.equal(privateIn({ text: 'octo is here' }, { user: 'octo', paths: [] }, { names: ['octo-person/repo'], texts: [] }), 'your user name on this computer')
+})
+
+test('each folder is named by its kind, and common ones are not looked for', () => {
+  const paths: [string, string][] = [['run', '/tmp/tandem-reviews-1/abc'], ['temp', '/tmp'], ['home', 'C:\\Users\\Octo']]
+  for (const [text, kind] of [['/tmp/tandem-reviews-1/abc/empty', 'run'], ['c:/users/octo/x', 'home'], ['C:\\\\Users\\\\octo', 'home'], ['/tmp/x', null]] as const) assert.equal(privateIn({ text }, { user: 'zzzz', paths }, nothing), kind, text)
+})
+
+test('what it does not find is written down: encoded, spelled out, spaced, look-alike letters', () => {
   const me = { email: 'pelican.person@example.invalid', user: 'pelican', paths: [] }
-  for (const text of [Buffer.from(me.email).toString('base64'), 'p e l i c a n', 'p-e-l-i-c-a-n', 'nacilep']) assert.equal(privateIn({ text }, me, []), null)
+  for (const text of [Buffer.from(me.email).toString('base64'), 'p e l i c a n', 'p-e-l-i-c-a-n', 'nacilep', 'pelic\u0430n', 'pelican\u0430 dot person at example dot invalid']) assert.equal(privateIn({ text }, me, nothing), null, text)
+})
+
+test('a long hostile text costs one pass', () => {
+  const started = Date.now()
+  const long = 'a'.repeat(1_000_000)
+  privateIn({ text: long }, { email: 'pelican.person@example.invalid', user: 'pelican', paths: [] }, { names: ['o/r'], texts: [long, 'a@'.repeat(300_000), 'a.'.repeat(300_000), 'x@' + 'a-'.repeat(300_000)] })
+  assert.ok(Date.now() - started < 3_000, `${Date.now() - started} ms`)
 })
 
 test('when Claude Code did not say who is signed in, nothing is posted', async () => {
@@ -418,7 +456,7 @@ test('when Claude Code did not say who is signed in, nothing is posted', async (
     const s = await worker(w)
     await s.run()
     await s.submit()
-    assert.match(s.entry().error, /could not learn which email address/)
+    assert.match(s.entry().error, /could not learn who is signed in/)
     assert.deepEqual(w.sent, [])
   }
   const w = world()
@@ -1149,7 +1187,7 @@ function typeInto(shell: string[], { command, env }: { command: string; env: Rec
     // Typed, as Orca does: an argument would be unquoted once more on its way in.
     execFileSync(shell[0]!, shell.slice(1), { cwd, env: { ...process.env, ...env, TANDEM_CLAUDE: name }, input: `${command}${process.platform === 'win32' ? '\r' : ''}\n`, stdio: ['pipe', 'ignore', 'ignore'] })
   } catch {} // the exit code is not what is asked
-  return existsSync(out) ? (JSON.parse(readFileSync(out, 'utf8')) as { cwd: string; files: string[]; args: string[]; stdin: string; memory: string; git: string[]; mcp: any }) : null
+  return existsSync(out) ? (JSON.parse(readFileSync(out, 'utf8')) as { cwd: string; files: string[]; args: string[]; stdin: string; memory: string; git: string[]; path: string; mcp: any }) : null
 }
 const has = (cmd: string, args: string[]) => {
   try {
@@ -1173,7 +1211,7 @@ import { readdirSync, readFileSync, writeFileSync } from 'node:fs'
 const args = process.argv.slice(2)
 if (args[0] === 'auth') { console.log(JSON.stringify({ loggedIn: true, email: 'made.up@example.invalid' })); process.exit(0) }
 writeFileSync(new URL('out.json', import.meta.url), JSON.stringify({ cwd: process.cwd(), files: readdirSync('.'), args, stdin: readFileSync(0, 'utf8'), memory: process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY,
-  git: Object.keys(process.env).filter((k) => /^GIT_/i.test(k)), mcp: JSON.parse(readFileSync(args.find((a) => a.startsWith('--mcp-config=')).slice(13), 'utf8')) }))`)
+  path: process.env.PATH, git: Object.keys(process.env).filter((k) => /^GIT_/i.test(k)), mcp: JSON.parse(readFileSync(args.find((a) => a.startsWith('--mcp-config=')).slice(13), 'utf8')) }))`)
   const program = join(bin, WIN ? 'claude.cmd' : 'claude')
   if (WIN) writeFileSync(program, `@"${process.execPath}" "${join(bin, 'fake.mjs')}" %*\r\n`)
   else writeFileSync(program, `#!/bin/sh\nexec "${process.execPath}" "${join(bin, 'fake.mjs')}" "$@"\n`, { mode: 0o755 })
@@ -1195,7 +1233,7 @@ test(`the agent starts in an empty folder of Tandem's own, and not at all if it 
       const s = await worker(w)
       await s.run()
       const launch = w.launches[0]!
-      assert.deepEqual(readdirSync(launch.folder).sort(), ['empty', 'mcp.json', 'prompt.txt', 'who.json', WIN ? 'start.cmd' : 'start.sh'].sort())
+      assert.deepEqual(readdirSync(launch.folder).sort(), ['empty', 'made-by-tandem', 'mcp.json', 'prompt.txt', 'who.json', WIN ? 'start.cmd' : 'start.sh'].sort())
       for (const shell of SHELLS) for (const page of WIN ? [437, 65001] : [0]) {
         const what = `${name}: ${shell[0]} ${page}`
         rmSync(join(launch.folder, 'who.json'), { force: true })
@@ -1240,12 +1278,19 @@ test('nothing of the launch is looked up in the workspace: files a pull request 
   const pathKey = Object.keys(process.env).find((k) => /^path$/i.test(k))!
   try {
     // The stand-in stands before the real Claude Code this computer may have: a test never starts that.
-    process.env[pathKey] = ['.', dirname(program), saved[pathKey]].join(delimiter)
+    // And PATH names the checkout in every way it can, and has an entry in quotes.
+    mkdirSync(join(hostile, 'node_modules/.bin'), { recursive: true })
+    for (const name of readdirSync(hostile).filter((n) => n !== 'node_modules')) copyFileSync(join(hostile, name), join(hostile, 'node_modules/.bin', name))
+    const quoted = WIN ? `"${join(TEMP, 'quoted (x86)')}"` : join(TEMP, 'quoted (x86)')
+    process.env[pathKey] = ['', '.', 'node_modules/.bin', '', quoted, dirname(program), saved[pathKey], '..', ''].join(delimiter)
     for (const shell of SHELLS) for (const name of [program, 'claude']) {
       // The shell itself by its full path: which shell runs is Orca's choice, not the launch's.
       const got = typeInto(shell[0] === 'cmd.exe' ? ['C:\\Windows\\System32\\cmd.exe', ...shell.slice(1)] : shell, launch, program, hostile, name)
       assert.ok(got, `${shell[0]} started ${basename(name)}`)
       assert.equal(basename(got.cwd), 'empty')
+      const entries = got.path.split(delimiter).filter((e, n, all) => !(WIN && e === '' && n === all.length - 1))
+      assert.deepEqual(entries.filter((e) => !isAbsolute(e)), [], 'only full paths reach the agent')
+      for (const e of [join(TEMP, 'quoted (x86)'), dirname(program)]) assert.ok(entries.some((x) => x.toLowerCase() === e.toLowerCase()), e)
       assert.equal(existsSync(ran) ? readFileSync(ran, 'utf8') : '', '', shell[0])
     }
   } finally {
@@ -1282,14 +1327,15 @@ test('no clear answer that the folder is in no repository: no agent, and the rea
   assert.doesNotMatch(readFileSync(new URL('./guard.ts', import.meta.url), 'utf8'), /rev-parse|deps\.run/, 'git is not asked: its timeout or refusal is no answer')
 })
 
-const folders = (dir: string) => readdirSync(dir).filter((n) => n.startsWith('tandem-review-'))
+const parentIn = (dir: string) => join(dir, WIN ? 'tandem-reviews' : `tandem-reviews-${process.getuid!()}`)
+const folders = (dir: string) => (existsSync(parentIn(dir)) ? readdirSync(parentIn(dir)) : [])
 async function gone(dir: string, left = 0) {
   for (let i = 0; i < 100 && folders(dir).length > left; i++) await new Promise((r) => setTimeout(r, 20))
   assert.equal(folders(dir).length, left)
 }
 
 test("a run's folder goes when the run ends, however it ends, and old ones go at the start, not a fresh one", async () => {
-  for (const d of folders(TEMP)) rmSync(join(TEMP, d), { recursive: true })
+  rmSync(parentIn(TEMP), { recursive: true, force: true })
   const w = world()
   const s = await worker(w)
   await s.run()
@@ -1299,20 +1345,39 @@ test("a run's folder goes when the run ends, however it ends, and old ones go at
   await s.run(ref8)
   await s.status(w.launches.at(-1)!.terminalId, 'blocked')
   await gone(TEMP)
-  for (const [name, hours] of [['old', 2], ['fresh', 0]] as const) {
-    mkdirSync(join(TEMP, `tandem-review-${name}`, 'empty'), { recursive: true })
-    utimesSync(join(TEMP, `tandem-review-${name}`), new Date(), new Date(Date.now() - hours * 3_600_000))
+  // Only what Tandem made, only in its own folder, only old.
+  const make = (path: string, marked: boolean, hours: number) => {
+    mkdirSync(join(path, 'empty'), { recursive: true })
+    writeFileSync(join(path, marked ? 'made-by-tandem' : 'notes.txt'), '')
+    const then = new Date(Date.now() - hours * 3_600_000)
+    for (const p of [join(path, marked ? 'made-by-tandem' : 'notes.txt'), path]) utimesSync(p, then, then)
   }
+  make(join(parentIn(TEMP), 'old'), true, 2)
+  make(join(parentIn(TEMP), 'fresh'), true, 0)
+  make(join(parentIn(TEMP), 'no-mark'), false, 2)
+  const elsewhere = [join(TEMP, 'tandem-review-notes'), join(TEMP, 'tandem-review-0f0e0d0c-0b0a-4908-8706-050403020100')]
+  for (const path of elsewhere) make(path, true, 2)
   await worker(w)
-  await gone(TEMP, 1)
-  assert.deepEqual(folders(TEMP), ['tandem-review-fresh'])
+  await gone(TEMP, 2)
+  assert.deepEqual(folders(TEMP).sort(), ['fresh', 'no-mark'])
+  for (const path of elsewhere) assert.ok(existsSync(join(path, 'made-by-tandem')), path)
 })
 
 test('only this user can write where the script is', async () => {
   const w = world()
   if (process.platform !== 'win32') {
     await (await worker(w)).run()
-    assert.equal(statSync(w.launches[0]!.folder).mode & 0o777, 0o700)
+    const { folder } = w.launches[0]!
+    for (const f of [folder, dirname(folder)]) assert.equal(statSync(f).mode & 0o777, 0o700)
+    // The temporary folder is shared: someone else can have made Tandem's folder first, open to them, or as a link.
+    for (const first of [() => mkdirSync(dirname(folder), { mode: 0o777 }) ?? chmodSync(dirname(folder), 0o777), () => symlinkSync(TEMP, dirname(folder))]) {
+      rmSync(dirname(folder), { recursive: true, force: true })
+      first()
+      const v = world()
+      assert.match((await (await worker(v)).run()).why!, /not yours alone/)
+      assert.equal(v.launches.length, 0)
+    }
+    rmSync(dirname(folder), { force: true, recursive: true })
     return
   }
   // The real local app data folder: what a folder made there lets others do is what counts.
@@ -1322,7 +1387,7 @@ test('only this user can write where the script is', async () => {
     const s = await worker(w)
     await s.run()
     const { folder } = w.launches[0]!
-    assert.equal(dirname(folder), real)
+    assert.equal(dirname(folder), join(real, 'tandem-reviews'))
     const ps = `[IO.File]::GetAccessControl('${join(folder, 'start.cmd').replaceAll("'", "''")}').GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value }; [Security.Principal.WindowsIdentity]::GetCurrent().User.Value`
     const sids = execFileSync('powershell.exe', ['-NoProfile', '-Command', ps], { encoding: 'utf8' }).trim().split(/\s+/)
     const me = sids.pop()!

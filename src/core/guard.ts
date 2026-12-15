@@ -1,9 +1,9 @@
 // Task 9: the review-terminal guard (docs/architecture.md, "A review agent is boxed in"). A review agent
 // reads text written by strangers with nobody watching, so it is held, not asked: here by the deny in
 // agent.tool.before and by launch flags, and once more inside each Tandem tool (src/handlers/tools.ts).
-import { lstat, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir, userInfo } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { HostError } from '../hosts/transport.ts'
 import type { Deny, Deps, Json, LaunchEvent, ToolEvent } from './deps.ts'
 import { HOST } from '../mcp/http.ts'
@@ -108,15 +108,30 @@ const START = WINDOWS
       '@echo off',
       'cd /d "%~dp0empty" || exit',
       '"%SystemRoot%\\System32\\chcp.com" 65001 >nul', // a program file that holds a path with an accent is UTF-8
+      // PATH without the entries that are no full path; only built-in commands, and quotes around an entry go.
+      'set "KEPT="',
+      'set "ENTRIES=%PATH:"=%"',
+      'for %%d in ("%ENTRIES:;=" "%") do call :keep "%%~d"',
+      'set "PATH=%KEPT%"',
       SAYS,
       `for /f "delims==" %%v in ('set GIT_ 2^>nul') do set "%%v="`, // a GIT_DIR would hand the agent a repository
       'set CLAUDE_CODE_DISABLE_AUTO_MEMORY=1',
       'call "%TANDEM_CLAUDE%" auth status --json > "%~dp0who.json" || exit',
       `"%TANDEM_CLAUDE%" ${FLAGS} "--mcp-config=%~dp0mcp.json" < "%~dp0prompt.txt" & exit`, // on one line: the folder can be gone when the agent ends
+      ':keep',
+      'set "ENTRY=%~1"',
+      'if not defined ENTRY exit /b',
+      'if "%ENTRY:~1,2%"==":\\" set "KEPT=%KEPT%%ENTRY%;"',
+      'if "%ENTRY:~1,2%"==":/" set "KEPT=%KEPT%%ENTRY%;"',
+      'if "%ENTRY:~0,2%"=="\\\\" set "KEPT=%KEPT%%ENTRY%;"',
+      'exit /b',
       ''
     ].join('\r\n')
   : [
       'dir=${0%/*}',
+      // PATH without the entries that are no full path, by built-in commands only.
+      'kept=; IFS=:; set -f; for d in $PATH; do case $d in /*) kept=$kept${kept:+:}$d;; esac; done; set +f; unset IFS',
+      'PATH=${kept:-/usr/bin:/bin}',
       'cd "$dir/empty" || exit 1',
       SAYS,
       `unset $(env | sed -n 's/^\\(GIT_[A-Za-z0-9_]*\\)=.*/\\1/p')`,
@@ -129,13 +144,25 @@ const START = WINDOWS
 // On Windows not the temporary folder: other accounts can be given rights there (Codex does it for its sandbox), and cmd
 // reads a script again while it runs. The local app data folder is the person's, with SYSTEM and Administrators.
 // Elsewhere the mode keeps everyone else out.
-const base = () => (WINDOWS ? (process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local')) : tmpdir())
-const PREFIX = 'tandem-review-'
-const folderOf = (runId: string) => join(base(), PREFIX + runId)
+// All of them are in one folder that is Tandem's own, each with a file that says Tandem made it.
+const parent = () => (WINDOWS ? join(process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'), 'tandem-reviews') : join(tmpdir(), `tandem-reviews-${userInfo().uid}`))
+const MADE = 'made-by-tandem'
+const folderOf = (runId: string) => join(parent(), runId)
+
+// The parent: a real folder of this user's alone. Elsewhere than on Windows its place is shared, and someone else can be first.
+async function ownParent(): Promise<void> {
+  await mkdir(parent(), { mode: 0o700 }).catch((error) => {
+    if (error?.code !== 'EEXIST') throw error
+  })
+  const s = await lstat(parent())
+  if (!s.isDirectory() || (!WINDOWS && (s.uid !== userInfo().uid || (s.mode & 0o077) !== 0))) throw new HostError(`the folder Tandem keeps for reviews (${basename(parent())}, with the temporary files) is not yours alone. Remove it and try again`)
+}
 
 async function makeFolder(runId: string, prompt: string): Promise<void> {
   const folder = folderOf(runId)
+  await ownParent()
   await mkdir(folder, { mode: 0o700 }) // fails if it is there: a run's id is new
+  await writeFile(join(folder, MADE), '')
   await mkdir(join(folder, 'empty'))
   if (await inRepository(await realpath(join(folder, 'empty'))))
     throw new HostError('the folder Tandem makes for the review agent is inside a git repository, so the agent would be told about that repository. Look for a .git in your home folder or above the folder for temporary files')
@@ -154,22 +181,29 @@ async function inRepository(folder: string): Promise<boolean> {
   return dirname(folder) === folder ? false : inRepository(dirname(folder))
 }
 
-// Folders of runs that ended while nobody could remove them. An hour: no run lasts that long, another Orca's included.
+// Who is signed in goes first. The mark goes last: while a program still holds `empty`, the folder stays recognisable.
+async function remove(folder: string, maxRetries = 0): Promise<void> {
+  await rm(join(folder, 'who.json'), { force: true })
+  await rm(join(folder, 'empty'), { recursive: true, force: true, maxRetries, retryDelay: 1000 })
+  await rm(folder, { recursive: true, force: true })
+}
+
+// Folders of runs that ended while nobody could remove them: only in Tandem's own folder, and only with its mark. An hour:
+// no run lasts that long, another Orca's included.
 async function sweep(): Promise<void> {
-  for (const dir of new Set([base(), tmpdir()]))
-    for (const name of await readdir(dir).catch(() => [])) {
-      if (!name.startsWith(PREFIX)) continue
-      const path = join(dir, name)
-      const { mtimeMs } = await stat(path).catch(() => ({ mtimeMs: Infinity }))
-      if (Date.now() - mtimeMs > 60 * 60_000) await rm(path, { recursive: true, force: true }).catch(() => {})
-    }
+  if (!(await ownParent().then(() => true, () => false))) return
+  for (const name of await readdir(parent()).catch(() => [])) {
+    const mark = await lstat(join(parent(), name, MADE)).catch(() => null)
+    const folder = await lstat(join(parent(), name)).catch(() => null)
+    if (folder?.isDirectory() && mark?.isFile() && Date.now() - mark.mtimeMs > 60 * 60_000) await remove(join(parent(), name)).catch(() => {})
+  }
 }
 
 // What must not be in a review (private.ts). Throws when Claude Code's own answer about its sign-in is not there.
 export async function privateOf(runId: string): Promise<Private> {
   const who = JSON.parse(await readFile(join(folderOf(runId), 'who.json'), 'utf8')) as { loggedIn?: unknown; email?: unknown }
   if (who.loggedIn !== true) throw new Error('not signed in')
-  return { ...(typeof who.email === 'string' ? { email: who.email } : {}), user: userInfo().username, paths: [homedir(), tmpdir(), folderOf(runId)] }
+  return { ...(typeof who.email === 'string' ? { email: who.email } : {}), user: userInfo().username, paths: [['the path of the folder Tandem made for the review', folderOf(runId)], ['the path of your folder for temporary files', tmpdir()], ['the path of your home folder', homedir()]] }
 }
 
 // agent.launch.before: the changed launch for a pending review launch, else undefined (pass). Every argument
@@ -223,7 +257,7 @@ export async function launch(deps: Deps, run: ReviewTerminal & { agent: string; 
 // program runs in it, so that is tried for about a minute; what is left then goes at the next start (sweep).
 export function end(runId: string): void {
   running.delete(runId)
-  void rm(folderOf(runId), { recursive: true, force: true, maxRetries: 10, retryDelay: 1000 }).catch(() => {})
+  void remove(folderOf(runId), 10).catch(() => {})
 }
 
 export const terminalOf = (terminalId: string | undefined): ReviewTerminal | undefined => (terminalId === undefined ? undefined : terminals.get(terminalId))

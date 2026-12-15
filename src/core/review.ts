@@ -446,7 +446,7 @@ export function createReviews(deps: Deps, adapterFor: (repo: Repo) => Promise<Ho
       submitting = true
       try {
         const adapter = await adapterFor(entry.ref)
-        const [pr, { files }, me] = await Promise.all([adapter.pullRequest(entry.ref), adapter.files(entry.ref), adapter.me()])
+        const [pr, { files }, me, { threads }] = await Promise.all([adapter.pullRequest(entry.ref), adapter.files(entry.ref), adapter.me(), adapter.threads(entry.ref)])
         const mine = await guard.privateOf(entry.runId).catch(() => null)
         if (!isRun()) throw refused('that run is not active in this terminal') // it ended meanwhile
         if (pr.head.sha !== entry.headSha) {
@@ -454,9 +454,10 @@ export function createReviews(deps: Deps, adapterFor: (repo: Repo) => Promise<Ho
           await fail(entry, 'the pull request changed while it was being reviewed')
           return 'The pull request changed while you were reviewing it, so this result was dropped. You are done: stop here.'
         }
-        const held = mine && privateIn(input, mine, [entry.ref.path, pr.author, me])
+        const texts = [pr.title, pr.body, ...threads.flatMap((t) => t.comments.map((c) => c.body)), ...files.flatMap((f) => [f.path, f.oldPath ?? '', f.patch ?? ''])]
+        const held = mine && privateIn(input, mine, { names: [entry.ref.path, pr.author, me], texts })
         if (!mine || held) {
-          await fail(entry, held ? `the review held ${held}, so nothing was posted. Text in the pull request may have asked for it` : 'Tandem could not learn which email address to keep out of the review, so nothing was posted')
+          await fail(entry, held ? `the review held ${held}, so nothing was posted. Text in the pull request may have asked for it. To try again, press Run AI review again` : 'Tandem could not learn who is signed in to Claude Code, so it could not check the review and posted nothing. To try again, press Run AI review again')
           return 'This result cannot be posted, and the review has ended. You are done: stop here.'
         }
         entry.result = checked(input, entry, pr, files)
