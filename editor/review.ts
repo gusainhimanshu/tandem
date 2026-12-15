@@ -149,6 +149,7 @@ export type Tab = {
   // A merge sent from this tab, kept until the host says what became of it (merged or closed) or Merge is pressed again.
   // hold: every verdict control is off until the next Refresh (after 'pending' or 'merged').
   merge?: { head: string; outcome: 'pending' | 'merged'; actual?: string; hold: boolean }
+  decided?: boolean // "Decide on" was pressed for the head on screen: its note is drawn again when what it says changes
   mergeOff?: () => string // why Merge is off beyond the phase and the files (a queue, no way chosen…), '' when it is not: the notice says it
   sentBack?: { head: string; line?: string } // the last send-back, for its line to paste while its request is open
 }
@@ -290,14 +291,19 @@ function decideButton(env: Env): HTMLElement {
       n?.focus({ preventScroll: true })
       t.look = false
       t.gate?.()
-      // Read from the same gate that draws the controls: it never says "on" for a control that is off.
-      const [yes, ask] = t.own ? ['Merge', 'Ask the agent for changes'] : ['Approve', 'Ask for changes']
-      const off = t.own ? t.mergeOff?.() : ''
-      drawNote(env, !mayApprove(t) ? `${ask} is on for ${short(t.head!)}. ${yes} waits until its files can be read.`
-        : off ? `${ask} is on for ${short(t.head!)}. Merge stays off: ${off}`
-        : `${yes} and ${ask} are on for ${short(t.head!)}.`)
+      t.decided = true
+      drawNote(env, decidedNote(t))
     },
   }, `Decide on ${short(t.head!)}`)
+}
+// What the note says after "Decide on": read from the same gate that draws the controls, so it never says "on" for a
+// control that is off; drawn again when that changes (a way chosen in "Merge as").
+function decidedNote(t: Tab): string {
+  const [yes, ask] = t.own ? ['Merge', 'Ask the agent for changes'] : ['Approve', 'Ask for changes']
+  const off = t.own ? t.mergeOff?.() : ''
+  return !mayApprove(t) ? `${ask} is on for ${short(t.head!)}. ${yes} waits until its files can be read.`
+    : off ? `${ask} is on for ${short(t.head!)}. Merge stays off: ${off}`
+    : `${yes} and ${ask} are on for ${short(t.head!)}.`
 }
 // A Refresh button; what it says (busy, failed) appears in `at`, where the person pressed it. While it works it is
 // aria-disabled, not disabled: a disabled button loses the keyboard focus.
@@ -544,7 +550,7 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
   // A merge sent from this tab: this read lets the controls go. It is settled only when the host says merged or closed;
   // while it stays open, the commit that was named is kept, so a merge of another commit later is still said.
   const sent = tab.merge
-  if (sent) sent.hold = false
+  if (sent?.outcome === 'pending') sent.hold = false // the host said merged: that stands until it shows merged
   if (pr.state !== 'open') tab.merge = undefined
   const rec = !summary ? null
     : !fresh ? h('p', { class: 'rec' }, icon('agent'), h('span', {}, `Agent's recommendation is for ${summary.headSha ? short(summary.headSha) : 'an unknown head'}, not this head.`, h('span', { class: 'sub' }, 'Run the AI review again for this head.')))
@@ -691,7 +697,7 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
     else if (mine.ways.length > 1) {
       if (!mine.ways.some((w) => w.id === tab.way)) tab.way = mine.chosen && mine.ways.some((w) => w.id === mine.chosen) ? mine.chosen : undefined
       const id = `v${++uid}`
-      const list = h('select', { id, 'data-k': 'merge-as', onchange: () => ((tab.way = (list as HTMLSelectElement).value || undefined), gate()) },
+      const list = h('select', { id, 'data-k': 'merge-as', onchange: () => ((tab.way = (list as HTMLSelectElement).value || undefined), gate(), tab.decided && !tab.look && drawNote(env, decidedNote(tab))) },
         tab.way ? null : h('option', { value: '' }, ''), ...mine.ways.map((w) => h('option', { value: w.id }, w.words)))
       ;(list as HTMLSelectElement).value = tab.way ?? ''
       wayList = list
@@ -706,7 +712,6 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
         if ((e as MouseEvent).detail > 1 || !mayApprove(tab) || mergeWhy()) return
         const chosen = way()!
         void act(async () => {
-          tab.merge = undefined // another merge pressed: the one sent before is no longer the one to name
           say(`Merging ${short(head)}…`) // from the press until the answer, in place of an old refusal
           let out: MergeOutcome
           try {
@@ -725,7 +730,8 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
           left.replaceChildren()
           keptBox('merged') // the request box's text stays, to copy or discard
           say(mergedSentence(head, out.head, branch))
-          result.focus() // the controls it was on are gone
+          const at = D.activeElement // the controls go: the focus follows only from Merge itself, or from nowhere; never from a box being typed in
+          if (!at || at === mergeBtn || at === D.body) result.focus()
         }, true)
       },
     }, icon('check'), `Merge ${short(head)}`)
@@ -806,16 +812,20 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
 
   ready = true
   tab.gate = gate
-  if (mine && sent && !sent.hold) say(`${HOST_NAME[ref.kind]} has not merged ${short(sent.head)} yet.`)
   if (tab.asks?.open) openAsk(false) // the box was open before the refresh: open it again with its text
   sayVerdict()
   if (mine) {
-    // After a Refresh: the newest open request, and whether an agent has read it. Its line to paste while it is unread.
+    // After a Refresh, first what became of a merge sent from here, then the newest open request and whether an agent has
+    // read it, with its line to paste while it is unread.
+    const host = HOST_NAME[ref.kind]
+    const merging = !sent ? ''
+      : sent.outcome === 'merged' ? `${host} said it merged ${short(sent.head)} but still shows it open. Refresh again.`
+      : `${host} has not merged ${short(sent.head)} yet. It may still go through.`
     const last = data.requests?.at(-1)
-    if (last) {
-      const line = !last.read && tab.sentBack?.head === last.headSha ? tab.sentBack.line : undefined
-      sayRequest(`Asked the agent for changes at ${short(last.headSha)}. ${last.read ? 'An agent has read it.' : 'No agent has read it yet.'}`, line)
-    } else tab.sentBack = undefined
+    if (!last) tab.sentBack = undefined
+    const asked = last ? `Asked the agent for changes at ${short(last.headSha)}. ${last.read ? 'An agent has read it.' : 'No agent has read it yet.'}` : ''
+    const line = last && !last.read && tab.sentBack?.head === last.headSha ? tab.sentBack.line : undefined
+    if (merging || asked) sayRequest([merging, asked].filter(Boolean).join(' '), line)
   }
   gate()
   return bar
@@ -1005,6 +1015,7 @@ function render(env: Env, ref: PullRequestRef, loaded: Loaded): Node[] {
   const { data } = loaded
   tab.head = data.pr.head.sha
   tab.open = data.pr.state === 'open'
+  tab.decided = false
   heard(tab, tab.head, loaded.seq) // a look that began after this read and named another head still stands: 'stale'
   tab.readable = new Set([...loaded.files].filter(([, got]) => !('failed' in got)).map(([path]) => path))
   tab.unread = !data.files.length && !data.complete
@@ -1084,6 +1095,7 @@ function render(env: Env, ref: PullRequestRef, loaded: Loaded): Node[] {
   const ticked = tab.ticks.set
   const left = h('p', { class: 'left', 'aria-live': 'polite' })
   const countLeft = () => {
+    if (data.pr.state !== 'open' || (tab.merge?.outcome === 'merged' && tab.merge.hold)) return left.replaceChildren() // nothing left to decide
     const n = checks.length - ticked.size
     setText(left, checks.length ? (n ? `${n} ${n === 1 ? 'check' : 'checks'} left` : 'All checks done') : '')
   }

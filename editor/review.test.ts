@@ -2684,7 +2684,7 @@ test('after pending, a Refresh that finds it still open keeps the commit that wa
   await settle()
   await button(header(t), 'Refresh').fire('click')
   await settle()
-  assert.equal(saidIn(t), `GitHub has not merged ${short(H)} yet.`)
+  assert.equal(saidIn(t), `GitHub has not merged ${short(H)} yet. It may still go through.`)
   assert.equal(mergeBtn(t).disabled, false, 'the controls are back once the host shows it open')
   headNow = NEW
   state = 'merged'
@@ -2746,6 +2746,7 @@ test('after a merge, text in the request box stays to copy or discard, and the f
   await settle()
   await button(bar(t), 'Ask the agent for changes').fire('click')
   await typeIn(byTag(bar(t), 'textarea')[0]!, 'Half a thought.')
+  mergeBtn(t).focus() // a click puts the focus on the button it lands on
   await mergeBtn(t).fire('click')
   await settle()
   assert.equal(byTag(bar(t), 'textarea')[0]!.value, 'Half a thought.')
@@ -2779,4 +2780,93 @@ test('no way allowed (and no reason given): no way is sent and Merge is not avai
   await mergeBtn(t).fire('click')
   await settle()
   assert.equal(merges(t).length, 0)
+})
+
+test('a refused second press keeps the commit named by the first: a later merge of another commit is still said', async () => {
+  let state: 'open' | 'merged' = 'open'
+  let headNow = H
+  let n = 0
+  const t = await open({
+    'pr.get': () => mine(ONE, { pr: pr({ author: 'sample-reviewer', state, head: { sha: headNow, branch: 'share-rate-limit' } }) }),
+    'merge.post': () => (n++ === 0 ? { outcome: 'pending' } : Promise.reject(new Error('This pull request is being merged.'))),
+  })
+  await settle()
+  await mergeBtn(t).fire('click')
+  await settle()
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  await mergeBtn(t).fire('click') // refused
+  await settle()
+  assert.equal(saidIn(t), 'This pull request is being merged.')
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(saidIn(t), `GitHub has not merged ${short(H)} yet. It may still go through.`)
+  headNow = NEW
+  state = 'merged'
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.ok(texts(t.root).join('').includes(`Merged ${short(NEW)}, not ${short(H)}: a push came in during the merge.`))
+})
+
+test('after pending, an open request does not hide the merge line: both are said, the merge first', async () => {
+  let pending = false
+  const t = await open({
+    'pr.get': () => mine(ONE, { requests: [{ headSha: H, at: 1, read: true }] }),
+    'merge.post': () => ((pending = true), { outcome: 'pending' }),
+  })
+  await settle()
+  await mergeBtn(t).fire('click')
+  await settle()
+  assert.ok(pending)
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(saidIn(t), `GitHub has not merged ${short(H)} yet. It may still go through. Asked the agent for changes at ${short(H)}. An agent has read it.`)
+})
+
+test("the answer to a merge never takes the focus from a box being typed in", async () => {
+  let release!: (v: unknown) => void
+  const t = await open({ 'pr.get': mine(), 'merge.post': () => new Promise((r) => (release = r)) })
+  await settle()
+  mergeBtn(t).focus()
+  void mergeBtn(t).fire('click')
+  await settle()
+  await byClass(t.root, 'line')[2]!.fire('click') // a line comment opened meanwhile
+  const area = byTag(byTag(t.root, 'table')[0]!, 'textarea')[0]!
+  area.focus()
+  await typeIn(area, 'still typing')
+  release({ outcome: 'merged', head: H })
+  await settle()
+  assert.equal(saidIn(t), `Merged ${short(H)} into main.`)
+  assert.ok(t.doc.activeElement === area, 'the keys still go where the person was typing')
+})
+
+test('once the host said merged, a Refresh that still reads it open does not say "has not merged", and nothing comes back on', async () => {
+  const t = await open({ 'pr.get': mine(), 'merge.post': { outcome: 'merged', head: H } })
+  await settle()
+  await mergeBtn(t).fire('click')
+  await settle()
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(saidIn(t), `GitHub said it merged ${short(H)} but still shows it open. Refresh again.`)
+  assert.equal(mergeBtn(t).disabled, true)
+  assert.equal(button(bar(t), 'Ask the agent for changes').disabled, true)
+})
+
+test('after "Decide on", choosing a way redraws the note: it no longer says Merge stays off', async () => {
+  const w = live(() => ({ pr: pr({ author: 'sample-reviewer', head: { sha: w.state.head, branch: 'share-rate-limit' } }), merging: SEVERAL, requests: [] }))
+  const t = await open(w.answers)
+  await settle()
+  w.state.head = NEW
+  prChanged(t.env, ref)
+  await probed()
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  await button(noteOf(t), `Decide on ${short(NEW)}`).fire('click')
+  assert.ok(texts(noteOf(t)).join('').includes('Merge stays off: Choose how to merge first.'))
+  const list = byTag(bar(t), 'select')[0]!
+  list.value = 'squash'
+  await list.fire('change')
+  const note = texts(noteOf(t)).join('')
+  assert.ok(note.includes(`Merge and Ask the agent for changes are on for ${short(NEW)}.`), note)
+  assert.equal(mergeBtn(t).disabled, false)
 })
