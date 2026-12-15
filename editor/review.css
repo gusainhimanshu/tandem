@@ -45,7 +45,7 @@ button { cursor: pointer; }
 .btn-secondary { background: var(--orca-secondary); color: var(--orca-secondary-foreground); }
 .btn-ghost { background: transparent; border-color: var(--orca-border); }
 .btn-ghost:hover { background: var(--orca-accent); filter: none; }
-.link, .textbtn { background: none; border: 0; padding: 0; color: inherit; text-decoration: underline; text-underline-offset: 3px; display: inline-flex; gap: 4px; align-items: center; }
+.link { background: none; border: 0; padding: 0; color: inherit; text-decoration: underline; text-underline-offset: 3px; display: inline-flex; gap: 4px; align-items: center; }
 .link .ico { width: 13px; height: 13px; }
 
 #app { max-width: 1190px; min-height: 100vh; display: flex; flex-direction: column; padding: 20px 24px 32px; }
@@ -56,7 +56,7 @@ button { cursor: pointer; }
 .head h1 { font-size: 20px; line-height: 1.3; font-weight: 600; letter-spacing: -0.01em; overflow-wrap: anywhere; }
 .head .num { color: var(--orca-muted-foreground); font-weight: 400; }
 .meta { color: var(--orca-muted-foreground); margin-top: 2px; overflow-wrap: anywhere; }
-.meta .link, .meta .textbtn { color: var(--orca-foreground); margin-left: 4px; }
+.meta .link { color: var(--orca-foreground); margin-left: 4px; }
 .desc { margin-top: 10px; max-width: 80ch; }
 .desc summary { cursor: pointer; font-weight: 600; width: max-content; }
 .desc p { margin-top: 6px; font-size: 14px; max-height: 24em; overflow: auto; }
@@ -122,6 +122,17 @@ button.where { text-decoration: underline; text-underline-offset: 3px; }
 .at { font-size: 12px; font-family: var(--orca-font-mono, ui-monospace, monospace); }
 .result { flex-basis: 100%; text-align: right; overflow-wrap: anywhere; }
 .result:empty { display: none; }
+/* Refresh: the notice at the top when the pull request changed, and the reason beside disabled verdict buttons. */
+.notice.changed { position: sticky; top: 0; z-index: 3; margin: 0 0 12px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.notice.changed.none { display: none; }
+.notice.changed.moved { background: var(--risk-bg); color: var(--risk-ink); }
+.notice.changed.done { color: var(--orca-muted-foreground); }
+.btn.refresh { height: 26px; padding: 0 10px; }
+.meta .btn.refresh { margin-left: 4px; vertical-align: middle; }
+.decide .why { color: var(--risk); font-weight: 600; }
+.decide .why:empty { display: none; }
+.told { display: inline-flex; gap: 8px; align-items: center; margin-left: 6px; }
+.result .btn.refresh { margin-left: 6px; }
 
 .notice { margin-top: 12px; padding: 8px 12px; border-radius: var(--r); background: var(--orca-muted); overflow-wrap: anywhere; }
 .loose { margin-top: 18px; display: grid; gap: 10px; }
