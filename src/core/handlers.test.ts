@@ -471,14 +471,14 @@ test('prs.list asks the host every time: after a failure, after a sign-in, and a
   assert.deepEqual(await ask(), [2, undefined, 3])
 })
 
-test('prs.list: Bitbucket is given the repositories open in Orca, each once; the other hosts need none', async () => {
+test('prs.list: Bitbucket is given the repositories open in Orca, each once; the others get the host that is asked', async () => {
   const asked: Record<string, unknown> = {}
   const f = manyWorkspaces(3, { remote: (i) => `https://bitbucket.org/${i === 2 ? 'o/other' : 'O/r'}` })
   const pulls = createPulls(fakeDeps(f.workspaces, { run: f.fakeRun }).deps, async ({ kind }) =>
-    fakeAdapter({ pullRequestForBranch: async () => null, awaitingMyReview: async (repos) => ((asked[kind] = repos.map((r) => r.path)), { rows: [], complete: true }) })
+    fakeAdapter({ pullRequestForBranch: async () => null, awaitingMyReview: async (repos) => ((asked[kind] = repos.map((r) => r.path || r.host)), { rows: [], complete: true }) })
   )
   await pulls.list()
-  assert.deepEqual(asked, { github: [], gitlab: [], bitbucket: ['O/r', 'o/other'] })
+  assert.deepEqual(asked, { github: ['github.com'], gitlab: ['gitlab.com'], bitbucket: ['O/r', 'o/other'] })
 })
 
 test('prs.list says when the next hourly check is: an hour after the last, or now when none ran or it is due', async () => {

@@ -422,7 +422,7 @@ function Hosts() {
               description={
                 !signedIn(h) ? (h.tokenStored ? 'Not signed in.' : 'Not signed in. Press to connect.')
                 : h.source === 'cli' ? `Signed in with ${KIND[h.kind].cli} as ${h.login}`
-                : h.kind === 'bitbucket' ? 'Signed in with a token' // its login is an account id, which reads like the token itself
+                : h.kind !== 'github' ? 'Signed in with a token' // Bitbucket's login is an account id, a GitLab project token's a bot name: both read like the token itself
                 : `Signed in with a token as ${h.login}`
               }
               onPress={signedIn(h) || h.tokenStored ? undefined : () => pickHost(h.kind, h.host)} // a pressable row cannot hold the Forget button

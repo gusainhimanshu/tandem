@@ -9,7 +9,8 @@ export interface HostAdapter {
   // compare a comment's author with me().
   me(): Promise<string>
   pullRequestForBranch(repo: Repo, branch: string, headSha: string): Promise<PullRequestRef | null>
-  // GitHub and GitLab: one list for every repository; `repos` is used by Bitbucket only. Rows carry no review state.
+  // GitHub and GitLab: one list for every repository; Bitbucket asks each of `repos`. GitLab takes only the host from the first
+  // one, for its rows: it is the one adapter with many hosts. Rows carry no review state.
   // complete: false when the list was cut short or the host says it did not search everything.
   awaitingMyReview(repos: Repo[]): Promise<{ rows: Row[]; complete: boolean }>
   pullRequest(ref: PullRequestRef): Promise<PullRequest>
@@ -22,6 +23,8 @@ export interface HostAdapter {
   editComment(ref: PullRequestRef, id: string, body: string): Promise<void>
   approve(ref: PullRequestRef, headSha: string, note?: string): Promise<void> // called only by actions.approve, right after it re-read the head
   requestChanges(ref: PullRequestRef, headSha: string, body: string): Promise<void>
+  // Throws the refusal every write would meet on this host, so that a review is not run for nothing. Absent: nothing to ask.
+  canWrite?(): Promise<void>
   context(ref: PullRequestRef): Promise<{
     readme: string
     docs: { path: string; text: string }[]

@@ -169,8 +169,8 @@ export function createPulls(
         throw error
       })
       if (!adapter) return { rows: [], complete: true }
-      // Bitbucket alone has no list across repositories: it gets those open in Orca.
-      const repos = host.kind === 'bitbucket' ? (await localRepos()).flatMap(({ repo }) => (repo?.kind === 'bitbucket' ? [repo] : [])) : []
+      // Bitbucket alone has no list across repositories: it gets those open in Orca. The others get the host that is asked.
+      const repos = host.kind === 'bitbucket' ? (await localRepos()).flatMap(({ repo }) => (repo?.kind === 'bitbucket' ? [repo] : [])) : [host]
       return adapter.awaitingMyReview(repos.filter((r, i) => repos.findIndex((x) => sameRepo(x, r)) === i))
     }
     const lists = await Promise.all(

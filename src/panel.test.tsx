@@ -88,6 +88,22 @@ test('Bitbucket: after a Connect, taken or refused, no text on screen holds the 
   }
 })
 
+test('GitLab: a token sign-in shows no name: a project token signs in as a bot whose name looks like a token; a glab sign-in is named', async () => {
+  const BOT = 'project_4242_bot_0f1e2d3c4b5a69788796a5b4c3d2e1f0'
+  const screen = async (source: Source, login: string) => {
+    const gitlab = { host: 'gitlab.com', kind: 'gitlab' as const, needed: true, source, tokenStored: source === 'token', login }
+    panel = await mount(panelModule, { host: host({ 'auth.status': { hosts: [signedOut.hosts[0]!, gitlab, signedOut.hosts[2]!] } }, []) })
+    await panel.settled()
+    const shown = JSON.stringify(panel.tree())
+    await panel.unmount()
+    return shown
+  }
+  const token = await screen('token', BOT)
+  assert.ok(!token.includes(BOT))
+  assert.ok(token.includes('"Signed in with a token"'))
+  assert.ok((await screen('cli', 'alice-fixture')).includes('Signed in with glab as alice-fixture'))
+})
+
 test('a token typed for one host is cleared when the host kind or host changes, and never sent elsewhere', async () => {
   const calls: Call[] = []
   panel = await mount(panelModule, { host: host({ 'auth.setToken': { ok: true }, 'hosts.add': { host: 'gitlab.example.com' } }, calls) })

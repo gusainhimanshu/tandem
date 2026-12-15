@@ -1,0 +1,9 @@
+{
+  "repo": {
+    "kind": "gitlab",
+    "host": "gitlab.com",
+    "path": "fixture-group/sub/fixture-repo"
+  },
+  "number": 7,
+  "branch": "feature/widgets"
+}

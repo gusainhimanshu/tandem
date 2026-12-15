@@ -1,0 +1,24 @@
+[
+  {
+    "id": 7009,
+    "iid": 9,
+    "project_id": 500,
+    "source_project_id": 500,
+    "target_project_id": 500,
+    "web_url": "https://gitlab.com/fixture-group/sub/fixture-repo/-/merge_requests/9",
+    "references": {
+      "short": "!9",
+      "relative": "!9",
+      "full": "fixture-group/sub/fixture-repo!9"
+    },
+    "state": "opened",
+    "draft": false,
+    "title": "Cap the widget count",
+    "author": {
+      "id": 1011,
+      "username": "bob-fixture",
+      "state": "active"
+    },
+    "updated_at": "2026-01-01T00:00:00.000Z"
+  }
+]

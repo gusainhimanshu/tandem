@@ -1,0 +1,70 @@
+{
+  "GET /version": {
+    "file": "version.json"
+  },
+  "GET /user": {
+    "file": "user.json"
+  },
+  "GET /projects/fixture-group%2Fsub%2Ffixture-repo/merge_requests?source_branch=feature%2Fwidgets&state=opened&per_page=100&page=1": {
+    "file": "merge-requests-for-branch.json",
+    "headers": {
+      "x-next-page": ""
+    }
+  },
+  "GET /merge_requests?scope=reviews_for_me&state=opened&non_archived=true&order_by=updated_at&per_page=100&page=1": {
+    "file": "awaiting.json",
+    "headers": {
+      "x-next-page": ""
+    }
+  },
+  "GET /projects/fixture-group%2Fsub%2Ffixture-repo/merge_requests/7": {
+    "file": "merge-request.json"
+  },
+  "GET /projects/fixture-group%2Fsub%2Ffixture-repo/merge_requests/7/reviewers?per_page=100&page=1": {
+    "file": "reviewers.json",
+    "headers": {
+      "x-next-page": ""
+    }
+  },
+  "GET /projects/fixture-group%2Fsub%2Ffixture-repo/merge_requests/7/approvals": {
+    "file": "approvals.json"
+  },
+  "POST /../graphql": {
+    "file": "diff-stats.json"
+  },
+  "GET /projects/fixture-group%2Fsub%2Ffixture-repo/merge_requests/7/diffs?per_page=100&page=1": {
+    "file": "diffs-1.json",
+    "headers": {
+      "x-next-page": "2"
+    }
+  },
+  "GET /projects/fixture-group%2Fsub%2Ffixture-repo/merge_requests/7/diffs?per_page=100&page=2": {
+    "file": "diffs-2.json",
+    "headers": {
+      "x-next-page": ""
+    }
+  },
+  "GET /projects/fixture-group%2Fsub%2Ffixture-repo/merge_requests/7/discussions?per_page=100&page=1": {
+    "file": "discussions-1.json",
+    "headers": {
+      "x-next-page": "2"
+    }
+  },
+  "GET /projects/fixture-group%2Fsub%2Ffixture-repo/merge_requests/7/discussions?per_page=100&page=2": {
+    "file": "discussions-2.json",
+    "headers": {
+      "x-next-page": ""
+    }
+  },
+  "GET /projects/fixture-group%2Fsub%2Ffixture-repo/merge_requests/7/versions": {
+    "file": "versions.json"
+  },
+  "POST /projects/fixture-group%2Fsub%2Ffixture-repo/merge_requests/7/discussions": {
+    "file": "comment-line.json",
+    "status": 201
+  },
+  "POST /projects/fixture-group%2Fsub%2Ffixture-repo/merge_requests/7/notes": {
+    "file": "comment-pr.json",
+    "status": 201
+  }
+}

@@ -292,6 +292,7 @@ export function createReviews(deps: Deps, adapterFor: (repo: Repo) => Promise<Ho
     const own = ownSummary(old, threads, more, me)
     // Done, unless its summary is no longer what Tandem posted: then nobody can rely on it, and the review runs again.
     if (old?.state === 'done' && sameHead && (own.summary || own.unread)) return stateOf(old)
+    await adapter.canWrite?.() // before a run is queued or an agent started: what it finds could not be posted
     if (active) {
       if (!isQueued(ref)) {
         const at = queue.findIndex((q) => RANK[q.why.by] > RANK[why.by])
