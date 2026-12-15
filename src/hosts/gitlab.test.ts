@@ -108,7 +108,7 @@ test("agent code and suggestions are sent unchanged inside Tandem's fence, while
 // A stand-in for what GitLab does on top of GFM, from its source (master, December 2026). Its own renderer has the last word: the live check of task 11.
 const FRONT_MATTER = /^(?:[^\r\n]*coding:[^\r\n]*\n)?\s*(?:---|\+\+\+|;;;)[ \t]*\S*\n/ // Gitlab::FrontMatter
 const SPACED_LINK = /!?\[.+?\]\(.+?(?: ".+?")?\)/ // SpacedLinkFilter, on the rendered text
-const EXTRAS = [SPACED_LINK, /%[\w"]/, /![0-9]/, /[a-z][a-z0-9+.-]*:\/\//i, /(?<![A-Za-z0-9:]):[\w+-]+:/, /::include\{/, />>>/]
+const EXTRAS = [SPACED_LINK, /%[\w"]/, /![0-9]/, /[a-z][a-z0-9+.-]*:\/\//i, /(?<![A-Za-z0-9:]):[\w+-]+:/, /::include\{/, />>>/, /GL-\d/i]
 const proseOf = (stored: string) => stored.split(/(?:^|\n)`{3,}/)[0]! // the backticks of the text are escaped, so the first fence is Tandem's
 function gitlabExtras(stored: string): string[] {
   const html = micromark(proseOf(stored), { allowDangerousHtml: true, extensions: [gfm()], htmlExtensions: [gfmHtml()] })
@@ -133,6 +133,7 @@ const PROBES = [
   ';;;\n{}',
   '# coding: utf-8\n---\na: b',
   '---yaml\n/approve\n---',
+  'GL-12 and group/GL-7',
   '!\u200B12 %\u200Bx >\u200B>> ]\u200B(x) :\u200B//', // escapes already there
   '/approve\n\n/merge'
 ]
@@ -153,6 +154,26 @@ test('what GitLab reads on top of GFM is inert in agent text, and the comment re
   assert.equal(gitlabExtras('\\[click\\](//evil.example)').length, 1)
   assert.deepEqual(gitlabExtras('---\na: b\n---'), ['front matter'])
   assert.equal(gitlabExtras('!12').length, 1)
+})
+
+test('front matter: no form GitLab accepts opens in agent text, so the fence and the code in it stay a fence', async () => {
+  const code = '...\n---\n+++\n;;;\n\n/approve\n\n![i](https://evil.example/x.png)'
+  // The first is the one that got through: a delimiter line that is also GitLab's optional "coding:" line.
+  const openers = ['---coding:\n---', ...['---', '+++', ';;;'].flatMap((d) => [
+    d, `${d}yaml`, `${d} \t`, `${d} yaml`, `${d}coding:`, `${d} coding: x\n${d}`, `${d}coding:\n\n${d}`, `coding:\n${d}`, `# -*- coding: utf-8 -*-\n \n\n${d}`,
+    ` ${d}`, `\t${d}`, `coding:\n  ${d}`, `\uFEFF${d}`, `coding:\r${d}`, `coding:\u2028${d}`, `coding: a\ncoding: b\n${d}`
+  ])]
+  for (const text of openers) {
+    for (const input of [{ text, code, lang: 'ts' }, { text, suggestion: code }, { text: `${text}\nmore`, code }] as AgentText[]) {
+      const body = agentBody(input, 'claude')
+      const { stored, read } = await roundTrip(body)
+      const say = JSON.stringify(stored)
+      assert.doesNotMatch(stored, FRONT_MATTER, say)
+      assert.doesNotMatch(proseOf(stored), /^[\p{C}\p{Z}]*(?:---|\+\+\+|;;;)/mu, say) // not on any line, first or not
+      assert.ok(stored.includes(`\n${code}\n\`\`\``), say)
+      assert.equal(read, body.replace(/\r|\u2028/g, '\n'), say)
+    }
+  }
 })
 
 test('escaping and reading back are exact opposites, for any agent text', async () => {
@@ -385,6 +406,15 @@ test('change requests: text and state in one call that publishes no draft, and t
   assert.deepEqual(posts(sent), [[`${M}/draft_notes/bulk_publish`, { note: 'Please bound it.', reviewer_state: 'requested_changes', ids: [] }]])
   await assert.rejects(gitlab(changes('19.8.0', 'reviewed').transport).requestChanges(ref, H, 'x'), /did not record that you ask for changes/)
   await assert.rejects(gitlab(transport).requestChanges(ref, H, ' '), /needs text/)
+})
+
+test('change requests: posted, but not read back: the person is told the text is there, so it is not sent twice', async () => {
+  for (const fails of ['/user', `${M}/reviewers`]) {
+    const { transport } = fake((_r, path) => (path === fails ? answer(429, {}, { 'retry-after': '9' }) : path === '/version' ? { version: '19.8.0' } : path === '/user' ? ME : path.endsWith('/bulk_publish') ? answer(204, null) : []))
+    const error = (await gitlab(transport).requestChanges(ref, H, 'x').catch((e) => e)) as HostError
+    assert.match(error.message, /^Your text was posted, but Tandem could not read back/)
+    assert.equal(error.retryAfter, undefined) // nothing may repeat the call by itself
+  }
 })
 
 test("change requests: a GitLab that would publish the person's drafts, or knows no such state, is told nothing", async () => {

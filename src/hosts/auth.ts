@@ -176,7 +176,7 @@ export function createAuth(deps: Deps) {
     },
 
     // A self-hosted GitLab, by its web address (it may carry a path).
-    // shortcut: not confirmed with GET <url>/api/v4/version here (that needs a token); setToken's me() confirms it. Upgrade with task 11.
+    // shortcut: not confirmed with GET <url>/api/v4/version here (that needs a token); setToken's me() confirms it. Upgrade if this form ever takes the token too.
     async addHost(input: unknown): Promise<{ host: string }> {
       const webUrl = (input as Record<string, unknown> | null)?.webUrl
       let url: URL

@@ -37,20 +37,23 @@ const cut = (bytes: Buffer, max: number): string => bytes.subarray(0, Math.max(0
 // Every body: no line outside a fence Tandem built starts with `/`, or GitLab would run it as a quick action.
 // Agent text also: what GitLab reads on top of GFM gets a zero-width space after the character that starts it.
 // Read from GitLab's own source (master, December 2026):
-//   %name !12       milestone and merge request references
+//   %name !12 GL-1  milestone, merge request and issue references
 //   :// :name:      links of any scheme, custom emoji (an image), and ::include
 //   ](              GitLab looks for [text](url) again in the rendered text, where the escapes are gone
 //   >>>             a quote that outlives a blank line, so a >>> line in the code could close it, and the fence with it
-// and a leading ---, +++ or ;;; gets a backslash: as front matter it would run on into Tandem's fence.
+// and a line that starts with ---, +++ or ;;; gets a backslash, as one with / does: as front matter it would run on into
+// Tandem's fence. Every such line, since which one GitLab takes for the opener depends on the lines before it.
 //
 // fromGitLab undoes exactly this, so a body reads back as Tandem sent it: the summary is trusted only then.
 // A zero-width space already there gets a second one, which keeps the two exact opposites.
 const Z = '\u200B'
-const STARTS = [['%', `[^\\s${Z}]`], ['!', '\\d'], [':', `(?://|:${Z}*include|[\\w+-]+:)`], ['\\]', '\\('], ['>', `>${Z}*>`]]
+const STARTS = [['%', `[^\\s${Z}]`], ['!', '\\d'], ['[Gg][Ll]-', '\\d'], [':', `(?://|:${Z}*include|[\\w+-]+:)`], ['\\]', '\\('], ['>', `>${Z}*>`]]
 const ADD = new RegExp(STARTS.map(([start, next]) => `${start}(?=${Z}*${next})`).join('|'), 'g')
 const REMOVE = new RegExp(STARTS.map(([start, next]) => `(?<=${start})${Z}(?=${Z}*${next})`).join('|'), 'g')
-const FRONT = /^((?:[^\n]*coding:[^\n]*\n)?\s*)(?=---|\+\+\+|;;;)/
-const FRONT_ESCAPED = /^((?:[^\n]*coding:[^\n]*\n)?\s*)\\(?=---|\+\+\+|;;;)/
+// Anything invisible before the start counts as a space: more than GitLab skips, and never less.
+const COMMAND = /^([\p{C}\p{Z}]*)(?=\/)/u
+const COMMAND_OR_FRONT = /^([\p{C}\p{Z}]*)(?=\/|---|\+\+\+|;;;)/u
+const ESCAPED = /^([\p{C}\p{Z}]*)\\(?=\/|---|\+\+\+|;;;)/u
 
 const isMarked = (body: string): boolean => Object.keys(readMarker(body)).length > 0
 
@@ -78,17 +81,15 @@ const eachLine = (text: string, from: RegExp, to: string): string => text.split(
 
 function toGitLab(body: string): string {
   const marked = isMarked(body)
-  const sent = outsideFences(body, (text) => {
+  return outsideFences(body, (text) => {
     const lines = text.replace(/\r\n|[\r\u2028\u2029]/g, '\n')
-    // Anything invisible before the slash counts as a space: more than GitLab skips, and never less.
-    return eachLine(marked ? lines.replace(ADD, `$&${Z}`) : lines, /^([\p{C}\p{Z}]*)\//u, '$1\\/')
+    return marked ? eachLine(lines.replace(ADD, `$&${Z}`), COMMAND_OR_FRONT, '$1\\') : eachLine(lines, COMMAND, '$1\\')
   })
-  return marked ? sent.replace(FRONT, '$1\\') : sent
 }
 
 function fromGitLab(body: string): string {
   if (!isMarked(body)) return body
-  return outsideFences(body.replace(FRONT_ESCAPED, '$1'), (text) => eachLine(text.replace(REMOVE, ''), /^([\p{C}\p{Z}]*)\\\//u, '$1/'))
+  return outsideFences(body, (text) => eachLine(text.replace(REMOVE, ''), ESCAPED, '$1'))
 }
 
 // Seconds to wait after a 429 (docs/domain.md, "Rate limits"): retry-after, else the reset, compared with the answer's
@@ -397,7 +398,9 @@ export const gitlab: MakeAdapter = (transport: Transport): HostAdapter => {
       if (version < 19_007 && (await pages(`${path}/draft_notes`, 1)).items.length > 0)
         throw new HostError('refused: you have draft comments on this merge request, and this GitLab would publish them too. Publish or delete them first.')
       await send({ method: 'POST', path: `${path}/draft_notes/bulk_publish`, body: { note, reviewer_state: 'requested_changes', ids: [] } })
-      const [me, reviewers] = await Promise.all([adapter.me(), all(`${path}/reviewers`)])
+      const [me, reviewers] = await Promise.all([adapter.me(), all(`${path}/reviewers`)]).catch((error) => {
+        throw new HostError(`Your text was posted, but Tandem could not read back whether GitLab recorded that you ask for changes. Look on GitLab before you send it again. (${error instanceof HostError ? error.message : 'error'})`)
+      })
       if (!reviewers.some((r) => r?.user?.username === me && r.state === 'requested_changes'))
         throw new HostError('Your text was posted, but GitLab did not record that you ask for changes: this account may not do that here.', 403)
     },

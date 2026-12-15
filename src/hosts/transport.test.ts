@@ -38,6 +38,18 @@ test('CLI: pull request text goes on stdin, never into an argument', async () =>
   assert.equal(JSON.parse(calls[0]!.input!).path, 'src/a file; rm -rf.ts')
 })
 
+test('CLI: glab is told that a body is JSON (before 1.123.0 it does not say so, and GitLab answers 415); gh, and a call with no body, are as before', async () => {
+  const args = async (cmd: 'gh' | 'glab', body?: { body: string }) => {
+    const { run: r, calls } = fakeRun()
+    await cliTransport(r, cmd, 'gitlab.com')({ method: 'POST', path: '/x', ...(body ? { body } : {}) })
+    return calls[0]!.args
+  }
+  const start = ['api', '--hostname', 'gitlab.com', '--include', '-X', 'POST']
+  assert.deepEqual(await args('glab', { body: 'x' }), [...start, '--header', 'Content-Type: application/json', '--input', '-', '/x'])
+  assert.deepEqual(await args('glab'), [...start, '/x'])
+  assert.deepEqual(await args('gh', { body: 'x' }), [...start, '--input', '-', '/x'])
+})
+
 test('CLI: GraphQL ids and cursors go in the body', async () => {
   const { run: r, calls } = fakeRun('HTTP/2.0 200 OK\n\n{"data":{"repository":{"pullRequest":{"baseRefOid":"b","reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}')
   await github(cliTransport(r, 'gh', 'github.com'))

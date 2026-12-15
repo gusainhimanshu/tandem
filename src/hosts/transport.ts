@@ -32,7 +32,10 @@ export function cliTransport(run: Run, cmd: 'gh' | 'glab', host: string): Transp
   return async (request) => {
     checkPath(request.path)
     const args = ['api', '--hostname', host, '--include', '-X', request.method]
-    if (request.body !== undefined) args.push('--input', '-')
+    if (request.body !== undefined) {
+      if (cmd === 'glab') args.push('--header', 'Content-Type: application/json') // glab before 1.123.0 names no type, and GitLab answers 415
+      args.push('--input', '-')
+    }
     args.push(request.path)
     const result = await run(cmd, args, request.body === undefined ? {} : { input: JSON.stringify(request.body) })
     const parsed = parseIncluded(result.stdout)
