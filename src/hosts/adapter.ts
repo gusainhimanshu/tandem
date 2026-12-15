@@ -1,6 +1,6 @@
 // The HostAdapter interface (docs/architecture.md, "One model, three hosts"). Every call is the one
 // named for that host in docs/domain.md; host quirks stay inside the adapter that has them.
-import type { Anchor, ChangedFile, Comment, PullRequest, PullRequestRef, Repo, Thread } from '../core/model.ts'
+import type { Anchor, ChangedFile, Comment, PullRequest, PullRequestRef, Repo, Row, Thread } from '../core/model.ts'
 import type { Transport } from './transport.ts'
 
 export interface HostAdapter {
@@ -9,7 +9,9 @@ export interface HostAdapter {
   // compare a comment's author with me().
   me(): Promise<string>
   pullRequestForBranch(repo: Repo, branch: string, headSha: string): Promise<PullRequestRef | null>
-  awaitingMyReview(repos: Repo[]): Promise<PullRequestRef[]> // GitHub and GitLab: one call for every repository; `repos` is used by Bitbucket only
+  // GitHub and GitLab: one list for every repository; `repos` is used by Bitbucket only. Rows carry no review state.
+  // complete: false when the list was cut short or the host says it did not search everything.
+  awaitingMyReview(repos: Repo[]): Promise<{ rows: Row[]; complete: boolean }>
   pullRequest(ref: PullRequestRef): Promise<PullRequest>
   files(ref: PullRequestRef): Promise<{ files: ChangedFile[]; complete: boolean }>
   // Line threads and pull-request-level comments, read within a bound the adapter sets (a request must

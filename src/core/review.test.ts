@@ -207,6 +207,21 @@ test('a run posts its line comments, then one summary comment, and is done with 
   assert.deepEqual(read.review, { state: 'done', risks: 3 })
 })
 
+test('a run that posts many line comments reloads the panel once per visible state, and the tab on every step', async () => {
+  const w = world()
+  const s = await worker(w)
+  await s.run()
+  await s.submit({ comments: Array.from({ length: MAX_COMMENTS }, (_, i) => ({ path: 'a.ts', side: 'new', line: 2, text: `Point ${i}.` })) })
+  assert.equal(w.lines.length, MAX_COMMENTS)
+  const count = (name: string) => w.posts.filter(([n]) => n === name).length
+  assert.equal(count('prs.changed'), 2, 'running, then done')
+  assert.ok(count('pr.changed') > MAX_COMMENTS)
+  w.prs[7]!.head = H2
+  await s.run()
+  await s.status('term_2', 'blocked')
+  assert.equal(count('prs.changed'), 4, 'running, then failed')
+})
+
 test('writes to the host are a second apart', async () => {
   const w = world()
   const s = await worker(w)

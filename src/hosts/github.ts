@@ -1,8 +1,8 @@
 // The GitHub adapter (tasks 2, 7, 9, 10). Built here: me, pullRequestForBranch, pullRequest, files,
-// threads, comment, editComment, context, approve, requestChanges. awaitingMyReview throws "not built" until its task. Calls are the ones docs/domain.md names.
+// threads, comment, editComment, context, approve, requestChanges, awaitingMyReview. Calls are the ones docs/domain.md names.
 import type { Json } from '../core/deps.ts'
-import type { Anchor, ChangedFile, Comment, PullRequest, PullRequestRef, Repo, Thread, Verdict } from '../core/model.ts'
-import { notBuilt, type HostAdapter, type MakeAdapter } from './adapter.ts'
+import type { Anchor, ChangedFile, Comment, PullRequest, PullRequestRef, Repo, Row, Thread, Verdict } from '../core/model.ts'
+import type { HostAdapter, MakeAdapter } from './adapter.ts'
 import { HostError, type Request, type Response, type Transport } from './transport.ts'
 
 const API = 'https://api.github.com'
@@ -381,6 +381,27 @@ export const github: MakeAdapter = (transport: Transport): HostAdapter => {
       }
     },
 
-    awaitingMyReview: notBuilt
+    // My teams' requests included, so my own pull requests are left out by name. An item is taken only with a repository
+    // address on this API and a plain owner/name.
+    // shortcut: the 100 changed last, and complete says when there are more. A full page takes about 3 s, so more pages
+    // would not fit in the time prs.list gives a host; read them side by side if 100 is ever too few.
+    async awaitingMyReview() {
+      const q = encodeURIComponent('is:pr is:open review-requested:@me -author:@me archived:false').replaceAll('%20', '+')
+      const answer = await get(`/search/issues?q=${q}&sort=updated&per_page=100`)
+      if (!Array.isArray(answer?.items)) throw new HostError('GitHub: a list that is not a list')
+      const rows = answer.items.flatMap((item: any): Row[] => {
+        if (item?.state === 'closed') return [] // the search index can be late
+        const url = str(item?.repository_url)
+        const ref: PullRequestRef = { kind: 'github', host: 'github.com', path: url.slice(`${API}/repos/`.length), number: item?.number }
+        if (!url.startsWith(`${API}/repos/`)) return []
+        try {
+          prPath(ref)
+        } catch {
+          return []
+        }
+        return [{ ref, title: str(item.title), updatedAt: Date.parse(str(item.updated_at)) || 0 }]
+      })
+      return { rows, complete: answer.incomplete_results !== true && num(answer.total_count) <= answer.items.length }
+    }
   }
 }

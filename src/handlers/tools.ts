@@ -94,6 +94,8 @@ export function createTools(deps: Deps, adapterFor: (repo: Repo) => Promise<Host
         if (typeof i.headSha !== 'string' || i.headSha === '') throw refused('headSha is the head commit you read, from tandem_get_pull_request')
         const login = await (await adapterFor(ref)).me()
         await actions.approve({ kind: 'agent', name: ticket.agent, login }, ref, i.headSha)
+        deps.post('pr.changed', { ref })
+        deps.post('prs.changed', null)
         return text({ approved: i.headSha })
       }
       default:

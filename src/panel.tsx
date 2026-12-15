@@ -298,12 +298,12 @@ function Pulls({ anySignedIn }: { anySignedIn: boolean }) {
   const p = read(prs)
   if (p.state === 'loading') return <Skeleton lines={4} label="Loading pull requests" />
   if (p.state === 'error') return <Failed what="Could not load pull requests" why={p.message} />
-  const { mine, waiting, nextCheckAt, unchecked, repos } = p.value
+  const { mine, waiting, nextCheckAt, unchecked, waitingIncomplete, repos } = p.value
   const sorted = [...waiting].sort((a, b) => rank(b) - rank(a))
   return (
     <Stack gap="md">
       {mine.length + waiting.length === 0 ? (
-        anySignedIn ? (
+        waitingIncomplete ? null : anySignedIn ? (
           <EmptyState icon="branch" title="No pull requests" description="None of your open workspaces has a pull request, and none is waiting for your review." />
         ) : (
           <EmptyState icon="branch" title="Sign in to see pull requests" description="Connect a git host above, or sign in to gh or glab." />
@@ -315,6 +315,7 @@ function Pulls({ anySignedIn }: { anySignedIn: boolean }) {
           <PrList title="Your pull requests" rows={mine} />
         </Stack>
       )}
+      {waitingIncomplete ? <Text size="xs">Could not read all the pull requests waiting for your review. Check now tries again.</Text> : null}
       {unchecked ? (
         <Text size="xs">{`${unchecked} ${unchecked === 1 ? 'workspace was' : 'workspaces were'} not checked in time, so the list may be incomplete. Check now tries again.`}</Text>
       ) : null}
