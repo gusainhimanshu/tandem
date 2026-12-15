@@ -1,4 +1,7 @@
 {
+  "GET /version": {
+    "file": "version.json"
+  },
   "GET /user": {
     "file": "user.json"
   },

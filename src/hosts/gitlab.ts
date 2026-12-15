@@ -10,6 +10,10 @@ import { HostError, type Request, type Response, type Transport } from './transp
 
 const MAX_PAGES = 100
 const MARKED = 20 // summary comments whose editor is asked for in one GraphQL call (GitLab limits a query's complexity)
+// The oldest GitLab Tandem writes to, and the one place that says so: 19.3 knows `reviewer_state`, which asking for changes
+// needs. Never below 16.7: up to 16.6 one regex finds quick actions, which knows no fence longer than three backticks, so
+// agent code could run /approve as the user.
+const OLDEST = '19.3'
 const GRAPHQL = '/../graphql' // beside /api/v4. glab sends it as it stands, and gitlab.com resolves it
 
 // Ids from the caller are checked before they become part of a path.
@@ -57,11 +61,14 @@ const ESCAPED = /^([\p{C}\p{Z}]*)\\(?=\/|---|\+\+\+|;;;)/u
 
 const isMarked = (body: string): boolean => Object.keys(readMarker(body)).length > 0
 
-// Changes the text outside the fences Tandem built. Only a body that ends in the agent marker has any, and every backtick
-// of its text is escaped: a line starting with three is Tandem's opener, and the next line equal to that run its closer.
-function outsideFences(body: string, change: (text: string) => string): string {
-  if (readMarker(body).agent === undefined) return change(body)
-  const lines = body.split('\n')
+// Changes a marked body, but for its marker line and the fences Tandem built. Only a body that ends in the agent marker has
+// fences, and every backtick of its text is escaped: a line starting with three is Tandem's opener, and the next line equal
+// to that run its closer.
+function markedText(body: string, change: (text: string) => string): string {
+  const end = body.trimEnd().lastIndexOf('\n') + 1
+  const marker = body.slice(end)
+  if (readMarker(body).agent === undefined) return change(body.slice(0, end)) + marker
+  const lines = body.slice(0, end).split('\n')
   const out: string[] = []
   let from = 0
   for (let i = 0; i < lines.length; i++) {
@@ -74,22 +81,20 @@ function outsideFences(body: string, change: (text: string) => string): string {
     from = close + 1
   }
   if (from < lines.length) out.push(change(lines.slice(from).join('\n')))
-  return out.join('\n')
+  return out.join('\n') + marker
 }
 
 const eachLine = (text: string, from: RegExp, to: string): string => text.split('\n').map((line) => line.replace(from, to)).join('\n')
 
 function toGitLab(body: string): string {
-  const marked = isMarked(body)
-  return outsideFences(body, (text) => {
-    const lines = text.replace(/\r\n|[\r\u2028\u2029]/g, '\n')
-    return marked ? eachLine(lines.replace(ADD, `$&${Z}`), COMMAND_OR_FRONT, '$1\\') : eachLine(lines, COMMAND, '$1\\')
-  })
+  const oneKind = (text: string) => text.replace(/\r\n|[\r\u2028\u2029]/g, '\n')
+  if (!isMarked(body)) return eachLine(oneKind(body), COMMAND, '$1\\')
+  return markedText(body, (text) => eachLine(oneKind(text).replace(ADD, `$&${Z}`), COMMAND_OR_FRONT, '$1\\'))
 }
 
 function fromGitLab(body: string): string {
   if (!isMarked(body)) return body
-  return outsideFences(body, (text) => eachLine(text.replace(REMOVE, ''), ESCAPED, '$1'))
+  return markedText(body, (text) => eachLine(text.replace(REMOVE, ''), ESCAPED, '$1'))
 }
 
 // Seconds to wait after a 429 (docs/domain.md, "Rate limits"): retry-after, else the reset, compared with the answer's
@@ -117,8 +122,40 @@ function refusal({ status, body }: Response): string {
   return words ? `: ${words}` : ''
 }
 
+// 19.3 as 19003; NaN when it is not a version.
+const asNumber = (version: string): number => {
+  const [, major, minor] = /^(\d{1,3})\.(\d{1,3})(?!\d)/.exec(version) ?? []
+  return Number(major) * 1000 + Number(minor)
+}
+// By transport, which auth.ts keeps for as long as a sign-in lasts, while an adapter is made for every call.
+const versions = new WeakMap<Transport, Promise<number>>()
+
 export const gitlab: MakeAdapter = (transport: Transport): HostAdapter => {
+  // This GitLab's version, or a refusal if it is older than OLDEST or cannot be read. Only a good answer is kept.
+  function supported(): Promise<number> {
+    let known = versions.get(transport)
+    if (!known) {
+      versions.set(transport, (known = readVersion()))
+      known.catch(() => versions.delete(transport))
+    }
+    return known
+  }
+  async function readVersion(): Promise<number> {
+    const unread = (error?: unknown) =>
+      new HostError(
+        `refused: Tandem could not read this GitLab's version, and posts only to ${OLDEST} or newer${error instanceof HostError ? ` (${error.message})` : ''}`,
+        error instanceof HostError ? error.status : 0,
+        error instanceof HostError ? error.retryAfter : undefined
+      )
+    const version = await get('/version').then((v) => str(v?.version), (error) => Promise.reject(unread(error)))
+    const number = asNumber(version)
+    if (Number.isNaN(number)) throw unread()
+    if (number < asNumber(OLDEST)) throw new HostError(`refused: this GitLab is ${version.slice(0, 40)}, and Tandem posts only to ${OLDEST} or newer. Use the browser here.`)
+    return number
+  }
+
   async function send(request: Request): Promise<{ json: any; headers: Response['headers'] }> {
+    if (request.method !== 'GET' && request.path !== GRAPHQL) await supported() // every write goes through here; GraphQL is only read
     const response = await transport(request)
     const call = `GitLab ${request.method} ${request.path.split('?')[0]}`
     if (response.status < 200 || response.status > 299) throw new HostError(`${call} answered ${response.status}${refusal(response)}`, response.status, waitFor(response))
@@ -392,10 +429,7 @@ export const gitlab: MakeAdapter = (transport: Transport): HostAdapter => {
       const path = mrPath(ref)
       if (!SHA.test(headSha)) throw new HostError('refused: not a commit SHA')
       const note = say(body, 'asking for changes needs text')
-      const [, major, minor] = /^(\d+)\.(\d+)/.exec(str((await get('/version'))?.version)) ?? []
-      const version = Number(major) * 1000 + Number(minor)
-      if (!(version >= 19_003)) throw new HostError('refused: this GitLab is older than 19.3, so ask for changes in the browser')
-      if (version < 19_007 && (await pages(`${path}/draft_notes`, 1)).items.length > 0)
+      if ((await supported()) < asNumber('19.7') && (await pages(`${path}/draft_notes`, 1)).items.length > 0)
         throw new HostError('refused: you have draft comments on this merge request, and this GitLab would publish them too. Publish or delete them first.')
       await send({ method: 'POST', path: `${path}/draft_notes/bulk_publish`, body: { note, reviewer_state: 'requested_changes', ids: [] } })
       const [me, reviewers] = await Promise.all([adapter.me(), all(`${path}/reviewers`)]).catch((error) => {
@@ -446,14 +480,15 @@ export const gitlab: MakeAdapter = (transport: Transport): HostAdapter => {
       }
     },
 
-    // Every project, my own merge requests left out by name. The host of a row is the one in its address: this call is the
-    // only one that is given no repository.
+    // Every project, my own merge requests left out by name. The host of a row is the one that was asked, never the one in an
+    // address the host sends.
     // shortcut: the 100 changed last, and complete says when there are more. GitLab keeps a merge request here after you reviewed it.
-    async awaitingMyReview() {
+    async awaitingMyReview([asked]) {
+      if (!asked) throw new HostError('refused: no GitLab named')
       const [me, { items, done }] = await Promise.all([adapter.me(), pages('/merge_requests?scope=reviews_for_me&state=opened&non_archived=true&order_by=updated_at', 1)])
       const rows = items.flatMap((mr): Row[] => {
-        if (username(mr?.author) === me || !URL.canParse(str(mr?.web_url))) return []
-        const ref: PullRequestRef = { kind: 'gitlab', host: new URL(mr.web_url).host, path: str(mr.references?.full).replace(/!\d+$/, ''), number: mr.iid }
+        if (username(mr?.author) === me) return []
+        const ref: PullRequestRef = { kind: 'gitlab', host: asked.host, path: str(mr?.references?.full).replace(/!\d+$/, ''), number: mr.iid }
         try {
           mrPath(ref)
         } catch {

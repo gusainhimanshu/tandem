@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { micromark } from 'micromark'
 import { gfm, gfmHtml } from 'micromark-extension-gfm'
-import { agentBody, personBody, type AgentText } from '../core/marker.ts'
+import { agentBody, personBody, readMarker, type AgentText } from '../core/marker.ts'
 import type { Anchor, Summary } from '../core/model.ts'
 import { renderSummary } from '../core/review.ts'
 import { THREAD_PAGES } from './github.ts'
@@ -18,13 +18,20 @@ const P = '/projects/fixture-group%2Fsub%2Ffixture-repo'
 const M = `${P}/merge_requests/7`
 const ME = { username: 'alice-fixture' }
 
-// Answers by a function of the request: a value is a 200, `answer(...)` any other, undefined a 404. Records what was sent.
+// Answers by a function of the request: a value is a 200, `answer(...)` any other, undefined a 404. Records what was sent,
+// but for the version, which every write asks for first: `versions` counts those.
 const answer = (status: number, json: unknown = {}, headers: Record<string, string> = {}): Answer => ({ status, headers, body: json === null ? '' : JSON.stringify(json) })
-function fake(reply: (r: Request, path: string) => unknown): { transport: Transport; sent: Request[] } {
+function fake(reply: (r: Request, path: string) => unknown, version: unknown = { version: '19.8.0-pre' }): { transport: Transport; sent: Request[]; versions: () => number } {
   const sent: Request[] = []
+  let versions = 0
   return {
     sent,
+    versions: () => versions,
     transport: async (request) => {
+      if (request.path === '/version') {
+        versions++
+        return typeof (version as Answer)?.headers === 'object' ? (version as Answer) : answer(200, version)
+      }
       sent.push(request)
       const said = reply(request, request.path.split('?')[0]!)
       return said === undefined ? answer(404) : typeof (said as Answer)?.headers === 'object' ? (said as Answer) : answer(200, said)
@@ -74,7 +81,6 @@ test('quick actions: no line of a body starts one: on line 3, after spaces, a ta
 
 test('quick actions: every door is covered: comment, line comment, edit, the note beside an approval, asking for changes', async () => {
   const { transport, sent } = fake((_r, path) => {
-    if (path === '/version') return { version: '19.8.0-pre' }
     if (path === '/user') return ME
     if (path === `${M}/reviewers`) return [{ user: ME, state: 'requested_changes' }]
     if (path === `${M}/discussions`) return answer(201, { id: 'd', notes: [{ id: 6, author: ME, body: 'x' }] })
@@ -188,6 +194,14 @@ test('escaping and reading back are exact opposites, for any agent text', async 
   }
 })
 
+test("Tandem's own marker line is never changed, whatever the agent is called", async () => {
+  for (const name of ['gl-1', 'gl-12.x']) {
+    const { stored, read } = await roundTrip(agentBody({ text: 'see GL-1', code: 'GL-1' }, name))
+    assert.deepEqual(readMarker(stored), { agent: name })
+    assert.equal(read, agentBody({ text: 'see GL-1', code: 'GL-1' }, name))
+  }
+})
+
 test('a summary comes back as the very body Tandem rendered, whatever its bullets hold: it is trusted by that alone', async () => {
   const summary: Summary = {
     headSha: H,
@@ -246,7 +260,7 @@ test('a line comment with no start SHA takes it from the latest version, and is 
 
 // A merge request with nothing around it; `extra` answers first.
 const MR = { iid: 7, web_url: 'https://gitlab.com/x', state: 'opened', sha: H, source_project_id: 500, target_project_id: 500, diff_refs: { base_sha: B, head_sha: H, start_sha: S }, changes_count: '1', target_branch: 'release/1' }
-const one = (over: Record<string, unknown> = {}, extra: (r: Request, path: string) => unknown = () => undefined) =>
+const one = (over: Record<string, unknown> = {}, extra: (r: Request, path: string) => unknown = () => undefined, version?: unknown) =>
   fake((r, path) => {
     const said = extra(r, path)
     if (said !== undefined) return said
@@ -254,7 +268,7 @@ const one = (over: Record<string, unknown> = {}, extra: (r: Request, path: strin
     if (path === `${M}/reviewers`) return []
     if (path === `${M}/approvals`) return { approved_by: [] }
     if (path === '/../graphql') return { data: { project: { mergeRequest: { diffStats: [] } } } }
-  })
+  }, version)
 
 test('fromFork: a source project that differs, is missing or is not an id counts as a fork', async () => {
   const cases: [Record<string, unknown>, boolean][] = [
@@ -391,12 +405,12 @@ test('approve refused: the approval-password case is sent to the browser, and no
 
 const changes = (version: string, state = 'requested_changes', drafts: unknown[] = []) =>
   fake((_r, path) =>
-    path === '/version' ? { version }
-    : path === '/user' ? ME
+    path === '/user' ? ME
     : path === `${M}/draft_notes` ? drafts
     : path === `${M}/reviewers` ? [{ user: { username: 'bob-fixture' }, state: 'requested_changes' }, { user: ME, state }]
     : path === `${M}/draft_notes/bulk_publish` ? answer(204, null)
-    : undefined
+    : undefined,
+    { version }
   )
 const posts = (sent: Request[]) => sent.filter((r) => r.method === 'POST').map((r) => [r.path, r.body])
 
@@ -410,25 +424,72 @@ test('change requests: text and state in one call that publishes no draft, and t
 
 test('change requests: posted, but not read back: the person is told the text is there, so it is not sent twice', async () => {
   for (const fails of ['/user', `${M}/reviewers`]) {
-    const { transport } = fake((_r, path) => (path === fails ? answer(429, {}, { 'retry-after': '9' }) : path === '/version' ? { version: '19.8.0' } : path === '/user' ? ME : path.endsWith('/bulk_publish') ? answer(204, null) : []))
+    const { transport } = fake((_r, path) => (path === fails ? answer(429, {}, { 'retry-after': '9' }) : path === '/user' ? ME : path.endsWith('/bulk_publish') ? answer(204, null) : []))
     const error = (await gitlab(transport).requestChanges(ref, H, 'x').catch((e) => e)) as HostError
     assert.match(error.message, /^Your text was posted, but Tandem could not read back/)
     assert.equal(error.retryAfter, undefined) // nothing may repeat the call by itself
   }
 })
 
-test("change requests: a GitLab that would publish the person's drafts, or knows no such state, is told nothing", async () => {
+test("change requests: a GitLab that would publish the person's drafts is told nothing", async () => {
   const run = async (version: string, drafts: unknown[] = []) => {
     const { transport, sent } = changes(version, 'requested_changes', drafts)
     const error = await gitlab(transport).requestChanges(ref, H, 'x').then(() => null, (e) => e as HostError)
     return { why: error?.message ?? 'ok', posts: posts(sent).length }
   }
   assert.deepEqual(await run('19.5.1-ee'), { why: 'ok', posts: 1 })
-  for (const [version, drafts, why] of [['19.5.1-ee', [{ id: 1 }], /draft comments/], ['18.11.0', [], /older than 19\.3/], ['', [], /older than 19\.3/]] as const) {
-    const ran = await run(version, [...drafts])
-    assert.match(ran.why, why)
-    assert.equal(ran.posts, 0)
+  const ran = await run('19.5.1-ee', [{ id: 1 }])
+  assert.match(ran.why, /draft comments/)
+  assert.equal(ran.posts, 0)
+})
+
+// Ordinary agent text that ran /approve on GitLab 16.6: up to there one regex finds quick actions, and it knows no fence
+// longer than three backticks (security review of this task).
+const README = agentBody({ text: 'Fix the README', lang: 'md', code: 'Run:\n```sh\nnpm test\n```\n/approve' }, 'claude')
+
+test('a GitLab older than 19.3, or of an unknown version, is sent nothing: no comment, edit, approval or change request; reading still works', async () => {
+  const refusals: [unknown, RegExp][] = [
+    [{ version: '16.6.9-ee' }, /refused: this GitLab is 16\.6\.9-ee, and Tandem posts only to 19\.3 or newer/],
+    [{ version: '16.7.0' }, /GitLab is 16\.7\.0/],
+    [{ version: '19.2.11-ee' }, /GitLab is 19\.2\.11-ee/],
+    [{ version: '9.10' }, /GitLab is 9\.10/],
+    [{ version: 'nightly' }, /could not read this GitLab's version, and posts only to 19\.3 or newer/],
+    [{ version: 19.5 }, /could not read/],
+    [{}, /could not read/],
+    [null, /could not read/],
+    [answer(404), /could not read/],
+    [{ status: 200, headers: {}, body: '<html>19.7</html>' }, /could not read/]
+  ]
+  for (const [version, why] of refusals) {
+    const { transport, sent } = one({}, () => undefined, version)
+    const adapter = gitlab(transport)
+    for (const write of [
+      () => adapter.comment(ref, null, README),
+      () => adapter.comment(ref, { path: 'a.ts', side: 'new', newLine: 1, headSha: H, baseSha: B, startSha: S }, README),
+      () => adapter.editComment(ref, '5', README),
+      () => adapter.approve(ref, H, README),
+      () => adapter.requestChanges(ref, H, 'x')
+    ]) await assert.rejects(write, why, JSON.stringify(version))
+    assert.deepEqual(sent, [], JSON.stringify(version))
+    assert.equal((await adapter.pullRequest(ref)).head.sha, H)
   }
+  for (const version of ['19.3.0', '19.3.0-ee', '19.10.2', '20.0.0-pre']) {
+    const { transport, sent } = fake(() => note(5), { version })
+    await gitlab(transport).comment(ref, null, README)
+    assert.equal(sent.length, 1, version)
+  }
+})
+
+test('the version is read once per host, read again after a refusal, and a rate limit on it can be waited for', async () => {
+  const { transport, versions } = fake(() => note(5))
+  await Promise.all([gitlab(transport).comment(ref, null, 'x'), gitlab(transport).comment(ref, null, 'y')]) // Tandem makes an adapter for each call
+  await gitlab(transport).editComment(ref, '5', 'z')
+  assert.equal(versions(), 1)
+  const old = fake(() => note(5), { version: '19.2.0' })
+  for (let i = 0; i < 2; i++) await assert.rejects(gitlab(old.transport).comment(ref, null, 'x'), HostError)
+  assert.equal(old.versions(), 2) // a GitLab that was upgraded is taken at the next try
+  const busy = (await gitlab(fake(() => note(5), answer(429, {}, { 'retry-after': '9' })).transport).comment(ref, null, 'x').catch((e) => e)) as HostError
+  assert.deepEqual([busy.status, busy.retryAfter], [429, 9])
 })
 
 test('editComment edits one note by its id, and refuses anything else as an id', async () => {
@@ -467,16 +528,16 @@ test('context: a project with no README and no docs gives none; any other error 
   await assert.rejects(gitlab(broken.transport).context(ref), HostError)
 })
 
-test('awaitingMyReview: one page; my own and what names no project are left out; a self-hosted row has its own host; more pages say so', async () => {
-  const mr = (iid: unknown, full: string, over = {}) => ({ iid, title: `t${iid}`, updated_at: '2026-01-01T00:00:00Z', author: { username: 'bob-fixture' }, web_url: 'https://git.example.org:8443/gl/g/p/-/merge_requests/1', references: { full }, ...over })
-  const list = [mr(1, 'g/p!1'), mr(2, 'g/p!2', { author: ME }), mr(3, 'nogroup!3'), mr('4', 'g/p!4'), mr(5, 'g/../p!5'), mr(6, 'g/p!6', { web_url: '' })]
+test('awaitingMyReview: one page; my own and what names no project are left out; a row is on the host that was asked, whatever address it names; more pages say so', async () => {
+  const mr = (iid: unknown, full: string, over = {}) => ({ iid, title: `t${iid}`, updated_at: '2026-01-01T00:00:00Z', author: { username: 'bob-fixture' }, web_url: 'https://gitlab.com/g/p/-/merge_requests/1', references: { full }, ...over })
+  const list = [mr(1, 'g/p!1'), mr(2, 'g/p!2', { author: ME }), mr(3, 'nogroup!3'), mr('4', 'g/p!4'), mr(5, 'g/../p!5')]
   const { transport, sent } = fake((_r, path) => (path === '/user' ? ME : answer(200, list, { 'x-next-page': '2' })))
-  assert.deepEqual(await gitlab(transport).awaitingMyReview([]), {
+  assert.deepEqual(await gitlab(transport).awaitingMyReview([{ kind: 'gitlab', host: 'git.example.org:8443', path: '' }]), {
     rows: [{ ref: { kind: 'gitlab', host: 'git.example.org:8443', path: 'g/p', number: 1 }, title: 't1', updatedAt: 1767225600000 }],
     complete: false
   })
   assert.equal(sent.length, 2)
-  await assert.rejects(gitlab(fake((_r, path) => (path === '/user' ? ME : answer(500))).transport).awaitingMyReview([]), HostError) // never "none waiting"
+  await assert.rejects(gitlab(fake((_r, path) => (path === '/user' ? ME : answer(500))).transport).awaitingMyReview([ref]), HostError) // never "none waiting"
 })
 
 test('ids that would leave the project are refused before anything is sent', async () => {

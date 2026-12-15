@@ -138,7 +138,7 @@ interface HostAdapter {
   me(): Promise<string>
   pullRequestForBranch(repo: Repo, branch: string, headSha: string): Promise<PullRequestRef | null>
   awaitingMyReview(repos: Repo[]): Promise<{ rows: Row[]; complete: boolean }>
-    // GitHub and GitLab: one list for every repository; `repos` is used by Bitbucket only. Rows hold ref, title and the
+    // GitHub and GitLab: one list for every repository; Bitbucket asks each of `repos`, and GitLab takes the host of its rows from the first. Rows hold ref, title and the
     // host's updated time. complete: false = cut short (GitHub: after the 100 changed last), or the host says it is not the whole list
   pullRequest(ref: PullRequestRef): Promise<PullRequest>
   files(ref: PullRequestRef): Promise<{ files: ChangedFile[]; complete: boolean }>
@@ -429,6 +429,7 @@ Settled by the re-probe and no longer here: Codex fires the tool hooks; a stdio 
 | `gh` / `glab` on `PATH` when Orca starts from a launcher (macOS, Linux) | unchecked | task 2 | Token path. |
 | `glab` transport | untested (not installed here) | task 11 | Token path, which domain.md says needs nothing from the CLI. |
 | GitLab says who edited a comment | **in part** (GitLab's source and docs, task 11; live check pending): GraphQL `Note.lastEditedAt` and `lastEditedBy` name the last editor only, REST nobody. `editedByOther` is `false` for a comment never edited, `true` when the last editor is not the author, and unset when the author was the last to edit it or the call fails | task 11 | In force: after a second review has edited the summary, another of the user's computers does not adopt it and posts its own. The computer that posted it is not affected (its ledger has the id and hash). |
+| Quick actions do not run from agent code on an old self-hosted GitLab | **settled, no, up to 16.6** (security review of task 11, its extractor run on Tandem's own bodies: a suggestion with a nested code block and a `/approve` line runs it); from 16.7 nothing ran in 260,000 bodies. No 16.6 server was run | task 11 | In force: `gitlab.ts` reads `/version` once per host and writes to no GitLab below 19.3, nor to one whose version it cannot read. |
 | A GitLab installed under a path (`https://host/gitlab/…`) | API calls: tests (task 11). Finding its repository from an https remote: **does not work**, `repos.ts` takes `gitlab/group/project` as the project path; an SSH remote is right | a later task, in `src/core/repos.ts` | Its projects answer 404 from an https remote. |
 | `glab api` reaches GraphQL by the path `/../graphql` | its source sends the path as it stands, and gitlab.com resolves it (task 11, an anonymous call that named no repository); with a real glab: untested | task 11, live | File and size counts come from the diff lines, and `editedByOther` stays unset. |
 | Items marked **[?]** in domain.md | unconfirmed | tasks 11, 12 | Fix the adapter from what the live host answers; task 13 writes the answers into domain.md. |
