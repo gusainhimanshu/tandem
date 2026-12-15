@@ -24,6 +24,8 @@ const BUILT_IN: Entry[] = [
   { host: 'bitbucket.org', kind: 'bitbucket', web: 'https://bitbucket.org', api: 'https://api.bitbucket.org/2.0' }
 ]
 const CLI: Partial<Record<HostKind, 'gh' | 'glab'>> = { github: 'gh', gitlab: 'glab' }
+// The variables glab reads a token from (its documentation names these).
+export const GLAB_TOKEN_ENV = ['GITLAB_TOKEN', 'GITLAB_ACCESS_TOKEN', 'OAUTH_TOKEN']
 const KINDS: HostKind[] = ['github', 'gitlab', 'bitbucket']
 const NAMES: Record<HostKind, string> = { github: 'GitHub', gitlab: 'GitLab', bitbucket: 'Bitbucket' }
 export const IN_MEMORY = 'Kept in memory only: this computer has no keychain, so Tandem will ask for the token again after Orca restarts.'
@@ -98,8 +100,11 @@ export function createAuth(deps: Deps, hostMs = STATUS_HOST_MS) {
   async function resolve(entry: Entry): Promise<{ source: Source; transport?: Transport }> {
     const cmd = CLI[entry.kind]
     if (cmd) {
-      const signedIn = await deps.run(cmd, ['auth', 'status', '--hostname', entry.host], { timeoutMs: 15_000 })
-      if (signedIn.code === 0) return { source: 'cli', transport: watch(entry, cliTransport(deps.run, cmd, entry.host)) }
+      // A GitLab the person added: glab never gets a GitLab token from the environment, which an older glab could send to
+      // whatever host was typed. Only glab's own sign-in for that host counts.
+      const run: typeof deps.run = BUILT_IN.includes(entry) ? deps.run : (c, a, o = {}) => deps.run(c, a, { ...o, withoutEnv: GLAB_TOKEN_ENV })
+      const signedIn = await run(cmd, ['auth', 'status', '--hostname', entry.host], { timeoutMs: 15_000 })
+      if (signedIn.code === 0) return { source: 'cli', transport: watch(entry, cliTransport(run, cmd, entry.host)) }
     }
     const saved = await readToken(entry)
     if (saved) return { source: 'token', transport: watch(entry, httpsTransport(deps.fetch, entry.api, authorization(entry.kind, saved.token, saved.email))) }

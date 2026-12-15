@@ -182,7 +182,10 @@ async function inRepository(folder: string): Promise<boolean> {
 }
 
 // Who is signed in goes first. The mark goes last: while a program still holds `empty`, the folder stays recognisable.
+// Only a real folder with Tandem's own mark in it is removed, at the end of a run as in the sweep.
 async function remove(folder: string, maxRetries = 0): Promise<void> {
+  const [it, mark] = await Promise.all([lstat(folder).catch(() => null), lstat(join(folder, MADE)).catch(() => null)])
+  if (!it?.isDirectory() || !mark?.isFile()) return
   await rm(join(folder, 'who.json'), { force: true })
   await rm(join(folder, 'empty'), { recursive: true, force: true, maxRetries, retryDelay: 1000 })
   await rm(folder, { recursive: true, force: true })

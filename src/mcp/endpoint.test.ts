@@ -1,6 +1,7 @@
 // The agent endpoint (docs/architecture.md, "The agent endpoint", Threats T1 to T3): the listener's four
 // checks, tickets bound to Orca's hook by callId, the tripwire, and the three tools. Time is injected.
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { request } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { test } from 'node:test'
@@ -491,4 +492,12 @@ test('a 5 MB body with Content-Length gets 413, not a reset', async () => {
   const answer = await post(port, good, 'x'.repeat(5 * 1024 * 1024))
   assert.equal(answer.status, 413)
   stop()
+})
+
+test('initialize names the version in the manifest, so agents are told the version that is installed', async () => {
+  const { server } = setup()
+  const manifest = JSON.parse(readFileSync(new URL('../../orca-plugin.json', import.meta.url), 'utf8')) as { version: string }
+  const init = (await server.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })) as any
+  assert.equal(init.result.serverInfo.version, manifest.version)
+  assert.equal(manifest.version, '0.1.0')
 })

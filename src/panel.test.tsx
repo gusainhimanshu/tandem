@@ -558,6 +558,24 @@ test('no token and a host that did not answer: the form says it did not answer, 
   await panel.select({ label: 'Host kind' }, 'gitlab')
   await panel.type({ label: 'GitLab address' }, 'git.fixture.test', { replace: true })
   await panel.press({ role: 'button', text: 'Connect' })
-  assert.ok(panel.find({ text: 'git.fixture.test did not answer within 5 seconds. Check now tries again.' }))
+  // This press added the host and takes it out again, so Check now cannot try it: the form says what can.
+  assert.ok(panel.find({ text: 'git.fixture.test did not answer within 5 seconds. Press Connect to try again.' }))
+  assert.equal(panel.find({ text: /Check now tries again/ }), null)
   assert.equal(panel.find({ text: /glab is not signed in/ }), null)
+})
+
+test('no token, a host that did not answer, and the host was listed already: it stays, and Check now is still the way', async () => {
+  const slow = { ...own(), problem: 'git.fixture.test did not answer within 5 seconds. Check now tries again.' }
+  const calls: Call[] = []
+  panel = await mount(panelModule, { host: host({ 'hosts.add': { host: 'git.fixture.test', added: false }, 'auth.clearToken': { ok: true }, 'auth.status': (n: number) => (n === 2 ? { hosts: [...signedOut.hosts, slow] } : signedOut) }, calls) })
+  await panel.select({ label: 'Host kind' }, 'gitlab')
+  await panel.type({ label: 'GitLab address' }, 'git.fixture.test', { replace: true })
+  await panel.press({ role: 'button', text: 'Connect' })
+  assert.ok(panel.find({ text: 'git.fixture.test did not answer within 5 seconds. Check now tries again.' }))
+  assert.deepEqual(sent(calls, 'auth.clearToken'), [], 'the host stays')
+})
+
+test('"No pull requests" says that a pull request from a fork to another project is not found', async () => {
+  panel = await mount(panelModule, { host: host({ 'auth.status': signedIn, 'prs.list': { mine: [], waiting: [], nextCheckAt: 0 } }, []) })
+  assert.ok(panel.find({ text: /a pull request from your fork to another project is not found/ }))
 })

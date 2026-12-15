@@ -4,6 +4,10 @@
 // the person resumes the tools.
 import type { Json, ToolEvent } from '../core/deps.ts'
 import { TOOL_LIST } from './tools.ts'
+import { readFileSync } from 'node:fs'
+
+// The plugin's version, read from its manifest, so the agents are told the version that is installed.
+export const VERSION = String((JSON.parse(readFileSync(new URL('../../orca-plugin.json', import.meta.url), 'utf8')) as { version?: unknown }).version)
 
 // The open tickets, filled by tickets.ts from Orca's hook. In memory only.
 export const MAX_TICKETS = 100
@@ -158,7 +162,7 @@ export function createServer(opts: { now(): number; runTool: RunTool; onTrip(): 
           return ok({
             protocolVersion: typeof asked === 'string' && VERSIONS.includes(asked) ? asked : VERSIONS[0],
             capabilities: { tools: {} },
-            serverInfo: { name: 'tandem', version: '0.0.1' }
+            serverInfo: { name: 'tandem', version: VERSION }
           })
         }
         case 'ping':

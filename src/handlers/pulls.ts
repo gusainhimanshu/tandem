@@ -363,7 +363,7 @@ export function createPulls(
           const marker = readMarker(c.body) // only Tandem's exact last-line marker; no marker = not known to be an agent
           const agent = marker.agent ?? marker.summary?.agent
           const body = start(c.body, COMMENT_BYTES, 'comment')
-          return { ...c, ...(agent ? { agent } : {}), ...(body === c.body ? {} : { body, cut: true as const }) }
+          return { ...c, login: clip(c.login), ...(agent ? { agent } : {}), ...(body === c.body ? {} : { body, cut: true as const }) }
         })
       }
       let room = FILES_BYTES

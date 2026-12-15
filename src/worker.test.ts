@@ -9,7 +9,7 @@ import { test } from 'node:test'
 import type { Deps, ToolEvent } from './core/deps.ts'
 import { failSafe, register, type Parts } from './hooks.ts'
 import { TOOL_NAMES } from './mcp/tools.ts'
-import { fullPathsOnly, run, start } from './worker.ts'
+import { envWithout, fullPathsOnly, run, start } from './worker.ts'
 
 type Handler = (event: any, next: (event?: any) => unknown) => unknown
 
@@ -260,4 +260,9 @@ test('whatever PATH holds, the worker starts no program from a checkout', async 
     if (what !== 'only that') assert.match(out.git![1], /^git version/, what)
     assert.equal(existsSync(ran), false, what)
   }
+})
+
+test('envWithout drops the named variables, whatever their case, and keeps the rest', () => {
+  const env = envWithout(['GITLAB_TOKEN', 'oauth_token'], { GITLAB_TOKEN: 'x', gitlab_token: 'y', OAuth_Token: 'z', PATH: '/usr/bin', HOME: '/h' })
+  assert.deepEqual(env, { PATH: '/usr/bin', HOME: '/h' })
 })

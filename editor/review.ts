@@ -1,4 +1,4 @@
-// Task 5: the review tab, built to Risk first (looks/risk-first/review.html).
+// Task 5: the review tab, built to the Risk first look (docs/looks/README.md).
 // Everything from the host (titles, bodies, logins, paths, diff lines) is untrusted text. It reaches the
 // page only as text nodes or ordinary attributes through h() below: never parsed as HTML, never an href,
 // never an event attribute (Threats, T8). Links open only https URLs on the pull request's own host.
@@ -300,9 +300,12 @@ let uid = 0
 const MARKER = /\n?\[\/\/\]: # \(tandem:v1 [^\n]*\)\s*$/ // Tandem's marker line: hidden on screen, it is markdown's invisible comment
 // An agent's body as Tandem wrote it (agentBody in src/core/marker.ts): escaped prose, then code and a
 // suggestion, each in a backtick fence. Split back into prose and code, shown as text; nothing becomes markup.
+export const CUT_NOTE = '[The rest of the comment is not shown. Open it on the host.]'
 export function agentParts(body: string): { kind: 'text' | 'code' | 'suggestion'; text: string }[] {
   const out: { kind: 'text' | 'code' | 'suggestion'; text: string }[] = []
   const lines = body.replace(MARKER, '').split(/\r?\n/)
+  // The worker's note on a comment it cut (pulls.ts, start): taken off first and shown after, as prose.
+  const note = lines.at(-1) === CUT_NOTE ? lines.pop()! : null
   let prose: string[] = []
   const flush = () => {
     const text = prose.join('\n').trim().replace(/\\([\\`~[\]<&])/g, '$1')
@@ -311,16 +314,22 @@ export function agentParts(body: string): { kind: 'text' | 'code' | 'suggestion'
   }
   for (let i = 0; i < lines.length; i++) {
     const open = /^(`{3,})([a-z]*)$/.exec(lines[i])
-    const end = open ? lines.indexOf(open[1], i + 1) : -1
-    if (!open || end < 0) {
+    if (!open) {
       prose.push(lines[i])
       continue
     }
     flush()
-    out.push({ kind: open[2] === 'suggestion' ? 'suggestion' : 'code', text: lines.slice(i + 1, end).join('\n') })
+    const end = lines.indexOf(open[1], i + 1)
+    // A fence with no end (the comment was cut inside it) runs to the end, as in Markdown, and is code: never a
+    // suggestion, which only the agent's own complete fence is, and never prose, whose escapes it does not have.
+    const body = lines.slice(i + 1, end >= 0 ? end : lines.length)
+    if (end < 0) while (body.at(-1) === '') body.pop() // the gap before the worker's note is not code
+    out.push({ kind: end >= 0 && open[2] === 'suggestion' ? 'suggestion' : 'code', text: body.join('\n') })
+    if (end < 0) break
     i = end
   }
   flush()
+  if (note) out.push({ kind: 'text', text: note })
   return out
 }
 
@@ -1087,7 +1096,9 @@ function render(env: Env, ref: PullRequestRef, loaded: Loaded): Node[] {
           if (row.parentNode) body.replaceChild(h('tr', { class: 'cm' }, h('td', { colspan: 4 }, h('div', { class: 'thread' }, note({ ...c, agent: undefined, login: c.login || me })))), row)
           tr.focus()
         } catch (x) {
-          append(err, [`Not sent: ${message(x)} Your text is kept.`, ' '])
+          // A write that got no answer may have been posted: say only that, not "Not sent".
+          const why = message(x)
+          append(err, [/may have been posted/.test(why) ? `${why} Your text is kept.` : `Not sent: ${why} Your text is kept.`, ' '])
           err.appendChild(refreshButton(env, err))
           send.disabled = false
         } finally {

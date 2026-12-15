@@ -8,7 +8,7 @@ import { test } from 'node:test'
 import { agentBody } from '../src/core/marker.ts'
 import { renderSummary } from '../src/core/review.ts'
 import { summaryProblem } from '../src/core/summary.ts'
-import { anchorFor, changed as prChanged, parsePointer, phaseOf, placeFor, PROBE_MAX_MS, PROBE_WAIT_MS, readSummary, safeUrl, short, start, type Env } from './review.ts'
+import { agentParts, anchorFor, changed as prChanged, CUT_NOTE, parsePointer, phaseOf, placeFor, PROBE_MAX_MS, PROBE_WAIT_MS, readSummary, safeUrl, short, start, type Env } from './review.ts'
 
 class FNode {
   childNodes: FNode[] = []
@@ -2305,4 +2305,43 @@ test('a comment the worker cut has a button to the whole of it on the host; a wh
   assert.equal(buttons.length, 2)
   for (const b of buttons) await b.fire('click')
   assert.deepEqual(t.opened, ['https://github.com/x#1', 'https://github.com/x#2'])
+})
+
+// ---- Final pass ----
+test('a cut agent comment: a code block whose end was cut is code to the end, never prose and never a suggestion; the note follows it', () => {
+  const cut = (body: string) => `${body}\n\n${CUT_NOTE}`
+  // A code block cut in the middle: its backslashes are kept, and it is not read as prose.
+  assert.deepEqual(agentParts(cut('Look at this.\n\n```ts\nconst re = /\\[a\\]/\nmore')), [
+    { kind: 'text', text: 'Look at this.' },
+    { kind: 'code', text: 'const re = /\\[a\\]/\nmore' },
+    { kind: 'text', text: CUT_NOTE },
+  ])
+  // Code that quotes a suggestion block, with its own end cut off: no "Suggested change" the agent did not make.
+  const quoted = agentParts(cut('See:\n\n````md\n```suggestion\nreturn x\n```\nand more'))
+  assert.equal(quoted.some((p) => p.kind === 'suggestion'), false)
+  assert.deepEqual(quoted.map((p) => p.kind), ['text', 'code', 'text'])
+  // A long suggestion cut inside its fence is code, not a suggestion.
+  assert.deepEqual(agentParts(cut('Fix:\n\n```suggestion\nconst a = 1\nconst b')).map((p) => p.kind), ['text', 'code', 'text'])
+  // Whole comments are read as before.
+  assert.deepEqual(agentParts('Fix:\n\n```suggestion\nconst a = 1\n```').map((p) => p.kind), ['text', 'suggestion'])
+})
+
+test('a comment write that got no answer says it may have been posted, never "Not sent"', async () => {
+  const why = 'POST github.com failed: no answer in time. It may have been posted: look on the host before you send it again.'
+  const t = await open({ 'comment.post': () => { throw new Error(why) } })
+  await byClass(t.root, 'line')[2]!.fire('click')
+  const area = byTag(t.root, 'textarea')[0]!
+  area.value = 'maybe posted'
+  await area.fire('input')
+  await byTag(t.root, 'form')[0]!.fire('submit')
+  await settle()
+  const err = byClass(t.root, 'err')[0]!.textContent
+  assert.ok(err.startsWith(`${why} Your text is kept.`), err)
+  assert.ok(!err.includes('Not sent'))
+})
+
+test("the tab's cut note is the worker's, word for word", () => {
+  const worker = readFileSync(new URL('../src/handlers/pulls.ts', import.meta.url), 'utf8')
+  assert.ok(worker.includes('[The rest of the ${what} is not shown. Open it on the host.]'))
+  assert.equal(CUT_NOTE, '[The rest of the comment is not shown. Open it on the host.]')
 })

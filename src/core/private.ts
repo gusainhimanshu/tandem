@@ -13,6 +13,15 @@ const slashes = (s: string) => oneLine(s).replace(/[\\/]+/g, '/')
 
 // Starts only where a word starts, so that a long line from a stranger costs one pass.
 const EMAIL = /(?<![a-z0-9._%+'-])[a-z0-9._%+'-]+@(?:[a-z0-9-]+\.)+[a-z]{2,}/g
+// An address as found, without a quote, plus or minus in front of it (a diff line starts with + or -).
+const bare = (address: string) => address.replace(/^[^a-z0-9]+/, '')
+// Addresses that are never anyone's private value: git@<host>, the documentation domains, the hosts' no-reply addresses.
+const PUBLIC = /^git@|@(?:[a-z0-9-]+\.)*(?:example\.(?:com|org|net)|users\.noreply\.github\.com|noreply\.gitlab\.com)$|^noreply@(?:github\.com|gitlab\.com|bitbucket\.org)$/
+// The person's own sign-in address is never ignored, wherever it is.
+const ignored = (address: string, known: Set<string>, own?: string) => known.has(bare(address)) || (PUBLIC.test(bare(address)) && bare(address) !== own)
+// Fixed words of a submission (a bullet's topic, a comment's side, the recommendation): never part of an address, so
+// they are not joined to the text around them ("risk" + "@app.route has no auth check" is no address).
+const FIXED = new Set(['topic', 'side', 'recommendation', 'lang'])
 
 // Names and folders too short or too common to be looked for: every second review would be held.
 const MIN = 4
@@ -25,12 +34,13 @@ const word = (s: string) => new RegExp(`(?<![\\p{L}\\p{M}\\p{N}])${s.replace(/[.
 
 // Each string of the submission, then all of them joined in their order, then joined field by field (all bullet texts,
 // all comment texts…), so that a value split over two fields is found too. The addresses the pull request shows are out.
-function pieces(value: unknown, known: Set<string>): string[] {
+function pieces(value: unknown, known: Set<string>, own?: string): string[] {
   const all: string[] = []
   const byKey = new Map<string, string[]>()
   const walk = (v: unknown, key: string): void => {
     if (typeof v === 'string') {
-      const text = clean(v).replace(EMAIL, (address) => (known.has(address) ? ' ' : address))
+      if (FIXED.has(key)) return
+      const text = clean(v).replace(EMAIL, (address) => (ignored(address, known, own) ? ' ' : address))
       // Code that starts with a decorator (@app.route) is no second half of an address.
       const part = (key === 'code' || key === 'suggestion') && text.startsWith('@') ? `\n${text}` : text
       all.push(part)
@@ -43,13 +53,13 @@ function pieces(value: unknown, known: Set<string>): string[] {
 
 // Which kind of private value the submission holds, in words, or null.
 export function privateIn(submission: unknown, { email, user, paths }: Private, shown: Shown): string | null {
-  const addresses = new Set(shown.texts.flatMap((t) => clean(t).match(EMAIL) ?? []))
-  const texts = pieces(submission, addresses)
+  const addresses = new Set(shown.texts.flatMap((t) => (clean(t).match(EMAIL) ?? []).map(bare)))
   const own = email === undefined ? undefined : clean(email)
+  const texts = pieces(submission, addresses, own)
   if (own && !addresses.has(own)) {
     if (texts.some((t) => oneLine(t).includes(own))) return 'your sign-in email address'
   }
-  if (texts.some((t) => t.match(EMAIL))) return 'an email address that the pull request does not show'
+  if (texts.some((t) => (t.match(EMAIL) ?? []).some((a) => !ignored(a, addresses, own)))) return 'an email address that the pull request does not show'
   for (const [kind, path] of paths) {
     const p = slashes(clean(path)).replace(/\/$/, '')
     if (wanted(p) && texts.some((t) => slashes(t).includes(p))) return kind

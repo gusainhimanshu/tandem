@@ -5,7 +5,8 @@ export type Json = null | boolean | number | string | Json[] | { [key: string]: 
 
 export type RunResult = { code: number | string | null; stdout: string; stderr: string } // code 0 = ok; 'ENOENT' = no such program
 // Started with execFile, never through a shell; `input` goes to stdin.
-export type Run = (cmd: string, args: string[], options?: { cwd?: string; input?: string; timeoutMs?: number }) => Promise<RunResult>
+// withoutEnv: variables of the worker's environment the program must not get (names compared without case, as Windows does).
+export type Run = (cmd: string, args: string[], options?: { cwd?: string; input?: string; timeoutMs?: number; withoutEnv?: string[] }) => Promise<RunResult>
 
 export type Workspace = { id: string; kind: 'worktree' | 'folder'; path: string; branch: string | null; hostId: string | null }
 

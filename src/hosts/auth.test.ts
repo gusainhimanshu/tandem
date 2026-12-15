@@ -41,7 +41,7 @@ function fakeDeps(o: Options = {}) {
       protection: async () => o.protection ?? 'os-keyring'
     },
     settings: { get: async () => undefined },
-    run: async (cmd: string, args: string[], options: { input?: string } = {}) => {
+    run: async (cmd: string, args: string[], options: { input?: string; withoutEnv?: string[] } = {}) => {
       runs.push({ cmd, args, input: options.input })
       if (args[0] === 'auth') return cli(cmd === 'gh' ? o.gh : o.glab)
       if (cmd === 'git') {
@@ -445,4 +445,24 @@ test('Forget does not say done when the keychain cannot be read; with no keychai
       assert.deepEqual(await f.deps.storage.get('hosts'), [])
     }
   }
+})
+
+test('glab gets no GitLab token from the environment for a host the person added; gitlab.com is unchanged', async () => {
+  const f = fakeDeps({ glab: 'in' })
+  const seen: { host: string; withoutEnv?: string[] }[] = []
+  const inner = f.deps.run
+  f.deps.run = async (cmd, args, options = {}) => {
+    if (cmd === 'glab') seen.push({ host: args[args.indexOf('--hostname') + 1]!, withoutEnv: options.withoutEnv })
+    return inner(cmd, args, options)
+  }
+  const auth = createAuth(f.deps)
+  await auth.addHost({ webUrl: 'https://git.fixture.test' })
+  await auth.status()
+  const added = seen.filter((s) => s.host === 'git.fixture.test')
+  assert.ok(added.length > 0 && added.every((s) => ['GITLAB_TOKEN', 'GITLAB_ACCESS_TOKEN', 'OAUTH_TOKEN'].every((n) => s.withoutEnv?.includes(n))), JSON.stringify(added))
+  assert.ok(seen.filter((s) => s.host === 'gitlab.com').every((s) => s.withoutEnv === undefined), 'gitlab.com: as before')
+  // The API calls through glab for that host go without them too.
+  const transportRuns = seen.length
+  await (await auth.adapter({ kind: 'gitlab', host: 'git.fixture.test', path: 'g/p' })).me().catch(() => {})
+  assert.ok(seen.slice(transportRuns).every((s) => s.withoutEnv?.includes('GITLAB_TOKEN')), JSON.stringify(seen.slice(transportRuns)))
 })

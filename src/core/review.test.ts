@@ -399,6 +399,24 @@ test("a result that holds the person's email, user name or folders ends the run,
 
 const nothing = { names: [], texts: [] }
 
+test('the email rule holds no honest review: a mark in front, fixed words before a decorator, and addresses that are never private', () => {
+  const me = { user: 'zzzz', paths: [] }
+  const other = 'an email address that the pull request does not show'
+  // The address is shown, with a quote, plus or minus in front of it, on either side.
+  const marked = { names: [], texts: ["const to = 'ops@corp.invalid'", '+ops@corp.invalid is the new list', '-old@corp.invalid'] }
+  for (const text of ['Mail goes to ops@corp.invalid now', "'ops@corp.invalid'", '+ops@corp.invalid', 'old@corp.invalid was removed']) assert.equal(privateIn({ text }, me, marked), null, text)
+  // A fixed word (a topic, a side, the recommendation) is no first half of an address.
+  assert.equal(privateIn({ bullets: [{ topic: 'risk', text: '@app.route has no auth check' }] }, me, nothing), null, 'risk + @app.route')
+  assert.equal(privateIn({ comments: [{ side: 'new', text: '@pytest.fixture is shared' }], recommendation: 'comment' }, me, nothing), null, 'new + @pytest.fixture')
+  assert.equal(privateIn({ bullets: [{ topic: 'check', text: '@angular.core is pinned' }] }, me, nothing), null)
+  // Never private: git@<host>, the documentation domains, the hosts' no-reply addresses.
+  for (const text of ['clone git@github.com:o/r.git', 'git@gitlab.example.invalid:g/p', 'use foo@example.com in tests', 'a@sub.example.org and b@example.net', '12345+someone@users.noreply.github.com', 'noreply@github.com', 'noreply@bitbucket.org', 'x@noreply.gitlab.com'])
+    assert.equal(privateIn({ text }, me, nothing), null, text)
+  // Everything else in the rule stays.
+  for (const text of ['write to ops@corp.invalid', "'ops@corp.invalid'", 'someone@github.com', 'reply@notexample.com', 'x@example.com.evil.invalid']) assert.equal(privateIn({ text }, me, nothing), other, text)
+  assert.equal(privateIn({ text: 'pelican.person@example.com' }, { ...me, email: 'pelican.person@example.com' }, nothing), 'your sign-in email address', 'the person\'s own address is held even at example.com')
+})
+
 test('an email address the pull request shows holds no review; any other does, with or without knowing the person\'s', () => {
   const known = { email: 'pelican.person@example.invalid', user: 'zzzz', paths: [] }
   const unknown = { user: 'zzzz', paths: [] } // signed in with a token: Claude Code names no address
@@ -1361,6 +1379,21 @@ test("a run's folder goes when the run ends, however it ends, and old ones go at
   await gone(TEMP, 2)
   assert.deepEqual(folders(TEMP).sort(), ['fresh', 'no-mark'])
   for (const path of elsewhere) assert.ok(existsSync(join(path, 'made-by-tandem')), path)
+})
+
+test("a run's folder without Tandem's mark is not removed when the run ends", async () => {
+  rmSync(parentIn(TEMP), { recursive: true, force: true })
+  const w = world()
+  const s = await worker(w)
+  await s.run()
+  const [name] = folders(TEMP)
+  const folder = join(parentIn(TEMP), name!)
+  rmSync(join(folder, 'made-by-tandem'))
+  writeFileSync(join(folder, 'keep.txt'), 'not Tandem\'s')
+  await s.submit()
+  await new Promise((r) => setTimeout(r, 300))
+  assert.ok(existsSync(join(folder, 'keep.txt')), 'a folder with no mark stays')
+  rmSync(folder, { recursive: true, force: true })
 })
 
 test('only this user can write where the script is', async () => {

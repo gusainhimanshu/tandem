@@ -1,4 +1,4 @@
-/* The review tab, Risk first. Tokens from looks/shared/base.css; layout from looks/risk-first/review.html.
+/* The review tab, Risk first (docs/looks/README.md): Orca's theme variables plus the four hues Tandem adds.
    Orca puts a light or dark class on <html>; color-scheme follows it so light-dark() works. */
 :root { color-scheme: light; }
 html.dark { color-scheme: dark; }

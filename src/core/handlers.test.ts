@@ -902,3 +902,11 @@ test("pr.get: a stranger's long comments, however sized, do not push a later sho
   assert.deepEqual(out.summary, summary)
   assert.ok(out.moreComments! > 0)
 })
+
+test('a comment author\'s login over 1,000 characters is cut like the other long fields', async () => {
+  const long = 'x'.repeat(5000)
+  const threads = [{ id: 't', outdated: false, resolved: false, comments: [comment('fine', long)] }]
+  const out = await createPulls(fakeDeps([]).deps, async () => fakeAdapter({ threads: async () => ({ threads, more: 0 }) })).get({ ref })
+  const login = out.threads[0]!.comments[0]!.login
+  assert.ok(login.length < 1100 && login.startsWith('x'.repeat(1000)) && login.endsWith('[cut: open it on the host]'), String(login.length))
+})
