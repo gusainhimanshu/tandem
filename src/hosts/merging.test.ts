@@ -314,3 +314,42 @@ test("Bitbucket: the head is read as the last thing before the merge; a push at 
     } else assert.equal(outcome, 'merged', 'a push after the last read')
   }
 })
+
+test("GitLab's usual 405 body, \"405 Method Not Allowed\", is no words: a draft and a missing approval get their reason", async () => {
+  const usual = json(405, { message: '405 Method Not Allowed' }) // GitLab's documentation and source
+  await assert.rejects(gitlab(gl({ merge: usual, status: 'draft_status' }).transport).merge(glRef, H, 'merge'), (e: Error) => e.message === 'GitLab did not merge it. It is a draft.')
+  await assert.rejects(gitlab(gl({ merge: usual, status: 'not_approved' }).transport).merge(glRef, H, 'merge'), (e: Error) => e.message === 'GitLab did not merge it. It needs an approval first.')
+})
+
+test('on every host, text that only repeats the status or its standard phrase is no words; real words are kept', async () => {
+  const { ownWords } = await import('./adapter.ts')
+  for (const said of ['405 Method Not Allowed', 'Method Not Allowed', '405', 'method not allowed.', ' 405: Method Not Allowed '])
+    assert.equal(ownWords(405, said), '', said)
+  assert.equal(ownWords(409, '409 Conflict'), '')
+  assert.equal(ownWords(405, 'Pull Request is not mergeable'), 'Pull Request is not mergeable')
+  assert.equal(ownWords(405, '405 Branch cannot be merged'), '405 Branch cannot be merged')
+  await assert.rejects(github(gh({ merge: json(405, { message: 'Method Not Allowed' }) }).transport).merge(ghRef, H, 'merge'), (e: Error) => /answered 405$/.test(e.message))
+  await assert.rejects(bitbucket(bb({ merge: json(405, { type: 'error', error: { message: '405 Method Not Allowed' } }) }).transport).merge(bbRef, H, 'merge_commit'), (e: Error) => /answered 405$/.test(e.message))
+})
+
+test('a 408 after the merge call was sent is pending on every host', async () => {
+  const late = json(408, { message: 'Request Timeout' })
+  assert.deepEqual(await github(gh({ merge: late }).transport).merge(ghRef, H, 'merge'), { outcome: 'pending' })
+  assert.deepEqual(await gitlab(gl({ merge: late }).transport).merge(glRef, H, 'merge'), { outcome: 'pending' })
+  assert.deepEqual(await bitbucket(bb({ merge: late }).transport).merge(bbRef, H, 'merge_commit'), { outcome: 'pending' })
+})
+
+test("every 4xx refusal of a merge shows the host's own words, on each host, and never the request path", async () => {
+  for (const status of [400, 401, 404, 406, 422]) {
+    const said = (e: Error) => e.message.includes('Validation Failed') && !e.message.includes('/repos') && !e.message.includes('/projects') && !e.message.includes('/repositories')
+    await assert.rejects(github(gh({ merge: json(status, { message: 'Validation Failed' }) }).transport).merge(ghRef, H, 'merge'), said, `GitHub ${status}`)
+    await assert.rejects(gitlab(gl({ merge: json(status, { message: 'Validation Failed' }) }).transport).merge(glRef, H, 'merge'), said, `GitLab ${status}`)
+    await assert.rejects(bitbucket(bb({ merge: json(status, { type: 'error', error: { message: 'Validation Failed' } }) }).transport).merge(bbRef, H, 'merge_commit'), said, `Bitbucket ${status}`)
+  }
+  await assert.rejects(gitlab(gl({ merge: json(404, { message: '404 Merge request Not Found' }) }).transport).merge(glRef, H, 'merge'), (e: Error) => e.message === 'GitLab answered 404: 404 Merge request Not Found')
+})
+
+test('GitLab: a head pipeline that names the head but no status is unknown, not a failed check', async () => {
+  const m = await gitlab(gl({ mr: { head_pipeline: { sha: H } } }).transport).merging(glRef, pr())
+  assert.match((m.checks as { problem: string }).problem, /did not say the state/)
+})

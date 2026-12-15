@@ -4,7 +4,7 @@ import type { Json } from '../core/deps.ts'
 import { parsePatch } from '../core/diff.ts'
 import { readMarker } from '../core/marker.ts'
 import type { ChangedFile, Checks, Comment, PullRequestRef, Repo, Row, Thread, Verdict } from '../core/model.ts'
-import { countChecks, refusedByHost, type HostAdapter, type MakeAdapter, type OpenPull } from './adapter.ts'
+import { countChecks, ownWords, refusedByHost, type HostAdapter, type MakeAdapter, type OpenPull } from './adapter.ts'
 import { CONTEXT, THREAD_PAGES } from './github.ts'
 import { HostError, type Request, type Response, type Transport } from './transport.ts'
 
@@ -110,7 +110,7 @@ function waitFor({ status, headers }: Response): number | undefined {
 
 // GitLab's own words for a refusal, so the person sees it as it is: on one line, at most 300 characters.
 function refusal({ status, body }: Response): string {
-  if (![400, 401, 403, 405, 406, 409, 422].includes(status)) return ''
+  if (status < 400 || status >= 500) return ''
   let json: any
   try {
     json = JSON.parse(body)
@@ -119,7 +119,7 @@ function refusal({ status, body }: Response): string {
   }
   const said = json?.error_description ?? json?.message ?? json?.error
   const words = (typeof said === 'string' ? said : said ? JSON.stringify(said) : '').replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 300)
-  return words ? `: ${words}` : ''
+  return ownWords(status, words) ? `: ${words}` : ''
 }
 
 // 19.3 as 19003; NaN when it is not a version.
@@ -512,6 +512,7 @@ export const gitlab: MakeAdapter = (transport: Transport): HostAdapter => {
         pipeline === null ? { failed: 0, running: 0, passed: 0 }
         : !pipeline || typeof pipeline !== 'object' ? { problem: 'GitLab did not show this merge request’s pipeline.' }
         : str(pipeline.sha) !== pr.head.sha ? { problem: 'GitLab’s latest pipeline here is not for this commit (a merged results pipeline, perhaps), so Tandem cannot say.' }
+        : typeof pipeline.status !== 'string' ? { problem: 'GitLab did not say the state of this commit’s pipeline.' }
         : countChecks([{ state: pipeline.status }])
       const off = project?.merge_trains_enabled === true
         ? `${pr.base.branch} merges through GitLab's merge queue. Tandem does not add to a queue: merge on GitLab.`
@@ -533,9 +534,10 @@ export const gitlab: MakeAdapter = (transport: Transport): HostAdapter => {
       } catch (error) {
         if (!refusedByHost(error)) return { outcome: 'pending' } // sent, and no clear answer
         // GitLab's own words come first; only a refusal with none gets its reason from detailed_merge_status.
-        if (!(error as HostError).message.endsWith(`answered ${(error as HostError).status}`) || (error as HostError).status === 429) throw error
+        const { message, status: code } = error as HostError
+        if (!message.endsWith(`answered ${code}`) || code === 429) throw new HostError(message.replace(/^GitLab .*? answered/, 'GitLab answered'), code) // no request path
         const status = await get(path).then((m) => m?.detailed_merge_status, () => undefined)
-        throw new HostError(`GitLab did not merge it. ${whyNotMerged(status)}`, (error as HostError).status)
+        throw new HostError(`GitLab did not merge it. ${whyNotMerged(status)}`, code)
       }
       return answer?.state === 'merged' ? { outcome: 'merged', head: headSha } : { outcome: 'pending' }
     },

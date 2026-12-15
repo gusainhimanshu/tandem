@@ -2,7 +2,7 @@
 // threads, comment, editComment, context, approve, requestChanges, awaitingMyReview. Calls are the ones docs/domain.md names.
 import type { Json } from '../core/deps.ts'
 import type { Anchor, ChangedFile, Checks, Comment, PullRequest, PullRequestRef, Repo, Row, Thread, Verdict } from '../core/model.ts'
-import { countChecks, refusedByHost, type HostAdapter, type MakeAdapter, type OpenPull } from './adapter.ts'
+import { countChecks, ownWords, refusedByHost, type HostAdapter, type MakeAdapter, type OpenPull } from './adapter.ts'
 import { HostError, type Request, type Response, type Transport } from './transport.ts'
 
 const API = 'https://api.github.com'
@@ -84,7 +84,7 @@ function waitFor({ status, headers, body }: Response): number | undefined {
 // GitHub's own words for a 403, 405, 409 or 422 (such as "Can not approve your own pull request", "Pull Request is not
 // mergeable"), so the person sees the
 // host's refusal as it is: its `errors`, else its `message`, on one line, at most 300 characters.
-function refusal(body: string): string {
+function refusal(body: string, status: number): string {
   let json: any
   try {
     json = JSON.parse(body)
@@ -93,7 +93,7 @@ function refusal(body: string): string {
   }
   const errors = Array.isArray(json?.errors) ? json.errors.map((e: any) => (typeof e === 'string' ? e : str(e?.message))).filter(Boolean) : []
   const words = (errors.length > 0 ? errors.join('; ') : str(json?.message)).replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 300)
-  return words ? `: ${words}` : ''
+  return ownWords(status, words) ? `: ${words}` : ''
 }
 
 const WAYS = [
@@ -125,7 +125,7 @@ export const github: MakeAdapter = (transport: Transport): HostAdapter => {
     const response = await transport(request)
     if (response.status < 200 || response.status > 299) {
       const retryAfter = waitFor(response)
-      const words = [403, 405, 409, 422].includes(response.status) ? refusal(response.body) : ''
+      const words = response.status >= 400 && response.status < 500 ? refusal(response.body, response.status) : ''
       throw new HostError(`GitHub ${request.method} ${request.path.split('?')[0]} answered ${response.status}${words}`, response.status, retryAfter)
     }
     let json: any
@@ -419,7 +419,8 @@ export const github: MakeAdapter = (transport: Transport): HostAdapter => {
       const answer = await send({ method: 'PUT', path: `${prPath(ref)}/merge`, body: { sha: headSha, merge_method: way } }).then(
         (r) => r.json,
         (error) => {
-          if (refusedByHost(error)) throw error
+          // A refusal in GitHub's words, without the request path: the person reads it.
+          if (refusedByHost(error)) throw new HostError((error as HostError).message.replace(/^GitHub .*? answered/, 'GitHub answered'), (error as HostError).status)
           return null // sent, and no clear answer: GitHub has not said
         }
       )

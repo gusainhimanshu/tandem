@@ -321,10 +321,10 @@ test('an approval whose comment is not posted is taken back, so none stands with
   assert.equal(asked.undone, false)
 })
 
-test("Bitbucket's own words are shown for a refusal (400, 403, 409, 422) and for nothing else", async () => {
+test("Bitbucket's own words are shown for every 4xx refusal and for nothing else", async () => {
   for (const status of [400, 403, 409, 422, 401, 404, 429, 500, 503]) {
     const error: HostError = await bitbucket(fake(() => fail(status, 'the words')).transport).me().then(() => assert.fail('not refused'), (e) => e)
-    assert.equal(error.message.includes('the words'), [400, 403, 409, 422].includes(status), String(status))
+    assert.equal(error.message.includes('the words'), status >= 400 && status < 500, String(status))
   }
 })
 

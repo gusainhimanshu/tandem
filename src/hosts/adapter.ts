@@ -1,6 +1,7 @@
 // The HostAdapter interface (docs/architecture.md, "One model, three hosts"). Every call is the one
 // named for that host in docs/domain.md; host quirks stay inside the adapter that has them.
 import type { Anchor, ChangedFile, Comment, Merging, MergeOutcome, PullRequest, PullRequestRef, Repo, Row, Thread } from '../core/model.ts'
+import { STATUS_CODES } from 'node:http'
 import { HostError, type Transport } from './transport.ts'
 
 // headSha as the host's list gives it: Bitbucket's has 12 characters.
@@ -69,4 +70,12 @@ export function countChecks(states: { state: unknown; count?: unknown }[]): { fa
 
 // After a merge call has been sent, only a host's 4xx answer is a refusal. Anything else (no answer, a lost gh or glab
 // connection, a 5xx, a 2xx Tandem cannot read) may have merged, so it is "the host has not said", never "refused".
-export const refusedByHost = (error: unknown): boolean => error instanceof HostError && error.status >= 400 && error.status < 500
+// 408 is the host saying it timed out waiting: it may still have merged, so it is pending too.
+export const refusedByHost = (error: unknown): boolean => error instanceof HostError && error.status >= 400 && error.status < 500 && error.status !== 408
+
+// A host's words for a refusal, or '' when they only repeat the status: "405 Method Not Allowed" (GitLab's usual 405 body)
+// says nothing, so the caller then asks the host why, where it can.
+export function ownWords(status: number, words: string): string {
+  const rest = words.toLowerCase().replace(String(status), '').replace((STATUS_CODES[status] ?? '').toLowerCase(), '')
+  return /[a-z0-9]/.test(rest) ? words : ''
+}

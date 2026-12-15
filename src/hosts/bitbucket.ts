@@ -2,7 +2,7 @@
 // everywhere (me, a comment's author, a reviewer): nicknames are neither unique nor fixed.
 import type { Json } from '../core/deps.ts'
 import type { Anchor, ChangedFile, Checks, Comment, PullRequest, PullRequestRef, Repo, Row, Verdict } from '../core/model.ts'
-import { countChecks, type HostAdapter, type MakeAdapter, type OpenPull } from './adapter.ts'
+import { countChecks, ownWords, type HostAdapter, type MakeAdapter, type OpenPull } from './adapter.ts'
 import { CONTEXT } from './github.ts'
 import { HostError, type Request, type Transport } from './transport.ts'
 
@@ -100,10 +100,10 @@ const STRATEGIES: Record<string, string> = {
 export const STATUS_PAGES = 2 // of 100 build statuses
 
 // Bitbucket's own words for a refusal, on one line, at most 300 characters.
-function refusal(text: string): string {
+function refusal(text: string, status: number): string {
   try {
     const words = str(JSON.parse(text)?.error?.message).replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 300)
-    return words ? `: ${words}` : ''
+    return ownWords(status, words) ? `: ${words}` : ''
   } catch {
     return ''
   }
@@ -134,7 +134,7 @@ export const bitbucket: MakeAdapter = (transport: Transport): HostAdapter => {
     const { status } = response
     if (status < 200 || status > 299) {
       const wait = Number(response.headers['retry-after'] ?? NaN)
-      const words = [400, 403, 409, 422].includes(status) ? refusal(response.body) : ''
+      const words = status >= 400 && status < 500 ? refusal(response.body, status) : ''
       throw new HostError(`Bitbucket ${request.method} ${request.path.split('?')[0]} answered ${status}${words}`, status, status !== 429 ? undefined : wait >= 0 ? wait : 60)
     }
     return response.body
@@ -413,10 +413,11 @@ export const bitbucket: MakeAdapter = (transport: Transport): HostAdapter => {
       // call, and nothing else is awaited between them. What stays open is T16's Bitbucket window.
       await stillAt(ref, headSha)
       const response = await transport({ method: 'POST', path: `${prPath(ref)}/merge`, body: { merge_strategy: way } }).catch(() => null)
-      // Sent: only a 4xx, or 503 (Bitbucket could not check its queue, so it did not merge), is a refusal.
-      if (response !== null && ((response.status >= 400 && response.status < 500) || response.status === 503)) {
-        const words = refusal(response.body)
-        throw new HostError(`Bitbucket POST ${prPath(ref)}/merge answered ${response.status}${words}`, response.status)
+      // Sent: only a 4xx but 408 (a timeout: it may have merged), or 503 (Bitbucket could not check its queue, so it did not
+      // merge), is a refusal.
+      if (response !== null && ((response.status >= 400 && response.status < 500 && response.status !== 408) || response.status === 503)) {
+        const words = refusal(response.body, response.status)
+        throw new HostError(`Bitbucket answered ${response.status}${words}`, response.status) // no request path for the person
       }
       if (response === null || response.status < 200 || response.status > 299 || response.status === 202) return { outcome: 'pending' }
       let pr: any
