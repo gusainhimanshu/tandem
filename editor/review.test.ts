@@ -723,6 +723,8 @@ test("the tab's content security policy: scripts only its own file, Trusted Type
   assert.equal(rules['script-src-elem'] ?? rules['script-src-attr'] ?? rules['worker-src'], undefined, 'no other script rule')
   assert.ok(!/\*|https?:|unsafe-eval|wasm-unsafe-eval/.test(csp), csp)
   assert.equal(csp.match(/unsafe-inline/g)!.length, 1, 'unsafe-inline only in style-src')
+  // The whole policy, exactly: a repeated or added directive (the browser keeps the first of a repeat) fails here.
+  assert.equal(csp, "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; require-trusted-types-for 'script'; base-uri 'none'; form-action 'none'")
 })
 
 // ---- Task 8: the summary, the risk block and the decision bar. ----
