@@ -10,7 +10,7 @@ import type { ChangedFile, HostKind, PullRequest, PullRequestRef, Repo, ReviewSt
 import { repoFromRemote } from '../core/repos.ts'
 import { runKey } from '../core/review.ts'
 import { nextCheckAt } from '../core/triggers.ts'
-import type { HostAdapter } from '../hosts/adapter.ts'
+import type { HostAdapter, OpenPull } from '../hosts/adapter.ts'
 import { authFor } from '../hosts/auth.ts'
 import { HostError } from '../hosts/transport.ts'
 import { reviewsOf } from './review.ts'
@@ -74,11 +74,16 @@ export function pointerName(ref: PullRequestRef): string {
   return name
 }
 
-// prs.list answers within ALL_MS (Orca gives a panel request 30 s): at most LOOKUPS workspaces at once, each
-// given EACH_MS, the focused workspace first.
-// The waiting list is asked for at the same time: each host has EACH_MS for its list, then the rows' reviews ALL_MS.
+// prs.list knows the user's own pull requests within ALL_MS (Orca gives a panel request 30 s): git says each workspace's
+// repository, for at most half of it, then each repository is asked about all its branches at once. At most LOOKUPS git
+// reads, and LOOKUPS questions to one host, at a time, each given EACH_MS, the focused workspace first.
+// The waiting list is asked for at the same time: each host has EACH_MS for its list. Then the rows' reviews, ALL_MS.
 // LISTS and LIST_BYTES bound the file lists kept for pr.file: pull requests, and the size of their patches.
 export const LIST_LIMITS = { LOOKUPS: 8, EACH_MS: 6_000, ALL_MS: 10_000, LISTS: 20, LIST_BYTES: 32 * 1024 * 1024 }
+// Orca takes a request's answer of at most 1 MiB of JSON (docs/platform.md). This leaves room for what is not counted.
+export const ANSWER_BYTES = 900 * 1024
+const bytesOf = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
+
 // The self-hosted GitLabs the user added.
 export async function gitlabHosts(deps: Pick<Deps, 'storage'>): Promise<string[]> {
   const added = await deps.storage.get('hosts')
@@ -96,20 +101,23 @@ export function createPulls(
   deps: Deps,
   adapterFor: (repo: Repo) => Promise<HostAdapter>,
   focused: () => Promise<string | undefined> = async () => undefined,
-  given: Partial<typeof LIST_LIMITS> = LIST_LIMITS
+  given: Partial<typeof LIST_LIMITS> = LIST_LIMITS,
+  show: (workspaceId: string) => Promise<unknown> = async () => {}
 ) {
   const limits = { ...LIST_LIMITS, ...given }
-  // Local workspaces with the repository their origin remote points at.
-  async function localRepos(): Promise<{ ws: Workspace; repo: Repo | null }[]> {
+  // Local workspaces, `first` in front, with the repository their origin remote points at: null for none on a host Tandem
+  // knows, undefined when git did not say in time.
+  async function localRepos(first?: string, allMs = limits.ALL_MS): Promise<{ ws: Workspace; repo: Repo | null | undefined }[]> {
     const added = await gitlabHosts(deps)
     // On this machine: 'local' for a worktree, null for a project-group folder. Not SSH or a remote runtime.
-    const local = (await deps.workspaces()).filter((w) => w.hostId === null || w.hostId === 'local')
-    return Promise.all(
-      local.map(async (ws) => {
-        const remote = await deps.run('git', ['remote', 'get-url', 'origin'], { cwd: ws.path, timeoutMs: 10_000 })
-        return { ws, repo: remote.code === 0 ? repoFromRemote(remote.stdout.trim(), added) : null }
-      })
-    )
+    const local = (await deps.workspaces()).filter((w) => w.hostId === null || w.hostId === 'local').sort((x, y) => Number(y.id === first) - Number(x.id === first))
+    const msOf = (ws: Workspace) => (ws.id === first ? limits.ALL_MS : limits.EACH_MS) // the focused workspace may use all there is
+    const repos = await each(local, 'a workspace', msOf, async (ws, ms) => {
+      const remote = await deps.run('git', ['remote', 'get-url', 'origin'], { cwd: ws.path, timeoutMs: ms })
+      if (remote.code === null) throw new HostError('timed out')
+      return remote.code === 0 ? repoFromRemote(remote.stdout.trim(), added) : null
+    }, allMs)
+    return local.map((ws, i) => ({ ws, repo: repos[i] }))
   }
 
   async function filesOf(ref: PullRequestRef) {
@@ -134,8 +142,8 @@ export function createPulls(
   const listKey = (ref: PullRequestRef) => `${ref.kind}:${ref.host}/${ref.path}#${ref.number}`.toLowerCase()
 
   // At most LOOKUPS at once, each within its own limit. Each item ends in exactly one state: an answer, or undefined: a
-  // timeout, an error, or still running at ALL_MS. Nothing arriving later changes the answer.
-  async function each<T, R>(items: T[], what: string, msOf: (item: T) => number, work: (item: T, ms: number) => Promise<R>): Promise<(R | undefined)[]> {
+  // timeout, an error, or still running at allMs. Nothing arriving later changes the answer.
+  async function each<T, R>(items: T[], what: string, msOf: (item: T) => number, work: (item: T, ms: number) => Promise<R>, allMs = limits.ALL_MS): Promise<(R | undefined)[]> {
     const found: (R | undefined)[] = items.map(() => undefined)
     let next = 0
     let due = false
@@ -149,52 +157,104 @@ export function createPulls(
         )
       }
     }
-    await within(limits.ALL_MS, Promise.all(Array.from({ length: Math.min(limits.LOOKUPS, items.length) }, worker))).catch(() => {})
+    await within(allMs, Promise.all(Array.from({ length: Math.min(limits.LOOKUPS, items.length) }, worker))).catch(() => {})
     due = true
     return found
   }
 
   // The pull requests waiting for the user's review, on every host that is signed in and supported. Each host has its own
   // EACH_MS, its sign-in check included, so a slow one costs the others nothing.
-  async function awaiting(): Promise<{ rows: Row[]; complete: boolean }> {
+  async function awaiting(local: () => ReturnType<typeof localRepos> = localRepos): Promise<{ rows: Row[]; complete: boolean }> {
     const hosts: Repo[] = [
       { kind: 'github', host: 'github.com', path: '' },
       { kind: 'gitlab', host: 'gitlab.com', path: '' },
       { kind: 'bitbucket', host: 'bitbucket.org', path: '' },
       ...(await gitlabHosts(deps)).map((host): Repo => ({ kind: 'gitlab', host, path: '' }))
     ]
-    async function ask(host: Repo): Promise<{ rows: Row[]; complete: boolean }> {
+    async function ask(host: Repo, repos: Repo[]): Promise<{ rows: Row[]; complete: boolean }> {
       const adapter = await adapterFor(host).catch((error) => {
         if (error instanceof HostError) return null // not signed in: the panel's host list says so
         throw error
       })
       if (!adapter) return { rows: [], complete: true }
-      // Bitbucket alone has no list across repositories: it gets those open in Orca. The others get the host that is asked.
-      const repos = host.kind === 'bitbucket' ? (await localRepos()).flatMap(({ repo }) => (repo?.kind === 'bitbucket' ? [repo] : [])) : [host]
       return adapter.awaitingMyReview(repos.filter((r, i) => repos.findIndex((x) => sameRepo(x, r)) === i))
     }
     const lists = await Promise.all(
-      hosts.map((host) =>
-        within(limits.EACH_MS, ask(host)).catch((error) => {
+      hosts.map(async (host) => {
+        // Bitbucket alone has no list across repositories: it gets those open in Orca. The others get the host that is asked.
+        const repos = host.kind === 'bitbucket' ? (await local()).flatMap(({ repo }) => (repo?.kind === 'bitbucket' ? [repo] : [])) : [host]
+        return within(limits.EACH_MS, ask(host, repos)).catch((error) => {
           deps.log(`waiting list: ${host.host} not read: ${error instanceof HostError ? error.message : 'error'}`)
           return { rows: [], complete: false }
         })
-      )
+      })
     )
     return { rows: lists.flatMap((l) => l.rows), complete: lists.every((l) => l.complete) }
   }
 
-  // The waiting list with the state of each review. The pull request is read only when a finished review has to be matched
-  // with its head; a row whose state cannot be read is listed without one: it does wait.
-  async function waitingRows(): Promise<{ rows: Row[]; complete: boolean }> {
-    const { rows, complete } = await awaiting()
+  // The rows with the state of each review. The pull request is read only when a finished review has to be matched with a
+  // head that is not known in full; a row whose state cannot be read is listed without one.
+  async function withReviews(rows: (Row & { headSha?: string })[]): Promise<Row[]> {
     const reviews = reviewsOf(deps, adapterFor)
-    const read = await each(rows, 'a waiting pull request', () => limits.EACH_MS, async (row): Promise<Row> => {
-      let review = await reviews.state(row.ref, '') // queued or running, whatever the head
-      if (!review && (await deps.storage.get(runKey(row.ref))) !== null) review = await reviews.state(row.ref, (await (await adapterFor(row.ref)).pullRequest(row.ref)).head.sha)
+    const read = await each(rows, 'a pull request\'s review', () => limits.EACH_MS, async ({ headSha = '', ...row }): Promise<Row> => {
+      let review = await reviews.state(row.ref, headSha) // queued or running, whatever the head
+      if (!review && headSha.length < 40 && (await deps.storage.get(runKey(row.ref))) !== null) review = await reviews.state(row.ref, (await (await adapterFor(row.ref)).pullRequest(row.ref)).head.sha)
       return review ? { ...row, review } : row
     })
-    return { rows: rows.map((row, i) => read[i] ?? row), complete }
+    return rows.map(({ headSha: _, ...row }, i) => read[i] ?? row)
+  }
+
+  // The open pull request of each workspace's branch: undefined when that could not be found out, null for none.
+  async function ownPulls(local: { ws: Workspace; repo: Repo | null | undefined }[], first: string | undefined, left: () => number): Promise<(OpenPull | null | undefined)[]> {
+    const found = local.map(({ repo }): OpenPull | null | undefined => (repo === null ? null : undefined))
+    const repos = new Map<string, { repo: Repo; at: number[] }>() // `at`: its workspaces
+    local.forEach(({ repo }, i) => {
+      if (!repo) return
+      const key = `${repo.kind}:${repoKey(repo)}`
+      if (!repos.has(key)) repos.set(key, { repo, at: [] })
+      repos.get(key)!.at.push(i)
+    })
+    // A HostError names the call and status only; anything else is not repeated. Counted as not checked.
+    const failed = (repo: Repo) => (error: unknown) => {
+      deps.log(`prs.list: ${repo.host}/${repo.path} not checked: ${error instanceof HostError ? error.message : 'error'}`)
+      throw error
+    }
+    const msOf = (focus: boolean) => (focus ? limits.ALL_MS : limits.EACH_MS)
+    const askHost = async (mine: { repo: Repo; at: number[] }[]) => {
+      // One question per repository. Without it (an old GitLab), or for a branch it leaves open, the workspace is asked for alone.
+      const answers = await each(mine, 'a repository', ({ at }) => msOf(local[at[0]!]!.ws.id === first), async ({ repo, at }) => {
+        const ask = async () => (await (await adapterFor(repo)).pullRequestsForBranches?.(repo, [...new Set(at.map((i) => local[i]!.ws.branch!))])) ?? new Map<string, OpenPull[]>()
+        return ask().catch(failed(repo))
+      }, left())
+      const alone: number[] = []
+      mine.forEach(({ at }, k) => {
+        if (!answers[k]) return
+        for (const i of at) {
+          const open = answers[k]!.get(local[i]!.ws.branch!)
+          if (open && open.length < 2) found[i] = open[0] ?? null
+          else alone.push(i) // two for one branch: the workspace's head says which
+        }
+      })
+      const asked = await each(alone, 'a workspace', (i) => msOf(local[i]!.ws.id === first), async (i, ms): Promise<OpenPull | null> => {
+        const { ws } = local[i]!
+        const repo = local[i]!.repo!
+        const ask = async () => {
+          const head = await deps.run('git', ['rev-parse', 'HEAD'], { cwd: ws.path, timeoutMs: ms })
+          const adapter = await adapterFor(repo)
+          const ref = await adapter.pullRequestForBranch(repo, ws.branch!, head.code === 0 ? head.stdout.trim() : '')
+          if (!ref) return null
+          const pr = await adapter.pullRequest(ref)
+          // shortcut: the model carries no updated time, so such a row shows when it was listed.
+          return { ref: pr.ref, title: pr.title, updatedAt: deps.now(), headSha: pr.head.sha }
+        }
+        return ask().catch(failed(repo))
+      }, left())
+      alone.forEach((i, k) => (found[i] = asked[k]))
+    }
+    // Each host has its own places, so a dead one costs the others nothing.
+    const all = [...repos.values()]
+    await Promise.all([...new Set(all.map(({ repo }) => repo.host))].map((host) => askHost(all.filter(({ repo }) => repo.host === host))))
+    return found
   }
 
   return {
@@ -202,50 +262,28 @@ export function createPulls(
 
     // The open pull request of each local workspace's branch, and the ones waiting for the user's review.
     async list(): Promise<{ mine: Row[]; waiting: Row[]; nextCheckAt: number; unchecked?: number; waitingIncomplete?: true; repos: { repo: Repo; agentsMayApprove: boolean }[] }> {
-      const added = await gitlabHosts(deps)
+      const started = Date.now()
       const first = await focused().catch(() => undefined)
-      // On this machine only ('local' worktrees, null for a project-group folder), with a branch; the focused one first.
-      const all = (await deps.workspaces())
-        .filter((w) => (w.hostId === null || w.hostId === 'local') && w.branch)
-        .sort((x, y) => Number(y.id === first) - Number(x.id === first))
-      // One workspace: two local git calls; a host call only when its remote is on a host Tandem knows.
-      async function lookup(ws: Workspace, ms: number): Promise<Row | null> {
-        const remote = await deps.run('git', ['remote', 'get-url', 'origin'], { cwd: ws.path, timeoutMs: ms })
-        const repo = remote.code === 0 ? repoFromRemote(remote.stdout.trim(), added) : null
-        if (!repo) return null
-        try {
-          const head = await deps.run('git', ['rev-parse', 'HEAD'], { cwd: ws.path, timeoutMs: ms })
-          const adapter = await adapterFor(repo)
-          const ref = await adapter.pullRequestForBranch(repo, ws.branch!, head.code === 0 ? head.stdout.trim() : '')
-          if (!ref) return null
-          const pr = await adapter.pullRequest(ref)
-          // shortcut: the model carries no updated time, so a row shows when it was listed; upgrade if the panel sorts by it.
-          const review = await reviewsOf(deps, adapterFor).state(pr.ref, pr.head.sha)
-          return { ref: pr.ref, title: pr.title, updatedAt: deps.now(), ...(review ? { review } : {}) }
-        } catch (error) {
-          // A HostError names the call and status only; anything else is not repeated. Counted as not checked.
-          deps.log(`prs.list: ${repo.host}/${repo.path} not checked: ${error instanceof HostError ? error.message : 'error'}`)
-          throw error
-        }
+      const reading = localRepos(first, limits.ALL_MS / 2)
+      const own = async () => {
+        const local = (await reading).filter(({ ws }) => ws.branch)
+        return ownPulls(local, first, () => Math.max(0, limits.ALL_MS - (Date.now() - started)))
       }
+      const [found, waiting] = await Promise.all([own(), awaiting(() => reading).then(async ({ rows, complete }) => ({ rows: await withReviews(rows), complete }))])
 
-      const [found, waiting] = await Promise.all([
-        each(all, 'a workspace', (ws) => (ws.id === first ? limits.ALL_MS : limits.EACH_MS), lookup), // the focused workspace may use the whole deadline
-        waitingRows()
-      ])
-
-      const mine = new Map<string, Row>()
+      const listed = new Map<string, OpenPull>()
       for (const row of found) {
         const key = row && `${row.ref.host}/${row.ref.path}#${row.ref.number}`
-        if (row && key && !mine.has(key)) mine.set(key, row)
+        if (row && key && !listed.has(key)) listed.set(key, row)
       }
+      const mine = await withReviews([...listed.values()])
       const unchecked = found.filter((row) => row === undefined).length
       // A switch that is on is always listed, so it can always be seen and turned off.
       const repos = new Map<string, Repo>()
       for (const repo of await switchesOn(deps)) repos.set(repoKey(repo), repo)
-      for (const { ref: { kind, host, path } } of mine.values()) if (!repos.has(repoKey({ kind, host, path }))) repos.set(repoKey({ kind, host, path }), { kind, host, path })
+      for (const { ref: { kind, host, path } } of mine) if (!repos.has(repoKey({ kind, host, path }))) repos.set(repoKey({ kind, host, path }), { kind, host, path })
       const switches = await Promise.all([...repos.values()].map(async (repo) => ({ repo, agentsMayApprove: await switchOn(deps, repo) })))
-      return { mine: [...mine.values()], waiting: waiting.rows, nextCheckAt: await nextCheckAt(deps), ...(unchecked > 0 ? { unchecked } : {}), ...(waiting.complete ? {} : { waitingIncomplete: true as const }), repos: switches }
+      return { mine, waiting: waiting.rows, nextCheckAt: await nextCheckAt(deps), ...(unchecked > 0 ? { unchecked } : {}), ...(waiting.complete ? {} : { waitingIncomplete: true as const }), repos: switches }
     },
 
     async get(input: unknown) {
@@ -278,12 +316,12 @@ export function createPulls(
           return agent ? { ...c, agent } : c
         })
       }
-      return {
+      const answer = {
         pr,
         files: files.map(({ patch: _, ...f }) => f), // diffs come one file at a time (pr.file): answers stay under 1 MiB
         complete,
         ...(problem === undefined ? {} : { filesProblem: problem }),
-        threads: threads.filter((t) => t.comments.length > 0),
+        threads: [] as Thread[],
         moreComments: more,
         me,
         ...(summary === undefined ? {} : { summary }),
@@ -291,6 +329,20 @@ export function createPulls(
         agentsMayApprove,
         ...(until === undefined ? {} : { allowanceUntil: until })
       }
+      // Comments are added while there is room; the rest are counted as not shown, so the pull request always opens.
+      let room = ANSWER_BYTES - bytesOf(answer)
+      let cut = 0
+      for (const thread of threads) {
+        room -= bytesOf({ ...thread, comments: [] })
+        thread.comments = thread.comments.filter((c) => {
+          room -= bytesOf(c) + 1
+          if (room < 0) cut++
+          return room >= 0
+        })
+      }
+      answer.threads = threads.filter((t) => t.comments.length > 0)
+      if (more !== null) answer.moreComments = more + cut
+      return answer
     },
 
     async file(input: unknown) {
@@ -321,11 +373,19 @@ export function createPulls(
     // Writes the pointer file in the repository's own workspace and opens the review tab on it.
     async open(input: unknown): Promise<{ opened: true }> {
       const ref = checkRef(input)
-      await adapterFor(ref) // a host the user connected, or refused here
+      const adapter = await adapterFor(ref) // a host the user connected, or refused here
       const name = pointerName(ref)
-      // Only a workspace of this repository: Orca's API here names no focused workspace, and a file
-      // written into some other folder would show in that folder (and its git status, if it has no exclude).
-      const ws = (await localRepos()).find((r) => r.repo && sameRepo(r.repo, ref))?.ws
+      // Only a workspace of this repository: a file written into some other folder would show in that folder (and its git
+      // status, if it has no exclude). The one in focus, else one on the pull request's own branch, else the first.
+      const first = await focused().catch(() => undefined)
+      const local = await localRepos(first)
+      const fitting = local.filter((r) => r.repo && sameRepo(r.repo, ref)).map((r) => r.ws)
+      let ws = fitting.find((w) => w.id === first) ?? fitting[0]
+      if (ws && ws.id !== first && fitting.length > 1) {
+        const pr = await adapter.pullRequest(ref).catch(() => null) // only to choose better: the tab reads it again
+        if (pr && !pr.fromFork) ws = fitting.find((w) => w.branch?.replace(/^refs\/heads\//, '') === pr.head.branch) ?? ws
+      }
+      if (!ws && local.some((r) => r.repo === undefined)) throw new HostError("Not every workspace in Orca could be read in time. Try again.")
       if (!ws) throw new HostError(`Add ${ref.path} to Orca as a local project first: the review tab opens inside it.`)
       // info/exclude hides only untracked files: a file the repository tracks there would be changed and committed.
       const tracked = await deps.run('git', ['ls-files', '-z', '--', '.tandem'], { cwd: ws.path, timeoutMs: 10_000 })
@@ -342,6 +402,7 @@ export function createPulls(
       if (existing && !existing.isFile()) throw new HostError('refused: the review file in .tandem is not a plain file')
       await writeFile(file, JSON.stringify({ v: 1, host: ref.host, repo: ref.path, number: ref.number }))
       await deps.openEditor({ workspaceId: ws.id, path: `.tandem/${name}` })
+      if (ws.id !== first) await show(ws.id) // the file is open in a workspace the person is not looking at
       return { opened: true }
     }
   }
@@ -368,9 +429,12 @@ async function hideFromGit(deps: Deps, cwd: string): Promise<void> {
 
 export function register(orca: OrcaWorkerApi, deps: Deps): void {
   const focused = async () => (await orca.host.call('workspace.readContext', {}))?.workspaceId
-  const pulls = createPulls(deps, (repo) => authFor(deps).adapter(repo), focused)
+  const pulls = createPulls(deps, (repo) => authFor(deps).adapter(repo), focused, undefined, (workspaceId) => orca.host.call('workspace.open', { workspaceId }))
   orca.panels.handle('prs.list', async () => ({ ...(await pulls.list()), ...toolsOff() }))
   orca.panels.handle('review.open', (input) => pulls.open(input))
   orca.panels.handle('pr.get', (input) => pulls.get(input))
-  orca.panels.handle('pr.file', (input) => pulls.file(input))
+  orca.panels.handle('pr.file', async (input) => {
+    const answer = await pulls.file(input)
+    return bytesOf(answer) <= ANSWER_BYTES ? answer : { rows: [], notShown: "Not shown: this file's diff is too long for Orca to pass on. Open it on the host." }
+  })
 }

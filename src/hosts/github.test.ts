@@ -297,3 +297,24 @@ test('a comment on the whole pull request is posted with no head check, by desig
   await github(transport).comment(ref, null, 'All.')
   assert.deepEqual(sent.map((r) => [r.method, r.path]), [['POST', '/repos/fixture-owner/fixture-repo/issues/7/comments']])
 })
+
+test('pullRequestsForBranches: 50 branches a call, names only as variables; a fork\'s is left out; a name with more than a page is not answered', async () => {
+  const pr = (number: number, login: string | null) => ({ number, title: 'T', updatedAt: '2026-01-01T00:00:00Z', headRefOid: H, headRepositoryOwner: login === null ? null : { login } })
+  const lists: Record<string, unknown> = {
+    mine: { pageInfo: { hasNextPage: false }, nodes: [pr(1, 'Fixture-Owner'), pr(2, 'someone'), pr(3, null)] },
+    main: { pageInfo: { hasNextPage: true }, nodes: [pr(4, 'someone')] }
+  }
+  const { transport, sent } = fake((r) => {
+    const { variables } = r.body as { variables: Record<string, string> }
+    return { data: { repository: Object.fromEntries(Object.entries(variables).filter(([k]) => /^b\d+$/.test(k)).map(([k, branch]) => [k, lists[branch] ?? { pageInfo: { hasNextPage: false }, nodes: [] }])) } }
+  })
+  const odd = 'x"){id}}#'
+  const branches = ['mine', 'main', odd, ...Array.from({ length: 98 }, (_, i) => `b${i}`)]
+  const found = await github(transport).pullRequestsForBranches!(ref, branches)
+  assert.equal(sent.length, 3) // 101 branches
+  assert.deepEqual(found.get('mine')!.map((p) => p.ref.number), [1])
+  assert.deepEqual(found.get(odd), [])
+  assert.deepEqual(branches.filter((b) => !found.has(b)), ['main'])
+  assert.ok(sent.every((r) => !(r.body as { query: string }).query.includes(odd)))
+  for (const bad of [{ errors: [{}], data: { repository: {} } }, { data: { repository: null } }, undefined]) await assert.rejects(github(fake(() => bad).transport).pullRequestsForBranches!(ref, ['a']), /GitHub/)
+})

@@ -647,3 +647,18 @@ test('a redirect to object storage is not followed, so it gets no token', async 
   assert.ok(calls.some((c) => c.url.includes('/repository/files/')))
   assert.deepEqual([...new Set(calls.map((c) => new URL(c.url).host))], ['gitlab.com'])
 })
+
+test("pullRequestsForBranches: 50 branches a call; a fork's is left out; a cut list or a GitLab that does not know the question answers nothing; a failure is thrown", async () => {
+  const mr = (iid: string, sourceBranch: string, sourceProjectId: unknown = 500) => ({ iid, title: 'T', updatedAt: '2026-01-01T00:00:00Z', sourceBranch, diffHeadSha: H, sourceProjectId, targetProjectId: 500 })
+  const data = (nodes: unknown[], hasNextPage = false) => ({ data: { project: { mergeRequests: { pageInfo: { hasNextPage }, nodes } } } })
+  const ask = (said: unknown, branches = ['a', 'b']) => gitlab(fake(() => said).transport).pullRequestsForBranches!(ref, branches)
+  const found = await ask(data([mr('1', 'a'), mr('2', 'a', 501), mr('3', 'b', null)]))
+  assert.deepEqual([found.get('a')!.map((p) => p.ref), found.get('b')], [[{ ...ref, number: 1 }], []])
+  assert.equal((await ask(data([mr('1', 'a')], true))).size, 0)
+  assert.equal((await ask({ errors: [{ message: "doesn't accept argument" }] })).size, 0)
+  await assert.rejects(ask({ data: { project: null } }), /no such project/)
+  await assert.rejects(ask(answer(502)), /answered 502/)
+  const many = fake(() => data([]))
+  assert.equal((await gitlab(many.transport).pullRequestsForBranches!(ref, Array.from({ length: 101 }, (_, i) => `b${i}`))).size, 101)
+  assert.equal(many.sent.length, 3)
+})

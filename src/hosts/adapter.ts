@@ -3,12 +3,20 @@
 import type { Anchor, ChangedFile, Comment, PullRequest, PullRequestRef, Repo, Row, Thread } from '../core/model.ts'
 import type { Transport } from './transport.ts'
 
+// headSha as the host's list gives it: Bitbucket's has 12 characters.
+export type OpenPull = Row & { headSha: string }
+export const BRANCHES = 50
+
 export interface HostAdapter {
   // me(), Comment.login and reviewers[].login are the same kind of identifier on a host (GitHub and
   // GitLab: the username; Bitbucket: pick one, such as account_id, and use it in all three), so T9 can
   // compare a comment's author with me().
   me(): Promise<string>
   pullRequestForBranch(repo: Repo, branch: string, headSha: string): Promise<PullRequestRef | null>
+  // The same question for many branches of one repository, in one call per BRANCHES of them: every open pull request of each,
+  // a fork's branch of the same name left out. A branch that was not answered whole is not in the map, and is asked alone;
+  // so is every branch when the method is absent. Throws when the host fails: that is never "no pull request".
+  pullRequestsForBranches?(repo: Repo, branches: string[]): Promise<Map<string, OpenPull[]>>
   // GitHub and GitLab: one list for every repository; Bitbucket asks each of `repos`. GitLab takes only the host from the first
   // one, for its rows: it is the one adapter with many hosts. Rows carry no review state.
   // complete: false when the list was cut short or the host says it did not search everything.
@@ -34,3 +42,15 @@ export interface HostAdapter {
 }
 
 export type MakeAdapter = (transport: Transport) => HostAdapter
+
+// Asks for BRANCHES at a time, side by side. `ask` gives the pull requests of these branches and whether that is all of them.
+export async function byBranch(branches: string[], ask: (some: string[]) => Promise<{ pulls: (OpenPull & { branch: string })[]; whole: (branch: string) => boolean }>): Promise<Map<string, OpenPull[]>> {
+  const chunks = Array.from({ length: Math.ceil(branches.length / BRANCHES) }, (_, i) => branches.slice(i * BRANCHES, (i + 1) * BRANCHES))
+  const answers = await Promise.all(
+    chunks.map(async (some) => {
+      const { pulls, whole } = await ask(some)
+      return some.filter(whole).map((name): [string, OpenPull[]] => [name, pulls.flatMap(({ branch, ...pull }) => (branch === name ? [pull] : []))])
+    })
+  )
+  return new Map(answers.flat())
+}

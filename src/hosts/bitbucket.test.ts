@@ -523,3 +523,18 @@ test('editComment replaces the text of the comment it is given', async () => {
   await bitbucket(transport).editComment(ref, '12', 'New.')
   assert.deepEqual(sent, [{ method: 'PUT', path: `${P}/comments/12`, body: { content: { raw: 'New.' } } }])
 })
+
+test("pullRequestsForBranches: 50 branches a call; a fork's is left out; a name that would change the question is not asked; a cut list answers nothing", async () => {
+  const p = (id: number, branch: string, from = 'fixture-owner/fixture-repo') => ({ id, title: 'T', updated_on: '2026-01-01T00:00:00Z', source: { ...end(H.slice(0, 12), from), branch: { name: branch } }, destination: end('2'.repeat(12)) })
+  const on = (said: unknown) => fake((call) => (call === `GET ${R}/pullrequests` ? said : undefined))
+  const f = on({ values: [p(1, 'a'), p(2, 'a', 'someone/fixture-repo')] })
+  const odd = 'x") OR (state="OPEN'
+  const found = await bitbucket(f.transport).pullRequestsForBranches!(repo, ['a', odd, 'b'])
+  assert.deepEqual([...found].map(([b, l]) => [b, l.map((x) => x.ref.number)]), [['a', [1]], ['b', []]])
+  assert.equal(new URL(f.sent[0]!.path, API).searchParams.get('q'), 'state="OPEN" AND source.branch.name IN ("a","b")')
+  assert.equal((await bitbucket(on({ values: [p(1, 'a')], next: `${API}${R}/pullrequests?page=2` }).transport).pullRequestsForBranches!(repo, ['a'])).size, 0)
+  await assert.rejects(bitbucket(on(fail(500)).transport).pullRequestsForBranches!(repo, ['a']), /answered 500/)
+  const many = on({ values: [] })
+  await bitbucket(many.transport).pullRequestsForBranches!(repo, Array.from({ length: 101 }, (_, i) => `b${i}`))
+  assert.equal(many.sent.length, 3)
+})

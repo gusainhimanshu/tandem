@@ -2,7 +2,7 @@
 // threads, comment, editComment, context, approve, requestChanges, awaitingMyReview. Calls are the ones docs/domain.md names.
 import type { Json } from '../core/deps.ts'
 import type { Anchor, ChangedFile, Comment, PullRequest, PullRequestRef, Repo, Row, Thread, Verdict } from '../core/model.ts'
-import type { HostAdapter, MakeAdapter } from './adapter.ts'
+import { byBranch, type HostAdapter, type MakeAdapter } from './adapter.ts'
 import { HostError, type Request, type Response, type Transport } from './transport.ts'
 
 const API = 'https://api.github.com'
@@ -161,6 +161,31 @@ export const github: MakeAdapter = (transport: Transport): HostAdapter => {
       const pick = pulls.find((p) => p?.head?.sha === headSha) ?? (pulls.length === 1 ? pulls[0] : undefined)
       if (!pick || !Number.isSafeInteger(pick.number)) return null
       return { kind: 'github', host: 'github.com', path: repo.path, number: pick.number }
+    },
+
+    // GraphQL, because REST takes one branch a call. Its filter is the branch's name alone, so the owner is compared here,
+    // as REST's head=owner:branch does; a name with over 100 open pull requests (forks' "main") is left to REST.
+    async pullRequestsForBranches(repo, branches) {
+      repoPath(repo)
+      const [owner, name] = repo.path.split('/')
+      return byBranch(branches, async (some) => {
+        const query = `query($owner:String!,$name:String!,${some.map((_, i) => `$b${i}:String!`).join(',')}){repository(owner:$owner,name:$name){${some
+          .map((_, i) => `b${i}:pullRequests(headRefName:$b${i},states:OPEN,first:100){pageInfo{hasNextPage} nodes{number title updatedAt headRefOid headRepositoryOwner{login}}}`)
+          .join(' ')}}}`
+        const found = (await graphql(query, { owner: owner!, name: name!, ...Object.fromEntries(some.map((branch, i) => [`b${i}`, branch])) })).repository
+        if (!found) throw new HostError('GitHub GraphQL: no such repository', 404)
+        return {
+          whole: (branch) => {
+            const list = found[`b${some.indexOf(branch)}`]
+            return Array.isArray(list?.nodes) && list.pageInfo?.hasNextPage === false
+          },
+          pulls: some.flatMap((branch, i) =>
+            (Array.isArray(found[`b${i}`]?.nodes) ? found[`b${i}`].nodes : [])
+              .filter((p: any) => Number.isSafeInteger(p?.number) && str(p.headRepositoryOwner?.login).toLowerCase() === owner!.toLowerCase())
+              .map((p: any) => ({ branch, headSha: str(p.headRefOid), ref: { kind: 'github', host: 'github.com', path: repo.path, number: p.number }, title: str(p.title), updatedAt: Date.parse(str(p.updatedAt)) || 0 }))
+          )
+        }
+      })
     },
 
     async pullRequest(ref): Promise<PullRequest> {

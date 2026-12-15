@@ -2,7 +2,7 @@
 // everywhere (me, a comment's author, a reviewer): nicknames are neither unique nor fixed.
 import type { Json } from '../core/deps.ts'
 import type { Anchor, ChangedFile, Comment, PullRequest, PullRequestRef, Repo, Row, Verdict } from '../core/model.ts'
-import type { HostAdapter, MakeAdapter } from './adapter.ts'
+import { byBranch, type HostAdapter, type MakeAdapter } from './adapter.ts'
 import { CONTEXT } from './github.ts'
 import { HostError, type Request, type Transport } from './transport.ts'
 
@@ -240,6 +240,20 @@ export const bitbucket: MakeAdapter = (transport: Transport): HostAdapter => {
       // The one whose head is what was pushed; failing that, the only one there is (see github.ts: automatic runs check the head themselves).
       const pick = own.find((p) => str(p.source?.commit?.hash).length >= 12 && headSha.startsWith(p.source.commit.hash)) ?? (own.length === 1 ? own[0] : undefined)
       return pick ? { kind: 'bitbucket', host: 'bitbucket.org', path: repo.path, number: pick.id } : null
+    },
+
+    // A name with a quote or a backslash in it would change the question: it is left out, and refused when asked alone.
+    async pullRequestsForBranches(repo, branches) {
+      return byBranch(branches.filter((b) => !/[\x00-\x20\x7f"\\]/.test(b)), async (some) => {
+        const q = encodeURIComponent(`state="OPEN" AND source.branch.name IN (${some.map((b) => `"${b}"`).join(',')})`)
+        const { items, done } = await pages(`${repoPath(repo)}/pullrequests?q=${q}&pagelen=50`, 2)
+        return {
+          whole: () => done,
+          pulls: items
+            .filter((p) => !fromFork(p) && Number.isSafeInteger(p?.id))
+            .map((p) => ({ branch: str(p.source?.branch?.name), headSha: str(p.source?.commit?.hash), ref: { kind: 'bitbucket', host: 'bitbucket.org', path: repo.path, number: p.id }, title: str(p.title), updatedAt: Date.parse(str(p.updated_on)) || 0 }))
+        }
+      })
     },
 
     async pullRequest(ref): Promise<PullRequest> {

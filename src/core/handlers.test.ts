@@ -5,14 +5,14 @@ import { execFileSync, execFile } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { test } from 'node:test'
+import { test, type TestContext } from 'node:test'
 import { createComments } from '../handlers/comments.ts'
-import { createPulls, LIST_LIMITS, pointerName } from '../handlers/pulls.ts'
+import { createPulls, LIST_LIMITS, pointerName, register } from '../handlers/pulls.ts'
 import type { HostAdapter } from '../hosts/adapter.ts'
 import { github } from '../hosts/github.ts'
-import { HostError } from '../hosts/transport.ts'
+import { HostError, type Transport } from '../hosts/transport.ts'
 import type { Deps, Run, Workspace } from './deps.ts'
-import type { Comment, PullRequestRef, Row } from './model.ts'
+import type { Comment, PullRequestRef, Repo, Row, Thread } from './model.ts'
 
 const ref: PullRequestRef = { kind: 'github', host: 'github.com', path: 'o/r', number: 7 }
 const HEAD = 'c'.repeat(40)
@@ -613,4 +613,156 @@ test('pr.get: when only the second head read fails, the files are withheld and t
   })
   const out = await createPulls(fakeDeps([]).deps, async () => adapter).get({ ref })
   assert.deepEqual([out.files, out.filesProblem], [[], 'The head could not be checked again after its files were read, so they are not shown. Try again.'])
+})
+
+// ---- many workspaces on a few repositories ----
+
+// Workspace i is on branch b<i> of repository i % 5; every fifth branch has an open pull request. The clock is a fake one:
+// a git read takes 75 ms and a host call 900 ms, as measured for git and for gh with 50 branches.
+async function onFakeClock<T>(t: TestContext, work: () => Promise<T>): Promise<{ out: T; ms: number }> {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  let out: { value: T } | undefined
+  const running = work().then((value) => void (out = { value }))
+  let ms = 0
+  for (; !out && ms < 30_000; ms += 25) {
+    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r))
+    if (!out) t.mock.timers.tick(25)
+  }
+  await running
+  return { out: out!.value, ms }
+}
+const after = <T>(ms: number, value: T) => new Promise<T>((resolve) => setTimeout(() => resolve(value), ms))
+const pullOf = (repo: Repo, branch: string, headSha = HEAD) => ({ ref: { kind: repo.kind, host: repo.host, path: repo.path, number: Number(branch.slice(1)) + 1 }, title: branch, updatedAt: 5, headSha })
+function fewRepos(n: number, remote = (i: number) => `https://github.com/o/r${i % 5}`) {
+  const f = manyWorkspaces(n, { delayMs: 75, remote })
+  let gits = 0
+  return { ...f, gits: () => gits, deps: fakeDeps(f.workspaces, { run: (...args) => (gits++, f.fakeRun(...args)) }) }
+}
+
+for (const [n, calls] of [[150, 5], [300, 10]] as const) {
+  test(`prs.list: ${n} workspaces on 5 repositories are all checked in under half its limit, with ${calls} host calls: one per repository and 50 branches`, async (t) => {
+    const f = fewRepos(n)
+    const asked: string[][] = []
+    const transport: Transport = async (r) => {
+      if (r.path !== '/graphql') return { status: 200, headers: {}, body: JSON.stringify({ total_count: 0, items: [] }) } // the waiting list
+      const { name, owner: _, ...branches } = (r.body as { variables: Record<string, string> }).variables
+      asked.push([name!, ...Object.values(branches)])
+      const list = (b: string) => ({ pageInfo: { hasNextPage: false }, nodes: Number(b.slice(1)) % 5 === 0 ? [{ number: Number(b.slice(1)) + 1, title: b, updatedAt: '2026-01-01T00:00:00Z', headRefOid: HEAD, headRepositoryOwner: { login: 'o' } }] : [] })
+      return after(900, { status: 200, headers: {}, body: JSON.stringify({ data: { repository: Object.fromEntries(Object.entries(branches).map(([k, b]) => [k, list(b)])) } }) })
+    }
+    const { out, ms } = await onFakeClock(t, () => createPulls(f.deps.deps, async (repo) => (repo.kind === 'github' ? github(transport) : onGitHub({})(repo))).list())
+    assert.deepEqual([out.mine.length, out.unchecked, out.waitingIncomplete], [n / 5, undefined, undefined])
+    assert.deepEqual([asked.length, f.gits()], [calls, n], 'and one git read per workspace')
+    assert.ok(f.most() <= LIST_LIMITS.LOOKUPS)
+    assert.ok(ms < LIST_LIMITS.ALL_MS / 2, `took ${ms} ms`)
+  })
+}
+
+test('prs.list: one dead host, with more repositories than places, leaves only its own workspaces unchecked, and nobody asks it branch by branch', async (t) => {
+  for (const dead of ['hangs', 'fails'] as const) {
+    const f = fewRepos(150, (i) => (i % 3 === 0 ? `https://gitlab.com/g/r${i % 30}` : i % 3 === 1 ? `https://github.com/o/r${i % 5}` : 'https://git.example.org/o/r'))
+    const alone: string[] = []
+    const { out, ms } = await onFakeClock(t, () =>
+      createPulls(f.deps.deps, async (repo) =>
+        fakeAdapter({
+          pullRequestForBranch: async (r) => (alone.push(r.host), null),
+          pullRequestsForBranches: async (r, branches) => {
+            if (repo.kind === 'gitlab') return dead === 'hangs' ? never() : after(50, 0).then(() => Promise.reject(new HostError('502')))
+            return after(900, new Map(branches.map((b) => [b, [pullOf(r, b)]])))
+          }
+        })
+      ).list()
+    )
+    t.mock.timers.reset()
+    assert.deepEqual([out.mine.length, out.unchecked, alone], [50, 50, []], dead)
+    assert.ok(ms <= LIST_LIMITS.ALL_MS + 100, `${dead}: took ${ms} ms`)
+  }
+})
+
+test('prs.list: a branch the one question leaves open, or with two pull requests, is asked alone with its head; two workspaces on one branch are one question', async () => {
+  const f = fewRepos(4, () => 'https://github.com/o/r0')
+  f.workspaces[3]!.branch = 'b0'
+  const asked: string[][] = []
+  const alone: string[] = []
+  const out = await createPulls(f.deps.deps, onGitHub({
+    pullRequestsForBranches: async (r, branches) => (asked.push(branches), new Map([['b0', [pullOf(r, 'b0')]], ['b1', [pullOf(r, 'b1', 'e'.repeat(40)), pullOf(r, 'b1')]]])),
+    pullRequestForBranch: async (r, branch, head) => (alone.push(`${branch}@${head}`), branch === 'b1' ? pullOf(r, 'b1').ref : null),
+    pullRequest: async (r) => ({ ref: r, title: 'alone', head: { sha: HEAD, branch: 'b1' } }) as never
+  })).list()
+  assert.deepEqual(asked, [['b0', 'b1', 'b2']])
+  assert.deepEqual(alone, [`b1@${HEAD}`, `b2@${HEAD}`])
+  assert.deepEqual([out.mine.map((r) => [r.ref.number, r.title, r.updatedAt]), out.unchecked], [[[1, 'b0', 5], [2, 'alone', 1000]], undefined])
+})
+
+test("prs.list: a finished review shows on Bitbucket too, where the list names a head by 12 characters; git is read once for both lists", async () => {
+  const f = fewRepos(2, () => 'https://bitbucket.org/o/r0')
+  const bb = { kind: 'bitbucket' as const, host: 'bitbucket.org', path: 'o/r0' }
+  f.deps.store.set('run:bitbucket.org/o/r0#1', { ref: { ...bb, number: 1 }, headSha: HEAD, state: 'done', risks: 2 })
+  const read: number[] = []
+  const given: unknown[] = []
+  const adapter = fakeAdapter({
+    pullRequestsForBranches: async (r, branches) => new Map(branches.map((b) => [b, [pullOf(r, b, HEAD.slice(0, 12))]])),
+    pullRequest: async (r) => (read.push(r.number), { head: { sha: HEAD } } as never),
+    awaitingMyReview: async (repos) => (given.push(repos), { rows: [], complete: true })
+  })
+  const out = await createPulls(f.deps.deps, async (repo) => (repo.kind === 'bitbucket' ? adapter : onGitHub({})(repo))).list()
+  assert.deepEqual(out.mine.map((r) => r.review), [{ state: 'done', risks: 2 }, undefined])
+  assert.deepEqual([read, given, f.gits()], [[1], [[bb]], 2])
+})
+
+// ---- answers of at most 1 MiB, and the workspace the tab opens in ----
+
+const MIB = 1024 * 1024
+test('pr.get: 60 comments of 20,000 characters still open the pull request: what does not fit is counted as not shown', async () => {
+  const ask = async (text: string, more: number | null) => {
+    const threads: Thread[] = Array.from({ length: 60 }, (_, i) => ({ id: `t${i}`, outdated: false, resolved: false, comments: [{ ...comment(text), id: String(i) }] }))
+    return createPulls(fakeDeps([]).deps, async () => fakeAdapter({ threads: async () => ({ threads, more }) })).get({ ref })
+  }
+  for (const text of ['x'.repeat(20_000), '\u0939'.repeat(20_000), '"'.repeat(20_000)]) { // three bytes a letter, two a quote in JSON
+    const out = await ask(text, 4)
+    assert.ok(Buffer.byteLength(JSON.stringify(out)) < MIB)
+    assert.ok(out.threads.length > 10)
+    assert.equal(out.threads.length + out.moreComments!, 64)
+    assert.deepEqual(out.threads.map((t) => t.id), out.threads.map((_, i) => `t${i}`), 'the first ones, in order')
+  }
+  assert.equal((await ask('x'.repeat(20_000), null)).moreComments, null)
+  const small = await ask('x', 0)
+  assert.deepEqual([small.threads.length, small.moreComments], [60, 0])
+})
+
+test('pr.file: a new file of 18,000 short lines is "not shown", a shorter one is', async () => {
+  const handlers: Record<string, (input: unknown) => Promise<any>> = {}
+  const { deps } = fakeDeps([], { secrets: { get: async () => '{"token":"made-up"}' } as never, fetch: (async (url: URL) => Response.json(String(url).includes('/files') ? [file(18_000), file(1_000)] : {})) as never, run: async () => ({ code: 1, stdout: '', stderr: '' }) })
+  const file = (n: number) => ({ filename: `f${n}`, status: 'added', additions: n, deletions: 0, patch: `@@ -0,0 +1,${n} @@\n${Array.from({ length: n }, (_, i) => `+line number ${i}`).join('\n')}` })
+  register({ panels: { handle: (name: string, h: never) => (handlers[name] = h) }, host: {} } as never, deps)
+  const long = await handlers['pr.file']!({ ref, path: 'f18000' })
+  assert.deepEqual(long.rows, [])
+  assert.match(long.notShown, /too long/)
+  const short = await handlers['pr.file']!({ ref, path: 'f1000' })
+  assert.deepEqual([short.rows.length, short.notShown], [1_000, undefined])
+})
+
+test("review.open: in the focused workspace of the repository, else one on the pull request's branch, else the first; one that is not in focus is shown", async (t) => {
+  const dirs = [gitRepo(), gitRepo(), gitRepo(), gitRepo('https://github.com/x/y')]
+  t.after(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })))
+  const all = dirs.map((d, i) => ({ ...ws(d, `w${i}`), branch: ['main', 'feature', 'other', 'feature'][i]! }))
+  const opens = async (focus: string | undefined, over: object | null, workspaces = all) => {
+    const { deps, opened } = fakeDeps(workspaces)
+    const shown: string[] = []
+    const pullRequest = async () => { if (!over) throw new HostError('502'); return { head: { sha: HEAD, branch: 'feature' }, fromFork: false, ...over } as never }
+    await createPulls(deps, async () => fakeAdapter({ pullRequest }), async () => focus, undefined, async (id) => void shown.push(id)).open({ ref })
+    return [opened.map((o) => o.workspaceId), shown]
+  }
+  assert.deepEqual(await opens('w2', {}), [['w2'], []])
+  assert.deepEqual(await opens('w3', {}), [['w1'], ['w1']], 'the focused one is of another repository')
+  assert.deepEqual(await opens(undefined, {}), [['w1'], ['w1']])
+  assert.deepEqual(await opens('w3', { fromFork: true }), [['w0'], ['w0']], "a fork's branch of that name is not this one")
+  assert.deepEqual(await opens('w3', null), [['w0'], ['w0']], 'a pull request that cannot be read stops nothing')
+})
+
+test('review.open reads the workspaces with the same limit as prs.list, and says so when not all could be read', async () => {
+  const f = manyWorkspaces(40, { remote: () => 'https://github.com/x/y', hang: 39, delayMs: 5 })
+  const open = createPulls(fakeDeps(f.workspaces, { run: f.fakeRun }).deps, async () => fakeAdapter(), undefined, { EACH_MS: 100 }).open({ ref })
+  await assert.rejects(open, /could be read in time/)
+  assert.equal(f.most(), LIST_LIMITS.LOOKUPS)
 })
