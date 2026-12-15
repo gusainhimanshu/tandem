@@ -44,6 +44,7 @@ const urlOf = (text: string) => {
 const hostOf = (text: string) => urlOf(text)?.host.toLowerCase() ?? ''
 // A host the user added (a GitLab of their own): forgetting its token forgets the host too.
 const added = (h: { host: string }) => !Object.values(KIND).some((k) => k.host === h.host)
+const canForget = (h: Host) => h.tokenStored || added(h) // every added host can be taken out again
 
 // Only the answer to the latest request counts: an older one that arrives late is dropped.
 let authSeq = 0
@@ -99,21 +100,31 @@ async function connect() {
   }
   clearToken() // cleared as it is sent, whatever the answer
   update(form, (p) => ({ ...p, busy: true, emailError: '', tokenError: '', error: '' }))
+  let host = f.kind === 'gitlab' ? hostOf(f.host) : f.host
+  let addedNow = false // only a host this press added is taken out again when it fails
   try {
-    let host = f.kind === 'gitlab' ? hostOf(f.host) : f.host
     const known = read(auth)
     if (f.kind === 'gitlab' && !(known.state === 'ok' && known.value.some((h) => h.host === host))) {
       // A GitLab may live under a path (https://code.example.org/gitlab): keep it.
       const path = urlOf(f.host)?.pathname.replace(/\/+$/, '') ?? ''
       host = (await plugin.request('hosts.add', { webUrl: `https://${host}${path}` })).host
+      addedNow = true
     }
-    if (!noToken) await plugin.request('auth.setToken', { host, kind: f.kind, token: secret, ...(f.kind === 'bitbucket' ? { email } : {}) })
+    if (noToken) {
+      // With no token, glab must be signed in to exactly this host; else nothing is kept and the form says why.
+      const row = (await plugin.request('auth.status')).hosts.find((h) => h.host === host)
+      if (row?.source !== 'cli') throw new Error(`glab is not signed in to ${host}. Paste a token for it, or run glab auth login --hostname ${host} and connect again.`)
+    } else {
+      await plugin.request('auth.setToken', { host, kind: f.kind, token: secret, ...(f.kind === 'bitbucket' ? { email } : {}) })
+    }
     update(form, (p) => ({ ...p, busy: false }))
     set(showForm, false)
     await reload()
   } catch (e) {
+    if (addedNow) await plugin.request('auth.clearToken', { host }).catch(() => {}) // also forgets the host it added
     // A worker message should never hold the token; mask it here too, so a slip cannot reach the screen.
-    update(form, (p) => ({ ...p, busy: false, error: message(e).split(secret).join('•••') }))
+    update(form, (p) => ({ ...p, busy: false, error: secret ? message(e).split(secret).join('•••') : message(e) }))
+    await loadAuth() // the panel's list is the worker's again, whatever happened
   }
 }
 
@@ -158,7 +169,7 @@ async function forget(host: string) {
         : a,
     )
   } catch (e) {
-    set(notice, `Could not forget the token for ${host}: ${message(e)}`)
+    set(notice, `Could not forget ${added({ host }) ? host : `the token for ${host}`}: ${message(e)}`)
   } finally {
     set(forgetBusy, false)
     set(forgetting, '')
@@ -183,8 +194,8 @@ function ToolsOff({ why }: { why: 'port' | 'tripwire' }) {
             can cause this, and so can an agent's call that was waiting while Tandem or Orca restarted.
           </Text>
           <Text>
-            Most often it is an agent in an Orca chat session or on an SSH or WSL host: Orca announces no calls from those, so
-            Tandem's tools work only for agents in a local Orca terminal.
+            An agent in an Orca chat session or on an SSH or WSL host also causes this: Tandem's tools work only for Claude
+            Code and Codex in a local Orca terminal.
           </Text>
           <Text>Check what was running at the time before you resume.</Text>
           <Row gap="sm">
@@ -403,12 +414,12 @@ function ConnectForm() {
 
 function ForgetToken({ host }: { host: string }) {
   if (read(forgetting) !== host) {
-    return <Button size="xs" variant="ghost" onPress={() => set(forgetting, host)}>Forget token</Button>
+    return <Button size="xs" variant="ghost" onPress={() => set(forgetting, host)}>{added({ host }) ? 'Forget host' : 'Forget token'}</Button>
   }
   const busy = read(forgetBusy)
   return (
     <Stack gap="xs">
-      <Text size="xs">{added({ host }) ? `Forget ${host} and its token? Add it again to use it.` : `Forget the token for ${host}? Tandem will ask for one again.`}</Text>
+      <Text size="xs">{added({ host }) ? `Forget ${host}, and its token if one is kept? Add it again to use it.` : `Forget the token for ${host}? Tandem will ask for one again.`}</Text>
       <Row gap="sm">
         <Button size="xs" variant="solid" tone="danger" disabled={busy} onPress={() => forget(host)}>{busy ? 'Forgetting…' : 'Forget'}</Button>
         <Button size="xs" variant="ghost" disabled={busy} onPress={() => set(forgetting, '')}>Keep it</Button>
@@ -434,16 +445,16 @@ function Hosts() {
               icon={signedIn(h) ? 'check' : 'warning'}
               title={h.host}
               description={
-                !signedIn(h) ? (h.tokenStored ? 'Not signed in.' : 'Not signed in. Press to connect.')
+                !signedIn(h) ? (canForget(h) ? 'Not signed in.' : 'Not signed in. Press to connect.')
                 : h.source === 'cli' ? `Signed in with ${KIND[h.kind].cli} as ${h.login}`
                 : h.kind !== 'github' ? 'Signed in with a token' // Bitbucket's login is an account id, a GitLab project token's a bot name: both read like the token itself
                 : `Signed in with a token as ${h.login}`
               }
-              onPress={signedIn(h) || h.tokenStored ? undefined : () => pickHost(h.kind, h.host)} // a pressable row cannot hold the Forget button
+              onPress={signedIn(h) || canForget(h) ? undefined : () => pickHost(h.kind, h.host)} // a pressable row cannot hold the Forget button
             >
               {h.problem ? <Text tone="warning" size="xs">{h.problem}</Text> : null}
-              {!signedIn(h) && h.tokenStored ? <Button size="xs" variant="outline" onPress={() => pickHost(h.kind, h.host)}>{`Connect ${h.host}`}</Button> : null}
-              {h.tokenStored ? <ForgetToken host={h.host} /> : null}
+              {!signedIn(h) && canForget(h) ? <Button size="xs" variant="outline" onPress={() => pickHost(h.kind, h.host)}>{`Connect ${h.host}`}</Button> : null}
+              {canForget(h) ? <ForgetToken host={h.host} /> : null}
             </ListItem>
           ))}
         </List>

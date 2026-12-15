@@ -226,3 +226,14 @@ test('HTTPS: a host that takes the connection and never answers ends in time wit
     silent.close()
   }
 })
+
+test('a write with no answer says it may have been posted, never only "no answer"; a read stays "no answer"', async () => {
+  const silent = (async () => {
+    throw new Error('timed out')
+  }) as typeof fetch
+  const t = httpsTransport(silent, 'https://a.test', `Bearer ${TOKEN}`)
+  await assert.rejects(t({ method: 'GET', path: '/user' }), /^HostError: GET a.test failed: no answer$/)
+  for (const method of ['POST', 'PATCH', 'PUT', 'DELETE'] as const) {
+    await assert.rejects(t({ method, path: '/x', body: {} }), /no answer in time\. It may have been posted: look on the host before you send it again\./)
+  }
+})

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { Deps, Json, RunResult } from '../core/deps.ts'
 import { register } from '../handlers/auth.ts'
-import { createAuth, IN_MEMORY, tokenKey } from './auth.ts'
+import { createAuth, IN_MEMORY, NONE_MS, tokenKey } from './auth.ts'
 
 const TOKEN = 'fixture-token-not-real-123'
 const WRONG = 'fixture-token-wrong-456'
@@ -20,8 +20,9 @@ function fakeDeps(o: Options = {}) {
   const storage = new Map<string, Json>()
   const cli = (state: Options['gh']): RunResult =>
     state === 'in' ? { code: 0, stdout: '', stderr: '' } : state === 'out' ? { code: 1, stdout: '', stderr: 'not logged in' } : { code: 'ENOENT', stdout: '', stderr: '' }
+  const clock = { t: 0 }
   const deps = {
-    now: () => 0,
+    now: () => clock.t,
     log: (m: string) => logs.push(m),
     storage: {
       get: async (k: string) => storage.get(k) ?? null,
@@ -66,7 +67,7 @@ function fakeDeps(o: Options = {}) {
     setStatus: async () => {},
     post: (_e: string, p: Json) => void posts.push(p)
   } satisfies Deps
-  return { deps, runs, fetches, logs, posts, secrets, secretSets, storage }
+  return { deps, runs, fetches, logs, posts, secrets, secretSets, storage, clock }
 }
 
 const row = async (deps: Deps, host: string) => (await createAuth(deps).status()).find((r) => r.host === host)!
@@ -279,21 +280,6 @@ test('a stored Bitbucket token without its email is not used', async () => {
   assert.equal((await row(f.deps, 'bitbucket.org')).source, 'none')
 })
 
-test('signing in to gh after Tandem started counts at the next check: "not signed in" is never kept', async () => {
-  const o: Options = { gh: 'out' }
-  const f = fakeDeps(o)
-  const auth = createAuth(f.deps)
-  const github = async () => (await auth.status()).find((r) => r.host === 'github.com')!
-  assert.equal((await github()).source, 'none')
-  o.gh = 'in' // `gh auth login` in a terminal, with the plugin running
-  assert.deepEqual([(await github()).source, (await github()).login], ['cli', 'cli-fixture'])
-  const repo = { kind: 'github' as const, host: 'github.com', path: 'fixture-owner/fixture-repo' }
-  assert.equal(await (await auth.adapter(repo)).me(), 'cli-fixture')
-  // A signed-in answer is kept: gh is not asked again for every call.
-  const asked = f.runs.filter((r) => r.cmd === 'gh' && r.args[0] === 'auth').length
-  await auth.adapter(repo)
-  assert.equal(f.runs.filter((r) => r.cmd === 'gh' && r.args[0] === 'auth').length, asked)
-})
 
 test('status asks every host at the same time, so one host that does not answer holds up no other', async () => {
   const f = fakeDeps()
@@ -318,27 +304,6 @@ test('status asks every host at the same time, so one host that does not answer 
   assert.deepEqual(rows.map((r) => r.host), ['github.com', 'gitlab.com', 'bitbucket.org', 'git.fixture.test']) // order kept
 })
 
-test('a failed connect takes an added host out again when nothing signs in to it; Forget token drops an added host', async () => {
-  const f = fakeDeps({ glab: 'out' })
-  const auth = createAuth(f.deps)
-  const added = async () => ((await f.deps.storage.get('hosts')) as { host: string }[]).map((h) => h.host)
-  await auth.addHost({ webUrl: 'https://gitlab.exmaple.test' })
-  await assert.rejects(auth.setToken({ host: 'gitlab.exmaple.test', kind: 'gitlab', token: WRONG }))
-  assert.deepEqual(await added(), [])
-  assert.equal((await auth.status()).some((r) => r.host === 'gitlab.exmaple.test'), false)
-
-  // glab signed in to it: a wrong token does not take away a host that works.
-  const g = fakeDeps({ glab: 'in' })
-  const auth2 = createAuth(g.deps)
-  await auth2.addHost({ webUrl: 'https://git.fixture.test' })
-  await assert.rejects(auth2.setToken({ host: 'git.fixture.test', kind: 'gitlab', token: WRONG }))
-  assert.deepEqual(((await g.deps.storage.get('hosts')) as { host: string }[]).map((h) => h.host), ['git.fixture.test'])
-  // Forget token on it drops the host as well; on a built-in host it drops only the token.
-  await auth2.clearToken({ host: 'git.fixture.test' })
-  assert.deepEqual(await g.deps.storage.get('hosts'), [])
-  await auth2.clearToken({ host: 'github.com' })
-  assert.ok((await auth2.status()).some((r) => r.host === 'github.com'))
-})
 
 test('status reads every workspace\'s remote, at most 8 git processes at a time', async () => {
   const remotes = Object.fromEntries(Array.from({ length: 150 }, (_, i) => [`/w/${i}`, i === 149 ? 'git@github.com:fixture-owner/last.git' : 'not a remote']))
@@ -357,4 +322,76 @@ test('status reads every workspace\'s remote, at most 8 git processes at a time'
   assert.equal(f.runs.filter((r) => r.cmd === 'git').length, 150)
   assert.equal(most, 8)
   assert.equal(rows.find((r) => r.host === 'github.com')!.needed, true) // the last workspace was read too
+})
+
+test('signing in to gh after Tandem started counts at the next panel load; within one load gh is asked once', async () => {
+  const o: Options = { gh: 'out' }
+  const f = fakeDeps(o)
+  const auth = createAuth(f.deps)
+  const asks = () => f.runs.filter((r) => r.cmd === 'gh' && r.args[0] === 'auth').length
+  const repo = { kind: 'github' as const, host: 'github.com', path: 'fixture-owner/fixture-repo' }
+  const github = async () => (await auth.status()).find((r) => r.host === 'github.com')!
+  // One panel load, signed out: auth.status and one adapter() per workspace share one ask.
+  assert.equal((await github()).source, 'none')
+  await Promise.all(Array.from({ length: 150 }, () => auth.adapter(repo).catch(() => null)))
+  assert.equal(asks(), 1)
+  o.gh = 'in' // `gh auth login` in a terminal, with the plugin running
+  f.clock.t += NONE_MS // the next load
+  assert.deepEqual([(await github()).source, (await github()).login], ['cli', 'cli-fixture'])
+  assert.equal(await (await auth.adapter(repo)).me(), 'cli-fixture')
+  // A signed-in answer is kept: gh is not asked again, however late.
+  const before = asks()
+  f.clock.t += 10 * NONE_MS
+  await auth.adapter(repo)
+  assert.equal(asks(), before)
+})
+
+test('a failed connect leaves the host list alone: the worker keeps a host it did not add in that call', async () => {
+  const f = fakeDeps({ glab: 'out' })
+  const auth = createAuth(f.deps)
+  await auth.addHost({ webUrl: 'https://git.fixture.test/gitlab' })
+  await assert.rejects(auth.setToken({ host: 'git.fixture.test', kind: 'gitlab', token: WRONG }))
+  assert.deepEqual(await f.deps.storage.get('hosts'), [{ host: 'git.fixture.test', web: 'https://git.fixture.test/gitlab' }]) // the path too
+  // Forget drops an added host (with or without a token); on a built-in host only the token.
+  await auth.clearToken({ host: 'git.fixture.test' })
+  assert.deepEqual(await f.deps.storage.get('hosts'), [])
+  await auth.clearToken({ host: 'github.com' })
+  assert.ok((await auth.status()).some((r) => r.host === 'github.com'))
+})
+
+test('Forget fails, and keeps the host, when the token cannot be deleted', async () => {
+  const key = tokenKey('https://git.fixture.test')
+  const f = fakeDeps({ glab: 'out', secrets: { [key]: JSON.stringify({ token: TOKEN }) } })
+  f.deps.secrets.delete = async () => {
+    throw new Error('keychain locked')
+  }
+  const auth = createAuth(f.deps)
+  await auth.addHost({ webUrl: 'https://git.fixture.test' })
+  await assert.rejects(auth.clearToken({ host: 'git.fixture.test' }), /could not forget the token for git.fixture.test: it is still stored/)
+  assert.deepEqual(((await f.deps.storage.get('hosts')) as { host: string }[]).map((h) => h.host), ['git.fixture.test'])
+  assert.equal((await auth.status()).find((r) => r.host === 'git.fixture.test')!.tokenStored, true)
+})
+
+test('a host that does not answer shows "did not answer" on its own row; the others come at once', async () => {
+  const f = fakeDeps({ gh: 'in' })
+  const inner = f.deps.run
+  f.deps.run = (cmd, args, options) => (cmd === 'glab' && args.includes('git.fixture.test') ? new Promise(() => {}) : inner(cmd, args, options)) // silent
+  const auth = createAuth(f.deps, 50)
+  await auth.addHost({ webUrl: 'https://git.fixture.test' })
+  const started = Date.now()
+  const rows = await auth.status()
+  assert.ok(Date.now() - started < 1000, `took ${Date.now() - started} ms`)
+  assert.deepEqual(rows.find((r) => r.host === 'github.com'), { host: 'github.com', kind: 'github', source: 'cli', needed: false, tokenStored: false, login: 'cli-fixture' })
+  const silent = rows.find((r) => r.host === 'git.fixture.test')!
+  assert.equal(silent.source, 'none')
+  assert.match(silent.problem!, /git.fixture.test did not answer within 0.05 seconds/)
+  assert.equal(silent.needed, true)
+})
+
+test('an added host whose name repeats a built-in host as labels is refused', async () => {
+  const auth = createAuth(fakeDeps().deps)
+  for (const webUrl of ['https://gitlab.com.evil.example', 'https://github.com.x.example', 'https://code.bitbucket.org.example']) {
+    await assert.rejects(auth.addHost({ webUrl }), /belongs to a host Tandem already knows|repeats/, webUrl)
+  }
+  assert.deepEqual(await auth.addHost({ webUrl: 'https://gitlab.example.com' }), { host: 'gitlab.example.com' })
 })

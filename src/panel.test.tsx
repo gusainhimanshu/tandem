@@ -201,8 +201,9 @@ test('Resume calls tools.resume and nothing else, once even on a double press', 
 
 test('the tripwire notice names the ordinary cause: an agent in an Orca chat session or on an SSH or WSL host', async () => {
   panel = await mount(panelModule, { host: host({ 'auth.status': signedIn, 'prs.list': { ...list, toolsOff: 'tripwire' } }, []) })
-  assert.ok(panel.find({ text: /Most often it is an agent in an Orca chat session or on an SSH or WSL host/ }))
-  assert.ok(panel.find({ text: /work only for agents in a local Orca terminal/ }))
+  assert.ok(panel.find({ text: /An agent in an Orca chat session or on an SSH or WSL host also causes this/ }))
+  assert.ok(panel.find({ text: /work only for Claude\s+Code and Codex in a local Orca terminal/ }))
+  assert.equal(panel.find({ text: /Most often/ }), null) // no frequency nobody measured
 })
 
 test('the port notice has no Resume button', async () => {
@@ -441,29 +442,83 @@ test('the Connect form says per host what the token must allow', async () => {
   assert.ok(panel.find({ text: /read:pullrequest, write:pullrequest, read:repository and read:user/ }))
 })
 
-test('a GitLab of your own with no token: the address is added and the panel checks again, with no token sent', async () => {
+const own = (o: Partial<{ source: Source; tokenStored: boolean; login: string }> = {}) => ({ host: 'git.fixture.test', kind: 'gitlab' as const, source: 'none' as Source, needed: true, tokenStored: false, ...o })
+const withOwn = (o?: Partial<{ source: Source; tokenStored: boolean; login: string }>) => ({ hosts: [...signedOut.hosts, own(o)] })
+
+test('a GitLab of your own with no token: kept only when glab is signed in to exactly that host', async () => {
   const calls: Call[] = []
-  panel = await mount(panelModule, { host: host({ 'hosts.add': { host: 'git.fixture.test' } }, calls) })
+  // glab signed in to it: added, then the panel checks again and closes the form. No token is sent.
+  panel = await mount(panelModule, { host: host({ 'hosts.add': { host: 'git.fixture.test' }, 'auth.status': (n: number) => (n === 1 ? signedOut : withOwn({ source: 'cli', login: 'sample-reviewer' })) }, calls) })
   await panel.select({ label: 'Host kind' }, 'gitlab')
   await panel.type({ label: 'GitLab address' }, 'git.fixture.test', { replace: true })
   await panel.press({ role: 'button', text: 'Connect' })
   assert.deepEqual(sent(calls, 'hosts.add'), [{ webUrl: 'https://git.fixture.test' }])
-  assert.deepEqual(sent(calls, 'auth.setToken'), [])
-  assert.equal(sent(calls, 'auth.status').length, 2)
-  assert.equal(panel.find({ text: 'Paste a token first.' }), null)
-  // GitHub still needs one.
-  await panel.select({ label: 'Host kind' }, 'github')
-  await panel.press({ role: 'button', text: 'Connect' })
-  assert.ok(panel.find({ text: 'Paste a token first.' }))
+  assert.deepEqual([sent(calls, 'auth.setToken'), sent(calls, 'auth.clearToken')], [[], []])
+  assert.equal(panel.find({ text: /glab is not signed in/ }), null)
+  assert.equal(panel.find({ label: 'GitLab address' }), null, 'the form closed')
 })
 
-test('Forget token on a GitLab you added says it forgets the host too, and its row goes', async () => {
-  const own = { host: 'git.fixture.test', kind: 'gitlab' as const, source: 'token' as Source, needed: true, tokenStored: true }
+test('no token and glab not signed in to it: the host just added is taken out, the form stays open and says why', async () => {
   const calls: Call[] = []
-  panel = await mount(panelModule, { host: host({ 'auth.status': { hosts: [...signedIn.hosts, own] }, 'auth.clearToken': { ok: true } }, calls) })
-  await panel.press({ role: 'button', text: 'Forget token' })
-  assert.ok(panel.find({ text: 'Forget git.fixture.test and its token? Add it again to use it.' }))
-  await panel.press({ role: 'button', text: 'Forget' })
-  assert.deepEqual(sent(calls, 'auth.clearToken'), [{ host: 'git.fixture.test' }])
-  assert.equal(panel.find({ text: 'git.fixture.test' }), null)
+  panel = await mount(panelModule, { host: host({ 'hosts.add': { host: 'gitlab.exmaple.test' }, 'auth.clearToken': { ok: true }, 'auth.status': (n: number) => (n === 2 ? { hosts: [...signedOut.hosts, { ...own(), host: 'gitlab.exmaple.test' }] } : signedOut) }, calls) })
+  await panel.select({ label: 'Host kind' }, 'gitlab')
+  await panel.type({ label: 'GitLab address' }, 'gitlab.exmaple.test', { replace: true })
+  await panel.press({ role: 'button', text: 'Connect' })
+  assert.deepEqual(sent(calls, 'auth.clearToken'), [{ host: 'gitlab.exmaple.test' }])
+  assert.ok(panel.find({ text: /glab is not signed in to gitlab\.exmaple\.test\. Paste a token for it/ }))
+  assert.ok(panel.find({ label: 'GitLab address' }), 'the form stays open')
+  assert.equal(sent(calls, 'auth.status').length, 3, 'the list is read again, so panel and worker agree')
+  assert.equal(panel.find({ text: 'gitlab.exmaple.test' }), null, 'no row for the host taken out')
+  // gitlab.com, the form's default, signed out: says why too, and a built-in host is never "forgotten".
+  calls.length = 0
+  await panel.type({ label: 'GitLab address' }, 'gitlab.com', { replace: true })
+  await panel.press({ role: 'button', text: 'Connect' })
+  assert.ok(panel.find({ text: /glab is not signed in to gitlab\.com/ }))
+  assert.deepEqual([sent(calls, 'hosts.add'), sent(calls, 'auth.clearToken')], [[], []])
+})
+
+test('an error with no token typed is shown as it is: nothing is masked with an empty secret', async () => {
+  panel = await mount(panelModule, { host: host({ 'hosts.add': new Error('refused: give the GitLab by its DNS name') }, []) })
+  await panel.select({ label: 'Host kind' }, 'gitlab')
+  await panel.type({ label: 'GitLab address' }, 'localhost', { replace: true })
+  await panel.press({ role: 'button', text: 'Connect' })
+  assert.ok(panel.find({ text: 'refused: give the GitLab by its DNS name' }))
+  assert.ok(!JSON.stringify(panel.tree()).includes('•••'))
+})
+
+test('a wrong token on a GitLab already listed keeps the host, so the right token after it is taken', async () => {
+  const calls: Call[] = []
+  panel = await mount(panelModule, {
+    host: host({ 'auth.status': withOwn(), 'auth.setToken': (n: number) => (n === 1 ? Promise.reject(new Error('git.fixture.test answered 401')) : { ok: true }) }, calls),
+  })
+  await panel.press({ role: 'button', text: 'Connect git.fixture.test' })
+  await panel.type({ label: 'Access token' }, `${TOKEN}-wrong`, { submit: true })
+  assert.ok(panel.find({ text: /answered 401/ }))
+  await panel.type({ label: 'Access token' }, TOKEN, { submit: true })
+  assert.deepEqual(sent(calls, 'auth.setToken').map((i: any) => i.host), ['git.fixture.test', 'git.fixture.test'])
+  assert.deepEqual([sent(calls, 'hosts.add'), sent(calls, 'auth.clearToken')], [[], []], 'a host listed before is neither added again nor taken out')
+})
+
+test('a wrong token on a GitLab this press added takes that host out again, and the list is read again', async () => {
+  const calls: Call[] = []
+  panel = await mount(panelModule, { host: host({ 'hosts.add': { host: 'gitlab.exmaple.test' }, 'auth.setToken': new Error('answered 401'), 'auth.clearToken': { ok: true } }, calls) })
+  await panel.select({ label: 'Host kind' }, 'gitlab')
+  await panel.type({ label: 'GitLab address' }, 'gitlab.exmaple.test', { replace: true })
+  await panel.type({ label: 'Access token' }, TOKEN, { submit: true })
+  assert.deepEqual(sent(calls, 'auth.clearToken'), [{ host: 'gitlab.exmaple.test' }])
+  assert.equal(sent(calls, 'auth.status').length, 2)
+  assert.ok(panel.find({ text: /answered 401/ }))
+})
+
+test('every GitLab you added can be forgotten, with or without a token, and its row goes', async () => {
+  for (const tokenStored of [false, true]) {
+    const calls: Call[] = []
+    panel = await mount(panelModule, { host: host({ 'auth.status': { hosts: [...signedIn.hosts, own({ tokenStored })] }, 'auth.clearToken': { ok: true } }, calls) })
+    await panel.press({ role: 'button', text: 'Forget host' })
+    assert.ok(panel.find({ text: 'Forget git.fixture.test, and its token if one is kept? Add it again to use it.' }))
+    await panel.press({ role: 'button', text: 'Forget' })
+    assert.deepEqual(sent(calls, 'auth.clearToken'), [{ host: 'git.fixture.test' }])
+    assert.equal(panel.find({ text: 'git.fixture.test' }), null)
+    panel.unmount()
+  }
 })

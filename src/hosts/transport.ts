@@ -71,6 +71,9 @@ function refusedCertificate(error: unknown): string {
 // the credential never leaves that origin. A request, redirects and body included, ends after `timeoutMs`:
 // a host that takes the connection and never answers must not hold up the panel or the review queue.
 export const HTTPS_TIMEOUT_MS = 30_000
+// A write with no answer may still have reached the host: never call it "not sent".
+const noAnswer = (method: string) =>
+  method === 'GET' ? 'no answer' : 'no answer in time. It may have been posted: look on the host before you send it again.'
 export function httpsTransport(fetchFn: typeof fetch, base: string, authorization: string, timeoutMs = HTTPS_TIMEOUT_MS): Transport {
   const origin = new URL(base).origin
   if (!base.startsWith('https://') || base.endsWith('/')) throw new HostError('refused: an API root that is not https')
@@ -89,7 +92,7 @@ export function httpsTransport(fetchFn: typeof fetch, base: string, authorizatio
         response = await fetchFn(url, { method, headers, body, redirect: 'manual', signal })
       } catch (error) {
         const code = refusedCertificate(error)
-        throw new HostError(`${request.method} ${url.host} failed: ${code ? `its certificate was refused (${code}), so nothing was sent. A security program or proxy may be inspecting HTTPS` : 'no answer'}`)
+        throw new HostError(`${request.method} ${url.host} failed: ${code ? `its certificate was refused (${code}), so nothing was sent. A security program or proxy may be inspecting HTTPS` : noAnswer(request.method)}`)
       }
       const location = response.headers.get('location')
       if (response.status >= 300 && response.status < 400 && location !== null) {
@@ -108,7 +111,7 @@ export function httpsTransport(fetchFn: typeof fetch, base: string, authorizatio
       try {
         return { status: response.status, headers: out, body: await response.text() }
       } catch {
-        throw new HostError(`${request.method} ${url.host} failed: no answer`, response.status)
+        throw new HostError(`${request.method} ${url.host} failed: ${noAnswer(request.method)}`, response.status)
       }
     }
   }

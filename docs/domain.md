@@ -110,7 +110,7 @@ Cross-workspace Bitbucket APIs were [removed on 14 April 2026](https://community
 
 **GitLab without `glab`** (it may not be installed) is the same API over HTTPS with the token in `Authorization: Bearer` (never `PRIVATE-TOKEN`, which `fetch` forwards on a redirect): per host, ask for a token with scope `api` and check it with `GET /user`. Nothing above needs the CLI.
 
-**Which host is a remote?** `github.com`, `gitlab.com` and `bitbucket.org` by name; otherwise a host the user already added in Tandem or `glab`; otherwise ask whether it is GitLab and for its web URL (it may differ from the SSH host or carry a path), then confirm with [`GET <url>/api/v4/version`](https://docs.gitlab.com/api/metadata/), which needs a token. Never send a token to a host the user has not confirmed for it.
+**Which host is a remote?** `github.com`, `gitlab.com` and `bitbucket.org` by name; otherwise only a host the user added in Tandem (a host `glab` knows is not found by itself): ask for its web URL (it may differ from the SSH host or carry a path), then confirm it by signing in, with a token checked by [`GET /user`](https://docs.gitlab.com/api/users/#retrieve-the-current-user) or with `glab` signed in to that host. ([`GET <url>/api/v4/version`](https://docs.gitlab.com/api/metadata/) would confirm it too, but needs a token.) Never send a token to a host the user has not confirmed for it.
 
 ## Rate limits
 

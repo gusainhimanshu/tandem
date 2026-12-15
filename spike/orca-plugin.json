@@ -5,7 +5,7 @@
   "version": "0.1.0",
   "description": "Throwaway spike that probes what an Orca plugin can do, for docs/platform.md.",
   "engines": {
-    "orca": ">=1.4.276"
+    "orca": ">=1.4.309"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,

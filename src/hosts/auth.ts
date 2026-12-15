@@ -64,9 +64,17 @@ async function inBatches<T, R>(items: T[], limit: number, fn: (item: T) => Promi
 
 const safe = (error: unknown): string => (error instanceof HostError ? error.message : 'the host could not be reached')
 
-export function createAuth(deps: Deps) {
+// One host's row in auth.status waits at most this long, so a silent host (a company GitLab with the VPN
+// off) shows as "did not answer" on its own row while the others show at once, well inside Orca's 30 s.
+export const STATUS_HOST_MS = 5_000
+// A "not signed in" answer is shared for this long, so one panel load (auth.status and prs.list, one ask
+// per workspace) asks gh once, not once per workspace; a sign-in made after it counts at the next load.
+export const NONE_MS = 10_000
+
+export function createAuth(deps: Deps, hostMs = STATUS_HOST_MS) {
   const memory = new Map<string, string>() // tokens where there is no keychain: this worker's life only
   const resolved = new Map<string, Promise<{ source: Source; transport?: Transport }>>()
+  const noneAt = new Map<string, number>() // when a kept "not signed in" was asked
 
   async function entries(): Promise<Entry[]> {
     const added = await deps.storage.get('hosts')
@@ -108,24 +116,33 @@ export function createAuth(deps: Deps) {
   }
 
   // Hosts a remote of an open local workspace points at (`git remote get-url origin`).
-  async function inUse(list: Entry[]): Promise<Set<string>> {
+  // Filled as remotes are read: status() takes what it has when its time is up.
+  async function inUse(list: Entry[], used: Set<string>): Promise<void> {
     const gitlabHosts = list.filter((e) => !BUILT_IN.includes(e)).map((e) => e.host)
     // On this machine: Orca's workspace.list names a worktree's host 'local' and a project-group folder's null.
     const local = (await deps.workspaces().catch(() => [])).filter((w) => w.hostId === 'local' || w.hostId === null)
-    const remotes = await inBatches(local, GIT_AT_ONCE, (w) => deps.run('git', ['remote', 'get-url', 'origin'], { cwd: w.path, timeoutMs: 10_000 }))
-    return new Set(remotes.flatMap((r) => (r.code === 0 ? [repoFromRemote(r.stdout.trim(), gitlabHosts)?.host ?? ''] : [])))
+    await inBatches(local, GIT_AT_ONCE, async (w) => {
+      const r = await deps.run('git', ['remote', 'get-url', 'origin'], { cwd: w.path, timeoutMs: 10_000 })
+      const host = r.code === 0 ? repoFromRemote(r.stdout.trim(), gitlabHosts)?.host : undefined
+      if (host) used.add(host)
+    })
   }
 
   function resolveCached(entry: Entry) {
+    const at = noneAt.get(entry.host)
+    if (at !== undefined && deps.now() - at >= NONE_MS) resolved.delete(entry.host)
     let p = resolved.get(entry.host)
     if (!p) {
+      noneAt.delete(entry.host)
       const mine = (p = resolve(entry))
       resolved.set(entry.host, mine)
-      const drop = () => resolved.get(entry.host) === mine && resolved.delete(entry.host)
-      mine.then((r) => r.source === 'none' && drop(), drop) // never keep "not signed in", nor a failure
+      const ours = () => resolved.get(entry.host) === mine
+      // A signed-in answer is kept; "not signed in" for NONE_MS only; a failure never.
+      mine.then((r) => void (r.source === 'none' && ours() && noneAt.set(entry.host, deps.now())), () => void (ours() && resolved.delete(entry.host)))
     }
     return p
   }
+
 
   async function dropHost(host: string): Promise<void> {
     const current = await deps.storage.get('hosts')
@@ -156,17 +173,31 @@ export function createAuth(deps: Deps) {
   return {
     async status(): Promise<HostStatus[]> {
       const list = await entries()
-      const used = await inUse(list)
-      // All hosts at once: one that does not answer (a company GitLab with the VPN off) must not hold up the rest.
-      return Promise.all(list.map(async (entry) => {
+      const used = new Set<string>()
+      const reading = inUse(list, used)
+      const late = <T,>(value: T) => new Promise<T>((r) => setTimeout(r, hostMs, value).unref?.())
+      // All hosts at once, each within hostMs: one that does not answer must not hold up the rest.
+      const rows = await Promise.all(list.map(async (entry) => {
         const tokenStored = (await readToken(entry).catch(() => null)) !== null
-        const row: HostStatus = { host: entry.host, kind: entry.kind, source: 'none', needed: used.has(entry.host) || !BUILT_IN.includes(entry), tokenStored }
-        try {
+        const row: HostStatus = { host: entry.host, kind: entry.kind, source: 'none', needed: false, tokenStored }
+        let found: Source = 'none' // the source, also when me() then fails
+        const check = async () => {
           const { source, transport } = await resolveCached(entry)
-          row.source = source
-          if (transport) row.login = await adapters[entry.kind](transport).me()
-          if (source === 'token' && memory.has(tokenKey(entry.web))) row.problem = IN_MEMORY
+          found = source
+          const login = transport ? await adapters[entry.kind](transport).me() : undefined
+          return { source, login }
+        }
+        try {
+          const done = await Promise.race([check(), late(null)])
+          if (!done) {
+            row.problem = `${entry.host} did not answer within ${hostMs / 1000} seconds. Check now tries again.`
+            return row
+          }
+          row.source = done.source
+          if (done.login !== undefined) row.login = done.login
+          if (done.source === 'token' && memory.has(tokenKey(entry.web))) row.problem = IN_MEMORY
         } catch (error) {
+          row.source = found
           row.problem = safe(error)
           if ((error as HostError).status === 401) {
             row.source = 'none' // a revoked or rejected sign-in is no sign-in
@@ -176,6 +207,9 @@ export function createAuth(deps: Deps) {
         }
         return row
       }))
+      await Promise.race([reading, late(undefined)])
+      for (const row of rows) row.needed = used.has(row.host) || !BUILT_IN.some((e) => e.host === row.host)
+      return rows
     },
 
     // A failed connect leaves one log line with the reason: the panel's message is gone once it is closed. Only a host
@@ -189,12 +223,7 @@ export function createAuth(deps: Deps) {
         let why = !entry ? 'not a host the user added' : error instanceof HostError ? error.message : 'the answer could not be read or the token could not be kept'
         for (const secret of [token, email]) if (typeof secret === 'string' && secret !== '') why = why.split(secret).join('•••')
         deps.log(`connect to ${entry?.host ?? 'a host'} failed: ${why}`)
-        // An added host that cannot sign in by any means (no token kept, glab not signed in to it) goes
-        // out again, so a mistyped address does not stay for ever.
-        if (entry && !BUILT_IN.includes(entry) && !(await readToken(entry).catch(() => null))) {
-          const source = (await resolveCached(entry).catch(() => ({ source: 'none' as const }))).source
-          if (source === 'none') await dropHost(entry.host)
-        }
+        // The host stays: only the panel knows whether this press of Connect added it, and takes it out then.
         throw error
       }
     },
@@ -204,8 +233,9 @@ export function createAuth(deps: Deps) {
       if (!entry) throw new HostError('refused: not a host Tandem knows')
       const key = tokenKey(entry.web)
       memory.delete(key)
-      await deps.secrets.delete(key).catch(() => {}) // none stored, or no keychain
+      await deps.secrets.delete(key).catch(() => {}) // none stored, or no keychain: read back below
       resolved.delete(entry.host)
+      if (await readToken(entry).catch(() => null)) throw new HostError(`could not forget the token for ${entry.host}: it is still stored`)
       if (!BUILT_IN.includes(entry)) await dropHost(entry.host) // Forget on an added host forgets the host too
       return { ok: true }
     },
@@ -226,7 +256,9 @@ export function createAuth(deps: Deps) {
       // A DNS name only: no IP address, no single label (localhost), no punycode look-alike.
       if (!/^(?!-)[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z][a-z0-9-]*$/.test(hostname) || hostname.split('.').some((l) => l.startsWith('xn--')))
         throw new HostError('refused: give the GitLab by its DNS name')
-      if (BUILT_IN.some((e) => hostname === e.host || hostname.endsWith(`.${e.host}`))) throw new HostError(`refused: ${hostname} belongs to a host Tandem already knows`)
+      // Under a built-in host, or repeating one as labels (gitlab.com.evil.example, a pasted look-alike).
+      if (BUILT_IN.some((e) => `.${hostname}.`.includes(`.${e.host}.`)))
+        throw new HostError(`refused: ${hostname} belongs to, or repeats the name of, a host Tandem already knows`)
       const host = url.port ? `${hostname}:${url.port}` : hostname
       const web = `https://${host}${url.pathname.replace(/\/+$/, '')}`
       const current = await deps.storage.get('hosts')
