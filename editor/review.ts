@@ -301,6 +301,8 @@ function decideButton(env: Env): HTMLElement {
 function decidedNote(t: Tab): string {
   const [yes, ask] = t.own ? ['Merge', 'Ask the agent for changes'] : ['Approve', 'Ask for changes']
   const off = t.own ? t.mergeOff?.() : ''
+  // The host said a merge from this tab went through: every control stays off until a Refresh shows it merged.
+  if (t.own && t.merge?.hold) return `${yes} and ${ask} stay off: ${HOST_NAME[t.ref?.kind ?? 'github']} said it merged ${short(t.merge.head)}. Refresh again.`
   return !mayApprove(t) ? `${ask} is on for ${short(t.head!)}. ${yes} waits until its files can be read.`
     : off ? `${ask} is on for ${short(t.head!)}. Merge stays off: ${off}`
     : `${yes} and ${ask} are on for ${short(t.head!)}.`
@@ -731,7 +733,7 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
           keptBox('merged') // the request box's text stays, to copy or discard
           say(mergedSentence(head, out.head, branch))
           const at = D.activeElement // the controls go: the focus follows only from Merge itself, or from nowhere; never from a box being typed in
-          if (!at || at === mergeBtn || at === D.body) result.focus()
+          if (!at || at === mergeBtn || at === D.body) result.focus({ preventScroll: true }) // the diff stays where it was
         }, true)
       },
     }, icon('check'), `Merge ${short(head)}`)

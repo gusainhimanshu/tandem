@@ -8,11 +8,31 @@ On GitHub, GitLab and Bitbucket Cloud:
 
 - **The panel** in Orca's right sidebar lists the pull requests of your open workspaces and the ones waiting for your review, and calls out the riskiest.
 - **The review tab** shows the changed files and their diff, risky parts first. Click a line (or reach it with Tab and the arrow keys and press Enter) to comment on it. **Approve** and **Ask for changes** post your verdict on the head you are looking at; if new commits arrive, the tab says so and you decide on the new head.
-- **Your own pull request** (the ones your agents open under your account): the bar offers **Merge** and **Ask the agent for changes** instead, because the host refuses your own approval there. Merge merges the commit named on the button, only in a way the repository allows (a short "Merge as" list where it allows several, starting on the way you last used there), shows the commit's checks beside it and does not stop you for failing ones, and deletes no branch. Only you can merge through Tandem: no agent tool, switch or allowance can. Where the branch merges through a merge queue or train, Tandem does not merge; merge on the host. "Merged" is said only when the host says so; otherwise Tandem says the host has not said, and you Refresh. **Ask the agent for changes** posts your text as your comment on the pull request and keeps it for an agent in a workspace of that repository on that branch, which gets it the next time it reads the pull request with Tandem's tools; Tandem gives you one line to paste into the agent's terminal and types nothing itself. The request ends once the agent has read it and pushed, or when the pull request closes. On Bitbucket a merge cannot name the commit it merges, so Tandem checks the commit itself just before merging; a push in that instant could be merged unread.
+- **Your own pull request** (the ones your agents open under your account): the bar offers **Merge** and **Ask the agent for changes** instead of Approve and Ask for changes, because the host refuses your own approval there. See [Your own pull request](#your-own-pull-request).
 - **Run AI review** starts an agent that reads the pull request and posts line comments and a summary (see below).
 - **Agent tools.** Claude Code and Codex running in a local Orca terminal can read pull requests, post comments and start an AI review (`tandem_review`) through Tandem. An AI review an agent starts is like one you start: it uses your AI plan and posts under your name. Only people approve, with two exceptions you turn on yourself: **Let an agent approve this head once** (in the review tab, for one hour) and **Let agents approve in this repository** (a switch per repository in the panel). Text in a pull request can talk an agent into approving it. **Do not turn the switch on where an approval merges a pull request by itself.**
 
 Everything Tandem posts goes out under your own account. What an agent wrote is marked as an agent's.
+
+## Your own pull request
+
+When you opened the pull request yourself (Tandem is signed in as its author), the bar at the bottom of the review tab has two buttons.
+
+**Merge** merges the commit named on the button, for example "Merge a1b2c3d".
+- It merges only in a way the repository allows. Where several are allowed, a short "Merge as" list starts on the way you last used there.
+- It stays off until the tab has read the whole list of changed files, and after new commits until you Refresh and press "Decide on".
+- Beside it are the host's checks for that commit, such as "GitHub's checks: 1 failed, 5 passed. Merge may go through anyway." They do not stop you: a failing check blocks the merge only if the repository requires that check, and then the host refuses and the tab shows its words.
+- One press merges; there is no second "are you sure". "Merged" is said only when the host says so. If it does not answer in time, the tab says the host has not said whether it merged and that it may still go through: Refresh to see.
+- Tandem deletes no branch. Where the branch merges through a merge queue or train, Tandem does not merge; merge on the host.
+- Only you can merge through Tandem: no agent tool, switch or allowance can.
+- On GitHub a fine-grained token needs Contents read and write to merge.
+- **Bitbucket** has no way to tell it which commit to merge. Tandem reads the latest commit just before it merges, so a push in that moment could be merged before you see it. If the commit Bitbucket merged is not the one on the button, the tab says so.
+
+**Ask the agent for changes** posts what you type as your own comment on the pull request, and keeps it for the agent.
+- An agent working in that repository, on that branch, gets your request the next time it reads the pull request through Tandem's tools.
+- Tandem does not type into the agent's terminal. After you post, it shows one line to paste there, which tells the agent to read your request, make the changes and push.
+- The bar then says whether an agent has read it. The request ends once the agent has pushed after reading it, or when the pull request is closed or merged.
+- On a pull request from a fork, nothing is kept for an agent: the comment is posted, and you tell the agent yourself.
 
 ## What is off
 
