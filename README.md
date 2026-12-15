@@ -34,9 +34,12 @@ Automatic reviews are off in this version. The **Review automatically** setting 
 ## What Tandem keeps, and how to remove it
 
 - **Tokens** you give it, in Orca's encrypted secret store; on Linux without a keychain in memory only, so Tandem asks again after each restart. **Forget token** in the panel removes one.
-- **The review ledger** (which pull request and head was reviewed, and the summary comment's id) and the **per-repository switches**, in Tandem's plugin storage in Orca.
+- **In Tandem's plugin storage in Orca:** the review ledger (which pull request and head was reviewed, and the summary comment's id), the text of a review that is not fully posted yet, the per-repository switches, one-off approvals, the GitLab addresses you added, and the ids of review terminals.
 - **A pointer file** under `.tandem/` in each repository whose review you opened (see Install), and a **folder per review run** (`tandem-reviews` under your local app data on Windows, or the temp folder elsewhere), removed when the run ends.
-- Uninstall with `orca plugin uninstall`; delete the `.tandem/` folders yourself. Tandem sends nothing anywhere but your git hosts and, for an AI review, Claude Code. It has no telemetry.
+
+To remove Tandem: first press **Forget token** in the panel for each host with a token, and **Forget host** for each GitLab you added. Uninstalling may not remove the plugin's secrets or storage. Then run `orca plugin uninstall` with the key `orca plugin list` shows for Tandem, and delete the `.tandem/` folders yourself.
+
+Tandem talks to your git hosts. It hands pull request text to Claude Code for an AI review, and through the agent tools to whichever agent calls them, Codex included. It sends nothing anywhere else and has no telemetry.
 
 ## Limits
 
