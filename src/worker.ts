@@ -26,6 +26,8 @@ export const run: Run = (cmd, args, options = {}) =>
   })
 
 export function makeDeps(orca: OrcaWorkerApi): Deps {
+  type Status = Omit<Parameters<Deps['setStatus']>[0], 'part'>
+  const parts = new Map<string, Status>()
   const call = orca.host.call.bind(orca.host)
   return {
     now: Date.now,
@@ -51,8 +53,12 @@ export function makeDeps(orca: OrcaWorkerApi): Deps {
     openEditor: async (params) => {
       await call('editor.open', params)
     },
-    setStatus: async (params) => {
-      await call('statusBar.update', { id: 'tandem', ...params })
+    setStatus: async ({ part, ...status }) => {
+      // The one place that decides the status bar: the most severe part shows; neutral when none is off.
+      parts.set(part, status)
+      const rank = (s: Status) => (s.tone === 'danger' ? 2 : s.tone === 'warning' ? 1 : 0)
+      const shown = [...parts.values()].reduce<Status>((a, b) => (rank(b) > rank(a) ? b : a), { text: 'Tandem', tone: 'neutral', tooltip: 'Tandem: pull request reviews with agents' })
+      await call('statusBar.update', { id: 'tandem', ...shown })
     },
     post: (event, payload) => orca.panels.post(event as never, payload as never)
   }
@@ -77,7 +83,7 @@ export async function start(orca: OrcaWorkerApi, parts: hooks.Parts = hooks.part
       },
       (error) => {
         deps.log(`guard.load failed: ${String(error)}`)
-        deps.setStatus({ text: 'Tandem: guard failed', tone: 'danger', tooltip: "Tandem's tools are off until Orca restarts it" }).catch(() => {})
+        deps.setStatus({ part: 'guard', text: 'Tandem: guard failed', tone: 'danger', tooltip: "Tandem's tools are off until Orca restarts it" }).catch(() => {})
       }
     )
   let timer: ReturnType<typeof setTimeout> | undefined

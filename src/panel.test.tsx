@@ -141,6 +141,7 @@ test('Resume calls tools.resume and nothing else, once even on a double press', 
     host: host({ 'auth.status': signedIn, 'prs.list': { ...list, toolsOff: 'tripwire' }, 'tools.resume': () => later(30, { ok: true }) }, calls),
   })
   assert.ok(panel.find({ text: /a call with no Orca announcement/ }), 'the tripwire notice names its cause')
+  assert.ok(panel.find({ text: /waiting while Tandem or Orca restarted/ }), 'it does not blame an intruder for every trip')
   const before = calls.length
   const press = () => panel!.press({ role: 'button', text: /Resume agent tools|Resuming/ })
   await Promise.all([press(), press()])

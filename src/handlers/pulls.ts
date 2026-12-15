@@ -10,6 +10,7 @@ import { repoFromRemote } from '../core/repos.ts'
 import type { HostAdapter } from '../hosts/adapter.ts'
 import { authFor } from '../hosts/auth.ts'
 import { HostError } from '../hosts/transport.ts'
+import { toolsOff } from './tools.ts'
 
 declare module 'orca' {
   interface PluginRequests {
@@ -247,7 +248,7 @@ async function hideFromGit(deps: Deps, cwd: string): Promise<void> {
 export function register(orca: OrcaWorkerApi, deps: Deps): void {
   const focused = async () => (await orca.host.call('workspace.readContext', {}))?.workspaceId
   const pulls = createPulls(deps, (repo) => authFor(deps).adapter(repo), focused)
-  orca.panels.handle('prs.list', () => pulls.list())
+  orca.panels.handle('prs.list', async () => ({ ...(await pulls.list()), ...toolsOff() }))
   orca.panels.handle('review.open', (input) => pulls.open(input))
   orca.panels.handle('pr.get', (input) => pulls.get(input))
   orca.panels.handle('pr.file', (input) => pulls.file(input))
