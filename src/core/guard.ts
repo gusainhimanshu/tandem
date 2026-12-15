@@ -1,7 +1,11 @@
 // Task 9: the review-terminal guard (docs/architecture.md, "A review agent is boxed in"). A review agent
 // reads text written by strangers with nobody watching, so it is held, not asked: here by the deny in
 // agent.tool.before and by launch flags, and once more inside each Tandem tool (src/handlers/tools.ts).
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { Deny, Deps, Json, LaunchEvent, StatusEvent, ToolEvent } from './deps.ts'
+import { HOST } from '../mcp/http.ts'
 import { denyCall } from '../mcp/server.ts'
 import { TOOL_NAMES } from '../mcp/tools.ts'
 
@@ -18,7 +22,7 @@ let terminals = new Map<string, ReviewTerminal>()
 let running = new Set<string>() // run ids whose agent may still call the four tools
 let ready = false
 let onLoaded: (() => void) | undefined
-type Pending = ReviewTerminal & { agent: string; path: string; seen: Set<string>; flagged: Set<string | undefined> }
+type Pending = ReviewTerminal & { agent: string; path: string; folder: string; seen: Set<string>; flagged: Set<string | undefined> }
 let pending: Pending[] = []
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
@@ -68,11 +72,15 @@ export function decide(event: ToolEvent, _deps: Deps): Deny | undefined {
   return { deny }
 }
 
-// Claude Code's flags for a review. No value holds a space, comma or quote, so they read the same in every shell
-// Orca may type them into. --strict-mcp-config keeps the one config file Orca itself adds. Built-in tools are
+// Claude Code's flags for a review. No value holds a space, comma or quote, so cmd and sh read them the same.
+// -p: it runs once and exits, so no agent stays behind with a stranger's text, its session is not kept for anyone to
+// resume, and it asks no trust question about the folder, which is Tandem's own and empty. --strict-mcp-config: only
+// the one server in the file Tandem gives it. Built-in tools are
 // both left out (--tools=) and refused by name, with Tandem's other tools: a deny rule beats the user's own allow rules.
 const BUILT_IN = 'Agent Bash Edit Glob Grep KillShell Monitor NotebookEdit PowerShell Read Skill Task WebFetch WebSearch Write'.split(' ')
 const FLAGS = [
+  '-p',
+  '--no-session-persistence',
   '--permission-mode dontAsk',
   '--setting-sources user',
   '--strict-mcp-config',
@@ -82,8 +90,33 @@ const FLAGS = [
   `--disallowedTools ${[...BUILT_IN, ...[...TOOL_NAMES].filter((t) => !REVIEW_TOOLS.includes(t))].join(' ')}`
 ].join(' ')
 
+// Claude Code puts its starting folder's path, git branch, changed file names and last commits into the agent's context,
+// where a stranger's text could ask for them. So a review starts in an empty folder made for it, in no git repository,
+// and only if the script got there. Beside that folder: the script, the prompt and the MCP config.
+const WINDOWS = process.platform === 'win32'
+const SCRIPT = WINDOWS ? 'start.cmd' : 'start.sh'
+const SAYS = 'echo Tandem is reviewing a pull request here. There is nothing to answer.'
+const START = WINDOWS
+  ? ['@echo off', 'cd /d "%~dp0empty" || exit /b 1', SAYS, 'set CLAUDE_CODE_DISABLE_AUTO_MEMORY=1', `"%TANDEM_CLAUDE%" ${FLAGS} "--mcp-config=%~dp0mcp.json" < "%~dp0prompt.txt"`, ''].join('\r\n')
+  : ['dir=$(dirname "$0")', 'cd "$dir/empty" || exit 1', SAYS, 'export CLAUDE_CODE_DISABLE_AUTO_MEMORY=1', `exec "$TANDEM_CLAUDE" ${FLAGS} "--mcp-config=$dir/mcp.json" < "$dir/prompt.txt"`, ''].join('\n')
+
+let last: string | undefined // the folder of the run before this one, whose agent has exited
+async function startFolder(deps: Deps, prompt: string): Promise<string> {
+  if (last) await rm(last, { recursive: true, force: true }).catch(() => {})
+  const folder = (last = await mkdtemp(join(tmpdir(), 'tandem-review-'))) // readable by this user only
+  const empty = join(folder, 'empty')
+  await mkdir(empty)
+  // A repository around the temporary folder would be the agent's again.
+  if ((await deps.run('git', ['rev-parse', '--git-dir'], { cwd: empty, timeoutMs: 10_000 })).code === 0) throw new Error('the temporary folder is inside a git repository')
+  await writeFile(join(folder, 'prompt.txt'), prompt)
+  await writeFile(join(folder, 'mcp.json'), JSON.stringify({ mcpServers: { tandem: { type: 'http', url: `http://${HOST}/mcp` } } }))
+  await writeFile(join(folder, SCRIPT), START)
+  return folder
+}
+
 // agent.launch.before: the changed launch for a pending review launch, else undefined (pass). Every argument
-// the launch had is dropped (Orca's own default is --dangerously-skip-permissions): only the program is kept.
+// the launch had is dropped (Orca's own default is --dangerously-skip-permissions): only the program is kept, and
+// the script above starts it. The paths go through the environment, so the command reads the same in every shell.
 // A command that is not plainly Claude Code cannot be held, so it is replaced by one that starts no agent; a launch that
 // took no flags ends the run (src/core/review.ts).
 export function launchFlags(event: LaunchEvent, _deps: Deps): LaunchEvent | undefined {
@@ -95,22 +128,26 @@ export function launchFlags(event: LaunchEvent, _deps: Deps): LaunchEvent | unde
     p.seen.add(event.terminalId)
     terminals.set(event.terminalId, { pr: p.pr, runId: p.runId, workspaceId: p.workspaceId })
   }
-  const program = /^(?:& )?(?:'[^']+'|"[^"]+"|[^\s'"]+)(?=\s|$)/.exec(event.command.trim())?.[0]
-  if (!program || !/(?:^|[\s\\/'"])claude(?:\.exe|\.cmd)?['"]?$/i.test(program)) return { ...event, command: 'echo Tandem cannot hold this agent command to its limits so it did not start the review' }
+  const m = /^(?:& )?(?:'([^']+)'|"([^"]+)"|([^\s'"]+))(?=\s|$)/.exec(event.command.trim())
+  const program = m?.[1] ?? m?.[2] ?? m?.[3]?.replace(/^~(?=[\\/])/, homedir())
+  if (!program || !/(?:^|[\\/])claude(?:\.exe|\.cmd)?$/i.test(program)) return { ...event, command: 'echo Tandem cannot hold this agent command to its limits so it did not start the review' }
   p.flagged.add(event.terminalId)
-  return { ...event, command: `${program} ${FLAGS}` }
+  const script = join(p.folder, SCRIPT)
+  return WINDOWS
+    ? { ...event, command: 'cmd.exe /d /c %TANDEM_REVIEW%', env: { ...event.env, TANDEM_REVIEW: `"${script}"`, TANDEM_CLAUDE: program, MSYS_NO_PATHCONV: '1' } } // the last: Git Bash would turn /d and /c into paths
+    : { ...event, command: 'sh "$TANDEM_REVIEW"', env: { ...event.env, TANDEM_REVIEW: script, TANDEM_CLAUDE: program } }
 }
 
-// Launches a review agent: notes the pending launch, calls agent.launch, and registers the terminal in memory
+// Launches a review agent: makes its folder, notes the pending launch, calls agent.launch, and registers the terminal in memory
 // before the storage write, so a hook that arrives in between is already guarded. `flagged` false means the
 // agent started without its limits.
 export async function launch(deps: Deps, run: ReviewTerminal & { agent: string; path: string }, prompt: string): Promise<{ terminalId: string; flagged: boolean }> {
   const { agent, path: _, ...terminal } = run
-  const p: Pending = { ...run, seen: new Set(), flagged: new Set() }
+  const p: Pending = { ...run, folder: await startFolder(deps, prompt), seen: new Set(), flagged: new Set() }
   pending.push(p)
   running.add(run.runId)
   try {
-    const { terminalId } = await deps.launchAgent({ workspaceId: run.workspaceId, agent, prompt })
+    const { terminalId } = await deps.launchAgent({ workspaceId: run.workspaceId, agent })
     // Another launch of this agent here in the same instant was taken for it: it is the person's, not a review.
     for (const id of p.seen) if (id !== terminalId) terminals.delete(id)
     terminals.set(terminalId, terminal)

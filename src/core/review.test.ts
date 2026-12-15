@@ -2,7 +2,10 @@
 // real way: Orca's hook (guard, then ticket), then tools/call on the endpoint. The host is a fake that keeps what
 // is posted; Orca is a fake that runs the launch hook and answers with a terminal.
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { basename, dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { createPulls } from '../handlers/pulls.ts'
 import { createTools } from '../handlers/tools.ts'
@@ -60,7 +63,7 @@ function world() {
     failNext: [] as HostError[], // the next writes to the host answer with these
     settings: {} as Record<string, Json>,
     workspaces: [{ id: 'main', kind: 'worktree', path: '/main', branch: 'main', hostId: 'local', head: OTHER }] as (Workspace & { head: string; remote?: string })[],
-    launches: [] as { workspaceId: string; agent: string; prompt: string; command: string; terminalId: string }[],
+    launches: [] as { workspaceId: string; agent: string; prompt: string; command: string; env: Record<string, string>; folder: string; terminalId: string }[],
     command: "claude '--dangerously-skip-permissions'",
     open: [] as string[], // terminals Orca lists
     posts: [] as [string, unknown][],
@@ -69,7 +72,8 @@ function world() {
     auto: undefined as undefined | typeof guard.autoAllowed,
     duringLaunch: undefined as undefined | ((terminalId: string) => void),
     failListing: false,
-    cannotWrite: undefined as undefined | HostError // the host refuses every write, as a GitLab below Tandem's oldest does
+    cannotWrite: undefined as undefined | HostError, // the host refuses every write, as a GitLab below Tandem's oldest does
+    tempInRepo: false
   }
   return w
 }
@@ -133,6 +137,7 @@ async function worker(w: World, opts: { noDeny?: boolean; load?: boolean; notRea
     settings: { get: async (k: string) => w.settings[k] },
     workspaces: async () => w.workspaces,
     run: async (_cmd: string, args: string[], o: { cwd: string }) => {
+      if (args.at(-1) === '--git-dir') return { code: w.tempInRepo ? 0 : 128, stdout: '', stderr: '' }
       const ws = w.workspaces.find((x) => x.path === o.cwd)!
       return { code: 0, stdout: args[0] === 'rev-parse' ? ws.head : (ws.remote ?? 'git@github.com:O/R.git'), stderr: '' }
     },
@@ -140,13 +145,15 @@ async function worker(w: World, opts: { noDeny?: boolean; load?: boolean; notRea
       if (w.failListing) throw new Error('not now')
       return w.open.map((id) => ({ id }))
     },
-    launchAgent: async (p: { workspaceId: string; agent: string; prompt: string }) => {
+    launchAgent: async (p: { workspaceId: string; agent: string }) => {
       const terminalId = `term_${w.launches.length + 1}`
       // As Orca 1.4.309 names it: not the id workspace.list gives.
       const path = w.workspaces.find((x) => x.id === p.workspaceId)!.path
       const event: LaunchEvent = { agent: p.agent, workspaceId: `repo-id::${path}`, workspaceKind: 'worktree', terminalId, command: w.command, env: {} }
       const answer = hooks['agent.launch.before']!(event, next)
-      w.launches.push({ ...p, terminalId, command: answer?.continued?.command ?? event.command })
+      const { command, env } = (answer?.continued ?? event) as LaunchEvent
+      const folder = env.TANDEM_REVIEW ? dirname(env.TANDEM_REVIEW.replace(/"/g, '')) : ''
+      w.launches.push({ ...p, terminalId, command, env, folder, prompt: folder && readFileSync(join(folder, 'prompt.txt'), 'utf8') })
       w.open.push(terminalId)
       w.duringLaunch?.(terminalId)
       return { terminalId }
@@ -1018,15 +1025,18 @@ test("a review agent's session is guarded in any terminal that takes it up, also
 // ---- launch ----
 
 test("the launch drops the user's own flags and refuses every tool but the four", async () => {
-  for (const [command, program] of [["claude '--dangerously-skip-permissions'", 'claude'], ["& 'C:\\Program Files\\c\\claude.exe' --allowedTools Bash", "& 'C:\\Program Files\\c\\claude.exe'"], ['claude', 'claude']]) {
+  for (const [command, program] of [["claude '--dangerously-skip-permissions'", 'claude'], ["& 'C:\\Program Files\\c\\claude.exe' --allowedTools Bash", 'C:\\Program Files\\c\\claude.exe'], ['claude', 'claude']]) {
     const w = world()
     w.command = command!
     const s = await worker(w)
     await s.run()
-    const launched = w.launches[0]!.command
-    assert.ok(launched.startsWith(`${program} --permission-mode dontAsk --setting-sources user --strict-mcp-config --no-chrome --tools= --allowedTools ${guard.REVIEW_TOOLS.join(' ')} --disallowedTools `), launched)
-    assert.doesNotMatch(launched, /skip-permissions/)
-    const refusedTools = launched.split('--disallowedTools ')[1]!.split(' ')
+    const { command: typed, env, folder } = w.launches[0]!
+    assert.equal(typed, process.platform === 'win32' ? 'cmd.exe /d /c %TANDEM_REVIEW%' : 'sh "$TANDEM_REVIEW"')
+    assert.equal(env.TANDEM_CLAUDE, program)
+    const launched = readFileSync(join(folder, process.platform === 'win32' ? 'start.cmd' : 'start.sh'), 'utf8')
+    assert.ok(launched.includes(` -p --no-session-persistence --permission-mode dontAsk --setting-sources user --strict-mcp-config --no-chrome --tools= --allowedTools ${guard.REVIEW_TOOLS.join(' ')} --disallowedTools `), launched)
+    assert.doesNotMatch(launched + typed, /skip-permissions/)
+    const refusedTools = launched.split('--disallowedTools ')[1]!.split(' "')[0]!.split(' ')
     for (const t of ['Bash', 'PowerShell', 'Write', 'WebFetch', tandem('approve'), tandem('comment'), tandem('review')]) assert.ok(refusedTools.includes(t), t)
     for (const t of guard.REVIEW_TOOLS) assert.ok(!refusedTools.includes(t), t)
   }
@@ -1054,20 +1064,111 @@ test('the flags go only to a pending launch of that agent and workspace', async 
   assert.equal((await s.call('term_p', 'Bash', {})).denied, undefined, "the person's own launch is no review terminal")
 })
 
-test("no workspace on the pull request's head branch or commit is chosen; the repository's own comes first", async () => {
-  const at = (id: string, branch: string, head: string, remote?: string, hostId = 'local') => ({ id, kind: 'worktree' as const, path: `/${id}`, branch, hostId, head, remote })
+test('no run ever starts in a workspace of another repository, or on another machine: it is refused, and says what to do', async () => {
+  const at = (id: string, remote: string, hostId: string | null = 'local', kind: 'worktree' | 'folder' = 'worktree') => ({ id, kind, path: `/${id}`, branch: 'main', hostId, head: OTHER, remote })
+  const others = [
+    at('project', 'git@github.com:x/private.git'), at('fork', 'https://github.com/x/r'), at('name', 'https://github.com/o/r2'), at('host', 'https://gitlab.com/o/r'),
+    at('lookalike', 'https://github.com.evil.example/o/r'), at('folder', 'https://github.com/x/y', null, 'folder'), at('ssh', 'git@github.com:o/r.git', 'ssh:box')
+  ]
+  for (const workspaces of [others, [], ...others.map((w) => [w])]) {
+    const w = world()
+    w.workspaces = workspaces
+    const s = await worker(w)
+    await assert.rejects(s.run(), /Open this repository in Orca to run an AI review\./)
+    assert.equal(w.launches.length, 0)
+    assert.equal(s.entry(), undefined)
+  }
   const w = world()
-  w.workspaces = [at('elsewhere', 'main', OTHER, 'git@github.com:x/y.git'), at('onbranch', 'feature', OTHER), at('oncommit', 'copy', H1), at('remote', 'main', OTHER, undefined, 'ssh:box'), at('good', 'main', OTHER)]
+  w.workspaces = [...others, at('own', 'git@github.com:O/R.git')]
   await (await worker(w)).run()
-  assert.equal(w.launches[0]!.workspaceId, 'good')
-  const v = world()
-  v.workspaces = w.workspaces.slice(0, 4)
-  await (await worker(v)).run()
-  assert.equal(v.launches[0]!.workspaceId, 'elsewhere')
-  const u = world()
-  u.workspaces = w.workspaces.slice(1, 4)
-  await assert.rejects((await worker(u)).run(), /no local workspace/)
-  assert.equal(u.launches.length, 0)
+  assert.equal(w.launches[0]!.workspaceId, 'own')
+})
+
+test("a workspace on the pull request's own branch will do: the agent does not start in it", async () => {
+  const w = world()
+  w.workspaces = [{ id: 'onbranch', kind: 'worktree', path: '/onbranch', branch: 'feature', hostId: 'local', head: H1 }]
+  const s = await worker(w)
+  assert.deepEqual(await s.run(), { state: 'running' })
+})
+
+// The script in a real shell, as Orca would type it, with a stand-in for Claude Code that says where it was started.
+function typeInto(shell: string[], { command, env }: { command: string; env: Record<string, string> }, program: string, cwd: string) {
+  const out = join(dirname(program), 'out.json')
+  rmSync(out, { force: true })
+  try {
+    // Through a script's own argument only: the shell reads the command exactly as it stands.
+    execFileSync(shell[0]!, [...shell.slice(1), command], { cwd, env: { ...process.env, ...env, TANDEM_CLAUDE: program }, stdio: 'ignore' })
+  } catch {} // the exit code is not what is asked
+  return existsSync(out) ? (JSON.parse(readFileSync(out, 'utf8')) as { cwd: string; files: string[]; args: string[]; stdin: string; memory: string; mcp: any }) : null
+}
+const has = (cmd: string, args: string[]) => {
+  try {
+    execFileSync(cmd, args, { stdio: 'ignore' })
+    return true
+  } catch {
+    return false
+  }
+}
+const GIT_BASH = 'C:/Program Files/Git/bin/bash.exe'
+const SHELLS = process.platform === 'win32'
+  ? [['cmd.exe', '/d', '/c'], ['powershell.exe', '-NoProfile', '-Command'], ['pwsh.exe', '-NoProfile', '-Command'], [GIT_BASH, '-c']].filter(([c]) => c === 'cmd.exe' || (c === GIT_BASH ? existsSync(c) : has(c!, ['-NoProfile', '-Command', 'exit 0'])))
+  : [['sh', '-c'], ['bash', '-c'], ['zsh', '-c'], ['fish', '-c']].filter(([c]) => has(c!, ['-c', 'true']))
+
+test(`the agent starts in an empty folder of Tandem's own, and not at all if it cannot get there (${SHELLS.map(([c]) => basename(c!)).join(', ')})`, async (t) => {
+  const bin = mkdtempSync(join(tmpdir(), 'tandem stand-in '))
+  const project = mkdtempSync(join(tmpdir(), 'tandem-project-'))
+  t.after(() => [bin, project].forEach((d) => rmSync(d, { recursive: true, force: true })))
+  writeFileSync(join(project, 'made-up-pelican.txt'), '')
+  execFileSync('git', ['init', '-q', project])
+  writeFileSync(join(bin, 'fake.mjs'), `
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs'
+const args = process.argv.slice(2)
+writeFileSync(new URL('out.json', import.meta.url), JSON.stringify({ cwd: process.cwd(), files: readdirSync('.'), args, stdin: readFileSync(0, 'utf8'), memory: process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY,
+  mcp: JSON.parse(readFileSync(args.find((a) => a.startsWith('--mcp-config=')).slice(13), 'utf8')) }))`)
+  const program = join(bin, process.platform === 'win32' ? 'claude.cmd' : 'claude')
+  if (process.platform === 'win32') writeFileSync(program, `@"${process.execPath}" "%~dp0fake.mjs" %*\r\n`)
+  else writeFileSync(program, `#!/bin/sh\nexec "${process.execPath}" "$(dirname "$0")/fake.mjs" "$@"\n`, { mode: 0o755 })
+
+  const w = world()
+  const s = await worker(w)
+  await s.run()
+  const launch = w.launches[0]!
+  assert.deepEqual(readdirSync(launch.folder).sort(), ['empty', 'mcp.json', 'prompt.txt', process.platform === 'win32' ? 'start.cmd' : 'start.sh'])
+  for (const shell of SHELLS) {
+    const got = typeInto(shell, launch, program, project)
+    assert.ok(got, `${shell[0]} started it`)
+    assert.equal(basename(got.cwd), 'empty', shell[0])
+    assert.equal(basename(dirname(got.cwd)), basename(launch.folder))
+    assert.deepEqual(got.files, [])
+    assert.throws(() => execFileSync('git', ['rev-parse', '--git-dir'], { cwd: got.cwd, stdio: 'ignore' }), 'in no git repository')
+    assert.equal(got.stdin, launch.prompt)
+    assert.ok(got.stdin.includes(s.entry().runId))
+    assert.deepEqual(got.args.slice(0, 4), ['-p', '--no-session-persistence', '--permission-mode', 'dontAsk'])
+    assert.ok(got.args.includes('--tools='))
+    assert.deepEqual(got.mcp, { mcpServers: { tandem: { type: 'http', url: 'http://127.0.0.1:47811/mcp' } } })
+    assert.equal(got.memory, '1')
+  }
+  rmSync(join(launch.folder, 'empty'), { recursive: true })
+  for (const shell of SHELLS) assert.equal(typeInto(shell, launch, program, project), null, `${shell[0]}: no folder, no agent`)
+})
+
+test('a temporary folder inside a git repository starts no agent', async () => {
+  const w = world()
+  w.tempInRepo = true
+  const s = await worker(w)
+  assert.deepEqual(await s.run(), { state: 'failed', why: 'the review agent could not be started' })
+  assert.equal(w.launches.length, 0)
+})
+
+test("each run gets a new folder, and the last run's is removed", async () => {
+  const w = world()
+  const s = await worker(w)
+  await s.run()
+  await s.submit()
+  await s.run(ref8)
+  const [first, second] = w.launches.map((l) => l.folder)
+  assert.notEqual(first, second)
+  assert.deepEqual([existsSync(first!), existsSync(second!)], [false, true])
 })
 
 // ---- how a run ends without a result ----

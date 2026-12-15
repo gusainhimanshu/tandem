@@ -7,7 +7,7 @@ import type { HostAdapter } from '../hosts/adapter.ts'
 import { HostError } from '../hosts/transport.ts'
 import { MAX_COMMENTS } from '../mcp/tools.ts'
 import { anchorOn, MAX_BODY, refused, textOf } from './actions.ts'
-import type { Deps, Json, StatusEvent } from './deps.ts'
+import type { Deps, Json, StatusEvent, Workspace } from './deps.ts'
 import * as guard from './guard.ts'
 import { agentProse, readMarker, type AgentText } from './marker.ts'
 import type { Anchor, Bullet, ChangedFile, Comment, PullRequest, PullRequestRef, Repo, ReviewState, Summary, Thread } from './model.ts'
@@ -248,22 +248,19 @@ export function createReviews(deps: Deps, adapterFor: (repo: Repo) => Promise<Ho
     return {}
   }
 
-  // A local workspace where the agent does not start inside the code under review: not on the pull request's branch
-  // or commit. The repository's own first, else any other.
-  async function workspaceFor(pr: PullRequest): Promise<{ id: string; path: string } | undefined> {
-    const local = (await deps.workspaces()).filter((w) => (w.hostId === null || w.hostId === 'local') && w.branch?.replace(/^refs\/heads\//, '') !== pr.head.branch)
-    const usable = await Promise.all(
+  // The workspace whose terminal holds the run: Orca launches an agent only in one. Only a local one of the pull
+  // request's own repository, never another project. Its branch does not matter: the agent does not start in its
+  // folder (guard.ts).
+  async function workspaceFor(ref: PullRequestRef): Promise<Workspace | undefined> {
+    const local = (await deps.workspaces()).filter((w) => w.hostId === null || w.hostId === 'local')
+    const own = await Promise.all(
       local.map(async (ws) => {
-        const git = (args: string[]) => deps.run('git', args, { cwd: ws.path, timeoutMs: 10_000 })
-        const head = await git(['rev-parse', 'HEAD'])
-        // A folder that is no git repository holds no checkout; a worktree whose commit cannot be read may.
-        if (head.code === 0 ? head.stdout.trim() === pr.head.sha : ws.kind === 'worktree' || typeof head.code !== 'number') return null
-        const remote = await git(['remote', 'get-url', 'origin'])
-        const repo = remote.code === 0 ? repoFromRemote(remote.stdout.trim(), pr.ref.kind === 'gitlab' ? [pr.ref.host] : []) : null
-        return { id: ws.id, path: ws.path, own: repo !== null && repoKey(repo) === repoKey(pr.ref) }
+        const remote = await deps.run('git', ['remote', 'get-url', 'origin'], { cwd: ws.path, timeoutMs: 10_000 })
+        const repo = remote.code === 0 ? repoFromRemote(remote.stdout.trim(), ref.kind === 'gitlab' ? [ref.host] : []) : null
+        return repo !== null && repoKey(repo) === repoKey(ref)
       })
     )
-    return usable.find((w) => w?.own) ?? usable.find((w) => w !== null) ?? undefined
+    return local.find((_, i) => own[i])
   }
 
   // Every check, then the launch. Called in turn. Throws a refusal when no run can start.
@@ -316,8 +313,8 @@ export function createReviews(deps: Deps, adapterFor: (repo: Repo) => Promise<Ho
       await write(entry)
       return stateOf(entry)
     }
-    const workspace = await workspaceFor(pr)
-    if (!workspace) throw refused("no local workspace to start the review agent in: every one is on this pull request's branch or commit. Open another branch or project in Orca.")
+    const workspace = await workspaceFor(ref)
+    if (!workspace) throw refused('Open this repository in Orca to run an AI review.')
 
     active = entry
     worked = false
