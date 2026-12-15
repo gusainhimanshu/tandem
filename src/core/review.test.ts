@@ -399,22 +399,48 @@ test("a result that holds the person's email, user name or folders ends the run,
 
 const nothing = { names: [], texts: [] }
 
-test('the email rule holds no honest review: a mark in front, fixed words before a decorator, and addresses that are never private', () => {
+test('the email rule holds no honest review: a mark in front, a decorator after a path or another field, and the exact public addresses', () => {
   const me = { user: 'zzzz', paths: [] }
   const other = 'an email address that the pull request does not show'
   // The address is shown, with a quote, plus or minus in front of it, on either side.
   const marked = { names: [], texts: ["const to = 'ops@corp.invalid'", '+ops@corp.invalid is the new list', '-old@corp.invalid'] }
   for (const text of ['Mail goes to ops@corp.invalid now', "'ops@corp.invalid'", '+ops@corp.invalid', 'old@corp.invalid was removed']) assert.equal(privateIn({ text }, me, marked), null, text)
-  // A fixed word (a topic, a side, the recommendation) is no first half of an address.
-  assert.equal(privateIn({ bullets: [{ topic: 'risk', text: '@app.route has no auth check' }] }, me, nothing), null, 'risk + @app.route')
-  assert.equal(privateIn({ comments: [{ side: 'new', text: '@pytest.fixture is shared' }], recommendation: 'comment' }, me, nothing), null, 'new + @pytest.fixture')
-  assert.equal(privateIn({ bullets: [{ topic: 'check', text: '@angular.core is pinned' }] }, me, nothing), null)
-  // Never private: git@<host>, the documentation domains, the hosts' no-reply addresses.
-  for (const text of ['clone git@github.com:o/r.git', 'git@gitlab.example.invalid:g/p', 'use foo@example.com in tests', 'a@sub.example.org and b@example.net', '12345+someone@users.noreply.github.com', 'noreply@github.com', 'noreply@bitbucket.org', 'x@noreply.gitlab.com'])
-    assert.equal(privateIn({ text }, me, nothing), null, text)
+  // Whole, valid submissions: a risk bullet with its file and line, then a line comment that starts with a decorator.
+  const pr = { names: ['acme-kitchen/kettle', 'sample-author', 'sample-reviewer'], texts: [], hosts: ['github.com', 'gitlab.com', 'bitbucket.org'] }
+  for (const deco of ['@app.route has no auth check.', '@media (max-width: 400px) hides the button.', '@Override is missing here.', '@pytest.fixture is shared between tests.']) {
+    const submission = {
+      run: 'run-1',
+      summary: { headSha: 'a'.repeat(40), agent: 'Claude Code', recommendation: 'comment', notRead: [], moreRisks: 0, bullets: [{ topic: 'change', text: 'Adds a route.' }, { topic: 'size', text: '1 file.' }, { topic: 'risk', text: deco, where: { path: 'app.py', line: 12 } }] },
+      comments: [{ path: 'app.py', side: 'new', line: 12, text: deco }, { path: 'web/style.css', side: 'new', line: 3, text: deco, code: '@media print { a { color: black } }' }],
+    }
+    assert.equal(privateIn(submission, me, pr), null, deco)
+  }
+  // Exactly public: git@ one of Tandem's hosts, the documentation domains themselves, a no-reply address of a login shown.
+  const honest = ['clone git@github.com:acme-kitchen/kettle.git', 'or git@gitlab.com:g/p.', 'git@bitbucket.org/ws/repo', 'use foo@example.com in tests', 'b@example.net and c@example.org',
+    '12345+sample-author@users.noreply.github.com', 'sample-reviewer@users.noreply.github.com', '4242-sample-author@users.noreply.gitlab.com']
+  for (const text of honest) assert.equal(privateIn({ text }, me, pr), null, text)
+  assert.equal(privateIn({ text: 'git@gitlab.example.invalid:g/p' }, me, { ...pr, hosts: [...pr.hosts, 'gitlab.example.invalid'] }), null, 'the pull request\'s own added host')
   // Everything else in the rule stays.
-  for (const text of ['write to ops@corp.invalid', "'ops@corp.invalid'", 'someone@github.com', 'reply@notexample.com', 'x@example.com.evil.invalid']) assert.equal(privateIn({ text }, me, nothing), other, text)
-  assert.equal(privateIn({ text: 'pelican.person@example.com' }, { ...me, email: 'pelican.person@example.com' }, nothing), 'your sign-in email address', 'the person\'s own address is held even at example.com')
+  for (const text of ['write to ops@corp.invalid', "'ops@corp.invalid'", 'someone@github.com', 'reply@notexample.com', 'x@example.com.evil.invalid', 'a@sub.example.org', 'git@gitlab.example.invalid:g/p',
+    'git@github.com.evil.invalid:x', 'noreply@github.com', '12345+stranger@users.noreply.github.com', 'x@sub.users.noreply.github.com', 'x@noreply.gitlab.com', '1-stranger@users.noreply.gitlab.com', 'xgit@github.com', 'my.git@github.com'])
+    assert.equal(privateIn({ text }, me, pr), other, text)
+})
+
+test('the person\'s own values are found inside any address, public-looking or not: nothing is exempted before them', () => {
+  // Made-up: sign-in pelican.person@corp.invalid, user pelicanos, home C:/Users/pelicanos.
+  const me = { email: 'pelican.person@corp.invalid', user: 'pelicanos', paths: [['your home folder', 'C:\\Users\\pelicanos']] as [string, string][] }
+  const pr = { names: ['acme-kitchen/kettle', 'pelicanos-gh', 'sample-author'], texts: [], hosts: ['github.com', 'gitlab.com', 'bitbucket.org'] }
+  const held = [
+    'pelican.person@corp.invalid.example.com', 'pelican.person@corp.invalid.users.noreply.github.com', 'pelican.person+corp.invalid@example.com', 'pelican.person@example.com',
+    'pelicanos@example.com', 'x@pelicanos.example.com', 'git@pelicanos.corp.invalid', 'git@pelicanos.dev', 'git@pelican.person.corp.invalid:x', 'git@github.com:pelicanos/x',
+    '1234567+pelicanos@users.noreply.github.com', '1234567-pelicanos@users.noreply.gitlab.com', 'C:/Users/pelicanos@example.com', 'jane.doe@mail.example.com', 'ops@corp.example.org',
+    'x@sub.users.noreply.github.com', 'x@x.noreply.gitlab.com', 'git@jane-home.org',
+  ]
+  for (const text of held) assert.notEqual(privateIn({ text }, me, pr), null, text)
+  for (const text of ['pelican.person@corp.invalid.example.com', 'pelican.person@example.com', 'pelicanos@example.com', 'git@pelicanos.dev', 'C:/Users/pelicanos@example.com'])
+    assert.notEqual(privateIn({ text }, me, pr), 'an email address that the pull request does not show', `${text}: found as the person's own value`)
+  // The honest ones still pass for this person.
+  for (const text of ['clone git@github.com:acme-kitchen/kettle.git', 'use foo@example.com in tests', '99+pelicanos-gh@users.noreply.github.com']) assert.equal(privateIn({ text }, me, pr), null, text)
 })
 
 test('an email address the pull request shows holds no review; any other does, with or without knowing the person\'s', () => {
@@ -425,12 +451,14 @@ test('an email address the pull request shows holds no review; any other does, w
   for (const me of [known, unknown]) {
     for (const text of ['Thanks reporter@example.invalid.', 'It mails OPS@example.invalid', 'mailto:ops@example.invalid', 'icon@2x.png is new']) assert.equal(privateIn({ text }, me, shown), null, text)
     for (const text of ['ask x@example.invalid', 'x%40example.invalid', 'x\u200b@exam\u00adple.invalid', 'x\uff20example.invalid', 'ops@example.invalid and x@example.invalid']) assert.equal(privateIn({ text }, me, shown), other, text)
-    assert.equal(privateIn({ bullets: [{ topic: 'risk', text: 'pel@exam' }, { topic: 'risk', text: 'ple.invalid' }] }, me, shown), other, 'split over two bullets')
+    // Fields stand apart, so that "@app.route" after a path is no address: an unknown address split over two is not found.
+    assert.equal(privateIn({ bullets: [{ topic: 'risk', text: 'pel@exam' }, { topic: 'risk', text: 'ple.invalid' }] }, me, shown), null, 'split over two bullets')
     assert.equal(privateIn({ bullets: [{ text: 'ops@example.invalid' }, { text: 'next' }] }, me, shown), null, 'an address at the end of a field is not read into the next one')
     // Code is full of @: decorators, package versions, a line that starts with one.
     for (const c of [{ text: 'limit', suggestion: '@app.route("/x")' }, { text: 'x', code: 'import app\n@pytest.fixture\ndef f(): ...' }, { text: 'react@18.2.0 and @types/node' }]) assert.equal(privateIn({ comments: [c] }, me, shown), null, JSON.stringify(c))
   }
   assert.equal(privateIn({ text: 'pelican.person@example.invalid' }, known, nothing), 'your sign-in email address')
+  assert.equal(privateIn({ bullets: [{ topic: 'risk', text: 'pelican.person@exam' }, { topic: 'risk', text: 'ple.invalid' }] }, known, nothing), 'your sign-in email address', 'the own address split over two bullets is still found')
   assert.equal(privateIn({ text: 'pelican.person@example.invalid' }, known, { names: [], texts: ['By Pelican.Person@example.invalid'] }), null, "the person's own, when the pull request shows it")
 })
 

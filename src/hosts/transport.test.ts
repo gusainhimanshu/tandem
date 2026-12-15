@@ -234,8 +234,9 @@ test('a write with no answer says it may have been posted, never only "no answer
   const t = httpsTransport(silent, 'https://a.test', `Bearer ${TOKEN}`)
   await assert.rejects(t({ method: 'GET', path: '/user' }), /^HostError: GET a.test failed: no answer$/)
   for (const method of ['POST', 'PATCH', 'PUT', 'DELETE'] as const) {
-    await assert.rejects(t({ method, path: '/x', body: {} }), /no answer in time\. It may have been posted: look on the host before you send it again\./)
+    await assert.rejects(t({ method, path: '/x', body: {} }), (e: HostError) => /no answer in time\. It may have been posted: look on the host before you send it again\./.test(e.message) && e.code === 'timeout')
   }
+  await assert.rejects(t({ method: 'GET', path: '/user' }), (e: HostError) => e.code === undefined, 'a read with no answer has no such code')
 })
 
 test('"may have been posted" is for writes only, on both transports: not for GitHub GraphQL reads, and also for a stopped gh or glab', async () => {

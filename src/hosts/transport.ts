@@ -11,6 +11,7 @@ export type Transport = (request: Request) => Promise<Response>
 export class HostError extends Error {
   readonly status: number
   readonly retryAfter?: number
+  code?: 'timeout' // a write that got no answer: Orca hands this code to the tab, which then never says "Not sent"
   constructor(message: string, status = 0, retryAfter?: number) {
     super(message)
     this.name = 'HostError'
@@ -40,7 +41,7 @@ export function cliTransport(run: Run, cmd: 'gh' | 'glab', host: string): Transp
     const result = await run(cmd, args, request.body === undefined ? {} : { input: JSON.stringify(request.body) })
     const parsed = parseIncluded(result.stdout)
     // No exit code: the program was stopped (its time ran out), so a write may have reached the host.
-    if (!parsed) throw new HostError(`${cmd} api ${request.method} failed${result.code === null ? `: ${noAnswer(request)}` : ` (exit ${String(result.code)})`}`)
+    if (!parsed) throw result.code === null ? unanswered(`${cmd} api ${request.method} failed: `, request) : new HostError(`${cmd} api ${request.method} failed (exit ${String(result.code)})`)
     return parsed
   }
 }
@@ -73,10 +74,13 @@ function refusedCertificate(error: unknown): string {
 // a host that takes the connection and never answers must not hold up the panel or the review queue.
 export const HTTPS_TIMEOUT_MS = 30_000
 // A write with no answer may still have reached the host: never call it "not sent".
-const noAnswer = (request: Request) =>
-  request.method !== 'GET' && request.path !== '/graphql' // GitHub's GraphQL reads are POSTs
-    ? 'no answer in time. It may have been posted: look on the host before you send it again.'
-    : 'no answer'
+export const MAY_HAVE_POSTED = 'no answer in time. It may have been posted: look on the host before you send it again.'
+const unanswered = (prefix: string, request: Request, status = 0) => {
+  const write = request.method !== 'GET' && request.path !== '/graphql' // GitHub's GraphQL reads are POSTs
+  const error = new HostError(`${prefix}${write ? MAY_HAVE_POSTED : 'no answer'}`, status)
+  if (write) error.code = 'timeout'
+  return error
+}
 export function httpsTransport(fetchFn: typeof fetch, base: string, authorization: string, timeoutMs = HTTPS_TIMEOUT_MS): Transport {
   const origin = new URL(base).origin
   if (!base.startsWith('https://') || base.endsWith('/')) throw new HostError('refused: an API root that is not https')
@@ -95,7 +99,7 @@ export function httpsTransport(fetchFn: typeof fetch, base: string, authorizatio
         response = await fetchFn(url, { method, headers, body, redirect: 'manual', signal })
       } catch (error) {
         const code = refusedCertificate(error)
-        throw new HostError(`${request.method} ${url.host} failed: ${code ? `its certificate was refused (${code}), so nothing was sent. A security program or proxy may be inspecting HTTPS` : noAnswer(request)}`)
+        throw code ? new HostError(`${request.method} ${url.host} failed: its certificate was refused (${code}), so nothing was sent. A security program or proxy may be inspecting HTTPS`) : unanswered(`${request.method} ${url.host} failed: `, request)
       }
       const location = response.headers.get('location')
       if (response.status >= 300 && response.status < 400 && location !== null) {
@@ -114,7 +118,7 @@ export function httpsTransport(fetchFn: typeof fetch, base: string, authorizatio
       try {
         return { status: response.status, headers: out, body: await response.text() }
       } catch {
-        throw new HostError(`${request.method} ${url.host} failed: ${noAnswer(request)}`, response.status)
+        throw unanswered(`${request.method} ${url.host} failed: `, request, response.status)
       }
     }
   }

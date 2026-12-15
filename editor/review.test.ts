@@ -8,7 +8,7 @@ import { test } from 'node:test'
 import { agentBody } from '../src/core/marker.ts'
 import { renderSummary } from '../src/core/review.ts'
 import { summaryProblem } from '../src/core/summary.ts'
-import { agentParts, anchorFor, changed as prChanged, CUT_NOTE, parsePointer, phaseOf, placeFor, PROBE_MAX_MS, PROBE_WAIT_MS, readSummary, safeUrl, short, start, type Env } from './review.ts'
+import { agentParts, anchorFor, changed as prChanged, COMMENT_WAIT_MS, CUT_NOTE, parsePointer, phaseOf, placeFor, PROBE_MAX_MS, PROBE_WAIT_MS, readSummary, safeUrl, short, start, type Env } from './review.ts'
 
 class FNode {
   childNodes: FNode[] = []
@@ -206,7 +206,7 @@ type Answers = Record<string, unknown>
 async function open(answers: Answers = {}, opts: { pointer?: string; noWait?: boolean } = {}) {
   const doc = new FDoc()
   const root = doc.createElement('main')
-  const calls: { name: string; input: any }[] = []
+  const calls: { name: string; input: any; options?: { timeoutMs?: number } }[] = []
   const opened: string[] = []
   const all: Answers = {
     'pr.get': { pr: pr(), files: [file], complete: true, threads: [], me: 'sample-reviewer', agentsMayApprove: false, moreComments: 0 },
@@ -218,8 +218,8 @@ async function open(answers: Answers = {}, opts: { pointer?: string; noWait?: bo
     doc: doc as unknown as Document,
     root: root as unknown as HTMLElement,
     pointer: async () => opts.pointer ?? pointer,
-    request: async (name, input) => {
-      calls.push({ name, input })
+    request: async (name, input, options) => {
+      calls.push({ name, input, ...(options ? { options } : {}) })
       const a = all[name]
       if (a instanceof Error) throw a
       return typeof a === 'function' ? a(input) : a
@@ -2326,18 +2326,26 @@ test('a cut agent comment: a code block whose end was cut is code to the end, ne
   assert.deepEqual(agentParts('Fix:\n\n```suggestion\nconst a = 1\n```').map((p) => p.kind), ['text', 'suggestion'])
 })
 
-test('a comment write that got no answer says it may have been posted, never "Not sent"', async () => {
-  const why = 'POST github.com failed: no answer in time. It may have been posted: look on the host before you send it again.'
-  const t = await open({ 'comment.post': () => { throw new Error(why) } })
-  await byClass(t.root, 'line')[2]!.fire('click')
-  const area = byTag(t.root, 'textarea')[0]!
-  area.value = 'maybe posted'
-  await area.fire('input')
-  await byTag(t.root, 'form')[0]!.fire('submit')
-  await settle()
-  const err = byClass(t.root, 'err')[0]!.textContent
-  assert.ok(err.startsWith(`${why} Your text is kept.`), err)
-  assert.ok(!err.includes('Not sent'))
+test('a comment write that got no answer says it may have been posted, never "Not sent"; the code tells, not the words', async () => {
+  const MAYBE = 'No answer in time. It may have been posted: look on the host before you send it again. Your text is kept.'
+  const words = 'no answer in time. It may have been posted: look on the host before you send it again.'
+  const cases: [Error, string][] = [
+    [Object.assign(new Error(`POST github.com failed: ${words}`), { code: 'timeout' }), MAYBE], // the worker's own
+    [Object.assign(new Error('The request timed out.'), { code: 'timeout' }), MAYBE], // Orca's limit
+    [Object.assign(new Error(`GitHub refused it: ${words}`), { code: 'action_failed' }), `Not sent: GitHub refused it: ${words} Your text is kept.`], // a refusal that quotes the words
+  ]
+  for (const [error, said] of cases) {
+    const t = await open({ 'comment.post': () => { throw error } })
+    await byClass(t.root, 'line')[2]!.fire('click')
+    const area = byTag(t.root, 'textarea')[0]!
+    area.value = 'maybe posted'
+    await area.fire('input')
+    await byTag(t.root, 'form')[0]!.fire('submit')
+    await settle()
+    const err = byClass(t.root, 'err')[0]!.textContent
+    assert.ok(err.startsWith(said), err)
+    assert.equal(t.calls.find((c) => c.name === 'comment.post')?.options?.timeoutMs, COMMENT_WAIT_MS, "Orca waits longer than the worker's own limit")
+  }
 })
 
 test("the tab's cut note is the worker's, word for word", () => {

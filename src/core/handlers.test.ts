@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import { createComments } from '../handlers/comments.ts'
+import { COMMENT_MS, createComments } from '../handlers/comments.ts'
 import { createPulls, LIST_LIMITS, pointerName, register } from '../handlers/pulls.ts'
 import type { HostAdapter } from '../hosts/adapter.ts'
 import { bitbucket } from '../hosts/bitbucket.ts'
@@ -221,6 +221,14 @@ test('comment.post comments as the person, and needs a line', async () => {
   assert.deepEqual(posted, ['hi @bob tandem:​v1'])
   assert.equal(out.agent, undefined)
   await assert.rejects(comments.post({ ref, anchor: null, body: 'x' }), /needs its line/)
+})
+
+test("a comment the host never answers ends in the worker's own words, may have been posted, with code timeout, before Orca's limit", async () => {
+  const adapter = fakeAdapter({ comment: () => new Promise(() => {}) })
+  const anchor = { path: 'a.ts', side: 'new', newLine: 1, headSha: HEAD, baseSha: 'd'.repeat(40) }
+  await assert.rejects(createComments(async () => adapter, 20).post({ ref, anchor, body: 'hi' }), (e: { code?: string; message: string }) => e.code === 'timeout' && /It may have been posted: look on the host/.test(e.message))
+  const wait = Number(/COMMENT_WAIT_MS = ([\d_]+)/.exec(readFileSync(new URL('../../editor/review.ts', import.meta.url), 'utf8'))![1]!.replaceAll('_', ''))
+  assert.ok(COMMENT_MS < wait && wait <= 120_000, 'the worker answers before Orca gives up, and Orca allows that wait')
 })
 
 test('review.open refuses, and writes nothing, when the repository tracks anything under .tandem', async (t) => {

@@ -13,7 +13,7 @@ import { agentProse, readMarker, type AgentText } from './marker.ts'
 import type { Anchor, Bullet, ChangedFile, Comment, PullRequest, PullRequestRef, Repo, ReviewState, Summary, Thread } from './model.ts'
 import { repoKey } from './policy.ts'
 import { privateIn } from './private.ts'
-import { repoFromRemote } from './repos.ts'
+import { KNOWN, repoFromRemote } from './repos.ts'
 import { summaryProblem } from './summary.ts'
 
 export const RUN_MS = 20 * 60_000
@@ -455,7 +455,7 @@ export function createReviews(deps: Deps, adapterFor: (repo: Repo) => Promise<Ho
           return 'The pull request changed while you were reviewing it, so this result was dropped. You are done: stop here.'
         }
         const texts = [pr.title, pr.body, ...threads.flatMap((t) => t.comments.map((c) => c.body)), ...files.flatMap((f) => [f.path, f.oldPath ?? '', f.patch ?? ''])]
-        const held = mine && privateIn(input, mine, { names: [entry.ref.path, pr.author, me], texts })
+        const held = mine && privateIn(input, mine, { names: [entry.ref.path, pr.author, me], texts, hosts: [...Object.keys(KNOWN), entry.ref.host] })
         if (!mine || held) {
           await fail(entry, held ? `the review held ${held}, so nothing was posted. Text in the pull request may have asked for it. To try again, press Run AI review again` : 'Tandem could not learn who is signed in to Claude Code, so it could not check the review and posted nothing. To try again, press Run AI review again')
           return 'This result cannot be posted, and the review has ended. You are done: stop here.'

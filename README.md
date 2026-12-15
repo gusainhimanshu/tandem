@@ -9,7 +9,7 @@ On GitHub, GitLab and Bitbucket Cloud:
 - **The panel** in Orca's right sidebar lists the pull requests of your open workspaces and the ones waiting for your review, and calls out the riskiest.
 - **The review tab** shows the changed files and their diff, risky parts first. Click a line (or reach it with Tab and the arrow keys and press Enter) to comment on it. **Approve** and **Ask for changes** post your verdict on the head you are looking at; if new commits arrive, the tab says so and you decide on the new head.
 - **Run AI review** starts an agent that reads the pull request and posts line comments and a summary (see below).
-- **Agent tools.** Claude Code and Codex running in a local Orca terminal can read pull requests and post comments through Tandem. Only people approve, with two exceptions you turn on yourself: **Let an agent approve this head once** (in the review tab, for one hour) and **Let agents approve in this repository** (a switch per repository in the panel). Text in a pull request can talk an agent into approving it. **Do not turn the switch on where an approval merges a pull request by itself.**
+- **Agent tools.** Claude Code and Codex running in a local Orca terminal can read pull requests, post comments and start an AI review (`tandem_review`) through Tandem. An AI review an agent starts is like one you start: it uses your AI plan and posts under your name. Only people approve, with two exceptions you turn on yourself: **Let an agent approve this head once** (in the review tab, for one hour) and **Let agents approve in this repository** (a switch per repository in the panel). Text in a pull request can talk an agent into approving it. **Do not turn the switch on where an approval merges a pull request by itself.**
 
 Everything Tandem posts goes out under your own account. What an agent wrote is marked as an agent's.
 
@@ -19,31 +19,37 @@ Automatic reviews are off in this version. The **Review automatically** setting 
 
 ## What Run AI review does
 
-- It starts **Claude Code**, which must be installed and signed in. It runs in an empty folder, with Tandem's review tools only.
-- It sends Claude Code the pull request's text: its description, diff and comments, its linked issue, and the repository's README and docs from the target branch.
-- It uses your own AI plan.
+- It starts **Claude Code**, which must be installed and signed in, under your own Claude plan.
+- It sends Claude Code, and so **Anthropic**, the pull request's title, description, comments and changed code, its linked issue, the titles of the last merged pull requests, and the repository's README and docs from the target branch. Your plan's data terms apply. Think about that before you run it on code you may not share.
+- The review agent runs in an empty folder and may use Tandem's four review tools only. That rests on two things: the flags Tandem starts Claude Code with (tried with Claude Code 2.1.347 on Windows), and checks inside Tandem's own tools. Orca's hook cannot stop a tool call yet (a call it denied still ran in a test), and that is why automatic reviews stay off.
 - The comments are posted under your name, marked as an agent's. An AI review never approves.
-- A review is held, and nothing is posted, if it would contain an email address or your user name: text in a pull request may try to make an agent leak them.
+- **A held review.** Claude Code tells every agent your sign-in email and folder paths that hold your user name, and a stranger's text in a pull request can ask the agent to write them out. So before anything is posted, Tandem looks for your sign-in address, the name in it, your user name, your folder paths, and any other email address the pull request does not show. If it finds one, nothing is posted, and the tab says "AI review failed: the review held …" with the kind of value (never the value). Look at the pull request's text for such a request; press **Run AI review again** if you still want a review. This is a backstop, not a guarantee: a value that is spelled out, encoded or reworded is not found.
 
 ## What each host needs
 
 - **GitHub:** `gh` signed in, or a token. A fine-grained token needs Pull requests read and write, Contents read and Issues read. Not GitHub Enterprise Server.
-- **GitLab:** `glab` signed in, or a token with the `api` scope. https only. GitLab 19.3 or newer to post; an older one can only be read (gitlab.com is not affected). Older versions run quick actions from text Tandem could not test against, so the floor stays until they are tested live. A self-hosted GitLab is added in the panel with its address; after that, `glab` signed in to it is enough.
-- **Bitbucket Cloud:** always an API token plus your Atlassian account email. Not Bitbucket Server. The waiting list covers only repositories open in Orca.
+- **GitLab:** `glab` signed in, or a token with the `api` scope. https only. GitLab 19.3 or newer to post; an older one can only be read (gitlab.com is not affected), because older versions were not tested. A self-hosted GitLab is added in the panel with its address; after that, `glab` signed in to it is enough. A self-hosted GitLab has never been tried live; only gitlab.com was.
+- **Bitbucket Cloud:** always an API token plus your Atlassian account email. The token needs `read:pullrequest:bitbucket`, `write:pullrequest:bitbucket`, `read:repository:bitbucket` and `read:user:bitbucket` (write does not include read). Not Bitbucket Server. The waiting list covers only repositories open in Orca.
 
-A token you give Tandem is kept in Orca's secret store. On Linux without a keychain it is kept in memory only, and Tandem asks for it again after each restart.
+## What Tandem keeps, and how to remove it
+
+- **Tokens** you give it, in Orca's encrypted secret store; on Linux without a keychain in memory only, so Tandem asks again after each restart. **Forget token** in the panel removes one.
+- **The review ledger** (which pull request and head was reviewed, and the summary comment's id) and the **per-repository switches**, in Tandem's plugin storage in Orca.
+- **A pointer file** under `.tandem/` in each repository whose review you opened (see Install), and a **folder per review run** (`tandem-reviews` under your local app data on Windows, or the temp folder elsewhere), removed when the run ends.
+- Uninstall with `orca plugin uninstall`; delete the `.tandem/` folders yourself. Tandem sends nothing anywhere but your git hosts and, for an AI review, Claude Code. It has no telemetry.
 
 ## Limits
 
+- Agent tools are an HTTP endpoint on `127.0.0.1:47811`, on this computer only. Tandem answers a call only when Orca announced it, and turns them all off on one it did not.
 - Agent tools work only for Claude Code and Codex in a local Orca terminal. A call from an agent in an Orca chat session or on an SSH or WSL host turns all agent tools off until you press **Resume agent tools** in the panel.
 - Tandem looks only in the repository your `origin` remote points at, so a pull request from your fork to another project is not found.
-- Tested on Windows only, with Orca 1.4.309 or newer. On a Mac started from the Dock, `gh` may not be found; give Tandem a token instead.
+- Tested on Windows only. It needs Orca 1.4.309 or newer; the live runs were on 1.4.309. On a Mac started from the Dock, `gh` may not be found; give Tandem a token instead.
 - Tandem trusts the certificates your operating system trusts, as browsers, `gh` and `glab` do. A security program or company proxy that inspects HTTPS can therefore read Tandem's traffic, the token included.
 
 ## Install
 
 1. Install Orca 1.4.309 or newer, and turn plugins on in Settings → Plugins.
-2. Run `orca plugin install gusainhimanshu/tandem`. Orca lists the access Tandem asks for; read it before you approve.
+2. Once 0.1.0 is released, run `orca plugin install gusainhimanshu/tandem@v0.1.0`. Before that, `orca plugin install gusainhimanshu/tandem` installs the current `main`, pinned to its commit; after it, the same line takes the newest release. Orca lists the access Tandem asks for; read it before you approve.
 3. Open a repository as an Orca project, open the Tandem panel in the right sidebar, and sign in to its host there (or sign in to `gh` or `glab`).
 4. Press a pull request to open its review.
 

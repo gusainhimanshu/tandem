@@ -13,7 +13,7 @@ export type Env = {
   doc: Document
   root: HTMLElement
   pointer: () => Promise<string> // the .tandem-review file's text
-  request: (name: string, input: unknown) => Promise<unknown>
+  request: (name: string, input: unknown, options?: { timeoutMs?: number }) => Promise<unknown>
   openExternal: (url: string) => Promise<unknown>
   now?: () => number
 }
@@ -301,6 +301,8 @@ const MARKER = /\n?\[\/\/\]: # \(tandem:v1 [^\n]*\)\s*$/ // Tandem's marker line
 // An agent's body as Tandem wrote it (agentBody in src/core/marker.ts): escaped prose, then code and a
 // suggestion, each in a backtick fence. Split back into prose and code, shown as text; nothing becomes markup.
 export const CUT_NOTE = '[The rest of the comment is not shown. Open it on the host.]'
+// Orca's limit for comment.post: above the worker's own (COMMENT_MS in src/handlers/comments.ts), within Orca's 120 s.
+export const COMMENT_WAIT_MS = 120_000
 export function agentParts(body: string): { kind: 'text' | 'code' | 'suggestion'; text: string }[] {
   const out: { kind: 'text' | 'code' | 'suggestion'; text: string }[] = []
   const lines = body.replace(MARKER, '').split(/\r?\n/)
@@ -1089,16 +1091,17 @@ function render(env: Env, ref: PullRequestRef, loaded: Loaded): Node[] {
         tab.busy++
         err.replaceChildren()
         try {
-          const c = (await env.request('comment.post', { ref, anchor: anchorFor(pr, f, r), body: d.text })) as Comment
+          const c = (await env.request('comment.post', { ref, anchor: anchorFor(pr, f, r), body: d.text }, { timeoutMs: COMMENT_WAIT_MS })) as Comment
           tab.seen++ // a Refresh reading meanwhile reads again, so the comment is not lost from the screen
           drafts.delete(d)
           boxes.delete(tr)
           if (row.parentNode) body.replaceChild(h('tr', { class: 'cm' }, h('td', { colspan: 4 }, h('div', { class: 'thread' }, note({ ...c, agent: undefined, login: c.login || me })))), row)
           tr.focus()
         } catch (x) {
-          // A write that got no answer may have been posted: say only that, not "Not sent".
-          const why = message(x)
-          append(err, [/may have been posted/.test(why) ? `${why} Your text is kept.` : `Not sent: ${why} Your text is kept.`, ' '])
+          // A write that got no answer may have been posted: say only that, not "Not sent". Told by the code (the worker's or
+          // Orca's own timeout), never by the words, which can quote a host.
+          const maybe = (x as { code?: unknown } | null)?.code === 'timeout'
+          append(err, [maybe ? `No answer in time. It may have been posted: look on the host before you send it again. Your text is kept.` : `Not sent: ${message(x)} Your text is kept.`, ' '])
           err.appendChild(refreshButton(env, err))
           send.disabled = false
         } finally {
@@ -1142,7 +1145,7 @@ if (o?.document && typeof document !== 'undefined') {
       const d = await o.document!.get()
       return d.content.kind === 'text' ? d.content.text : ''
     },
-    request: (name, input) => o.plugin.request(name as never, input as never),
+    request: (name, input, options) => o.plugin.request(name as never, input as never, options as never),
     openExternal: (url) => o.shell?.openExternal(url) ?? Promise.resolve(),
   }
   o.plugin.on('pr.changed', (p) => changed(env, p.ref))
