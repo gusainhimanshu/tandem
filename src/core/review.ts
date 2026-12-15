@@ -275,6 +275,7 @@ export function createReviews(deps: Deps, adapterFor: (repo: Repo) => Promise<Ho
     const adapter = await adapterFor(ref)
     const pr = await adapter.pullRequest(ref)
     if (pr.state !== 'open') throw refused('the pull request is closed')
+    if (pr.head.sha === '') throw refused('the host no longer has the head commit of this pull request (its fork or branch was deleted), so a review could not be posted on it')
     if (why.by !== 'request') {
       const allowed = (options.autoAllowed ?? guard.autoAllowed)()
       if ((await deps.settings.get('autoReview')) === false || allowed === 'none') throw refused('automatic reviews are off')

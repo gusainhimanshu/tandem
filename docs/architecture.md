@@ -96,7 +96,7 @@ type PullRequest = {
   state: 'open' | 'merged' | 'closed'; draft: boolean; fromFork: boolean   // true also when the source repository cannot be read
   head: { sha: string; branch: string }; base: { sha: string; branch: string }; startSha?: string
   reviewers: { login: string; verdict: Verdict }[]
-  size: { files: number; additions: number; deletions: number }
+  size?: { files: number; additions: number; deletions: number }   // absent = the host could not give all of it, never 0
 }
 type Verdict = 'approved' | 'changes_requested' | 'none'
 type ChangedFile = { path: string; oldPath?: string; status: 'added' | 'modified' | 'deleted' | 'renamed'
@@ -105,7 +105,8 @@ type Anchor = { path: string; oldPath?: string; side: 'new' | 'old'; newLine?: n
   headSha: string; baseSha: string; startSha?: string }
 type Actor = { kind: 'person'; login: string } | { kind: 'agent'; name: string; login: string }
 type Comment = { id: string; login: string; agent?: string; body: string; createdAt: string; url: string
-  editedByOther?: boolean }                                   // false only when the host showed that nobody but its author ever edited it
+  editedByOther?: boolean                                     // false only when the host showed that nobody but its author ever edited it
+  notice?: string }                                           // on the answer to a post only: what was posted otherwise than asked
 type Thread = { id: string; anchor?: Anchor; outdated: boolean; resolved: boolean; comments: Comment[] }
 type Bullet = { topic: 'product' | 'recent' | 'change' | 'risk' | 'check' | 'size'; text: string
   where?: { path: string; line: number } }                    // risks point at a line of the diff
@@ -445,7 +446,7 @@ Settled by the re-probe and no longer here: Codex fires the tool hooks; a stdio 
 | `gh` / `glab` on `PATH` when Orca starts from a launcher (macOS, Linux) | unchecked | task 2 | Token path. |
 | `glab` transport | untested (not installed here) | task 11 | Token path, which domain.md says needs nothing from the CLI. |
 | Bitbucket tells who edited a comment | **settled, no** (task 12, Bitbucket's API description: a comment has `created_on` and `updated_on` and no editor). `editedByOther` is therefore `false` only on a summary never edited at all, and unset once it was, by anyone, Tandem included | task 12 | In force: on another computer a Bitbucket summary is adopted only while it is in its first version. After a second review has edited it, that computer posts one of its own. The computer that posted it is not affected: it knows the comment by its id and hash. |
-| What Bitbucket adds on top of GFM | **settled** (task 12, live: the whole corpus of `marker.test.ts` posted as agent comments, 134 bodies, read back in Bitbucket's own HTML: no link, image or mention, and the marker line does not show. `bitbucket.ts` sends `\&`, `\<` and `\~` as entities, and a suggestion its Apply button would change as plain code with no button; both are undone on reading) | task 12 | — |
+| What Bitbucket adds on top of GFM | **settled** (task 12, live: the whole corpus of `marker.test.ts` posted as agent comments, 134 bodies, read back in Bitbucket's own HTML: no link, image or mention, and the marker line does not show. `bitbucket.ts` sends `\&`, `\<` and `\~` as entities, and a suggestion its Apply button would change as plain code with no button, which the comment says in one line and the tool's answer tells the agent; all of it is undone on reading) | task 12 | — |
 | A workspace's Bitbucket pull request shows under "Your pull requests" | **not seen live**: the query finds it, but on a computer with 151 workspaces `prs.list` answered at its 10 s limit with about 30 not checked, ours among them each time | a computer with fewer workspaces | The list says how many were not checked; the focused workspace goes first. |
 | Items marked **[?]** in domain.md | unconfirmed | tasks 11, 12 | Fix the adapter from what the live host answers; task 13 writes the answers into domain.md. |
 | Publish by tag and topic from the repository root | docs | task 13 | None needed before release. |

@@ -41,30 +41,47 @@ const body = (text: string): Json => ({ content: { raw: hosted(text, true) } })
 // What Bitbucket's renderer does with a body marker.ts built (seen live, 15 Dec 2026), undone when the body is read back:
 // - It does not know \\& \\< \\~ as escapes: the backslash shows, and \\<a@b.com> is still a link. Sent as entities.
 // - "Apply suggestion" commits the text as rendered: tabs as spaces, no blank line at either end, no deletion (an empty
-//   suggestion commits a blank line), control characters lost. Such a suggestion is sent as plain code, with no button.
+//   suggestion commits a blank line), control characters lost. Such a suggestion is sent as plain code, with no button and
+//   a line that says so; a deletion as a line alone. Their backticks are unescaped, which the agent's never are.
 // A person's body never ends in Tandem's marker and is left alone. In the rest every backtick and & of the agent's is
 // escaped, so a line that starts with three backticks is Tandem's fence, and an entity is one written here.
+const NO_BUTTON = '`suggestion`: no Apply button, because Bitbucket would change this text while applying it. Copy it by hand.'
+const DELETE_LINE = '`suggestion`: delete this line.'
 const ENTITIES: Record<string, string> = { '\\&': '&amp;', '\\<': '&lt;', '\\~': '&#126;' }
 const ESCAPES = Object.fromEntries(Object.entries(ENTITIES).map(([escape, entity]) => [entity, escape]))
 function hosted(text: string, send: boolean): string {
   const lines = text.split('\n')
   if (!/^\[\/\/\]: # \(tandem:v1 .*\)\s*$/.test(text.trimEnd().split('\n').at(-1)!)) return text
   for (let i = 0; i < lines.length; i++) {
+    if (!send && lines[i] === DELETE_LINE) {
+      lines.splice(i++, 1, '```suggestion', '```')
+      continue
+    }
     const [, ticks, info] = /^(`{3,})(\w*)$/.exec(lines[i]!) ?? []
     const end = ticks ? lines.indexOf(ticks, i + 1) : -1
     if (end < 0) {
       lines[i] = send ? lines[i]!.replace(/\\./g, (escape) => ENTITIES[escape] ?? escape) : lines[i]!.replace(/&(?:amp|lt|#126);/g, (entity) => ESCAPES[entity]!)
       continue
     }
-    if (send && info === 'suggestion' && !appliesAsWritten(lines.slice(i + 1, end))) lines[i] = `${ticks}suggested`
-    if (!send && info === 'suggested') lines[i] = `${ticks}suggestion`
+    if (send && info === 'suggestion' && end === i + 1) {
+      lines.splice(i, 2, DELETE_LINE)
+      continue
+    }
+    if (send && info === 'suggestion' && !appliesAsWritten(lines.slice(i + 1, end))) {
+      lines[i] = `${ticks}suggested`
+      lines.splice(end + 1, 0, '', NO_BUTTON)
+    }
+    if (!send && info === 'suggested') {
+      lines[i] = `${ticks}suggestion`
+      if (lines[end + 2] === NO_BUTTON) lines.splice(end + 1, 2)
+    }
     i = end
   }
   return lines.join('\n')
 }
 function appliesAsWritten(code: string[]): boolean {
   const blank = (line: string) => line.trim() === ''
-  if (code.length === 0 || /[\x00-\x09\x0b-\x1f\x7f\uFEFF]/.test(code.join('\n'))) return false
+  if (/[\x00-\x09\x0b-\x1f\x7f\uFEFF]/.test(code.join('\n'))) return false
   return code.length === 1 ? code[0] === '' || !blank(code[0]!) : !blank(code[0]!) && !blank(code.at(-1)!)
 }
 
@@ -230,11 +247,10 @@ export const bitbucket: MakeAdapter = (transport: Transport): HostAdapter => {
       const [headSha, baseSha, stat] = await Promise.all([
         head(ref, pr),
         whole(ref, str(pr?.destination?.commit?.hash)),
-        // Bitbucket gives no size, and a verdict must not wait for one. Cut short, files() says so; missing (too large, or
-        // a deleted fork), files() fails, so a screen never shows this size of 0.
+        // Bitbucket gives no size, and a verdict must not wait for one: none when it was cut short, too large or gone.
         orNone(inTime(pages(`${prPath(ref)}/diffstat?pagelen=100`, FILE_PAGES)))
       ])
-      const sized = stat?.items ?? []
+      const sized = stat?.done ? stat.items : null
       const verdicts = new Map<string, Verdict>()
       for (const p of Array.isArray(pr.participants) ? pr.participants : []) {
         const given = VERDICTS[str(p?.state)]
@@ -253,11 +269,13 @@ export const bitbucket: MakeAdapter = (transport: Transport): HostAdapter => {
         head: { sha: headSha, branch: str(pr.source?.branch?.name) },
         base: { sha: baseSha, branch: str(pr.destination?.branch?.name) },
         reviewers: [...verdicts].map(([login, verdict]) => ({ login, verdict })),
-        size: {
-          files: sized.length,
-          additions: sized.reduce((n, f) => n + num(f?.lines_added), 0),
-          deletions: sized.reduce((n, f) => n + num(f?.lines_removed), 0)
-        }
+        ...(sized && {
+          size: {
+            files: sized.length,
+            additions: sized.reduce((n, f) => n + num(f?.lines_added), 0),
+            deletions: sized.reduce((n, f) => n + num(f?.lines_removed), 0)
+          }
+        })
       }
     },
 
@@ -327,7 +345,11 @@ export const bitbucket: MakeAdapter = (transport: Transport): HostAdapter => {
       await stillAt(ref, anchor.headSha)
       // One address takes both kinds of comment. The query asks for the line in the answer; the contract suite, which
       // answers by address alone, tells the two apart by it.
-      return toComment(await json({ method: 'POST', path: `${path}?fields=%2Binline`, body: { ...(body(text) as object), inline: { path: anchor.path, [anchor.side === 'new' ? 'to' : 'from']: line! } } }))
+      const sent = body(text) as { content: { raw: string } }
+      const comment = toComment(await json({ method: 'POST', path: `${path}?fields=%2Binline`, body: { ...sent, inline: { path: anchor.path, [anchor.side === 'new' ? 'to' : 'from']: line! } } }))
+      const added = (line: string) => sent.content.raw.split('\n').includes(line) && !text.split('\n').includes(line)
+      if (added(NO_BUTTON) || added(DELETE_LINE)) comment.notice = 'Posted, but with no Apply button: Bitbucket would change this suggestion while applying it. A person has to make the change by hand.'
+      return comment
     },
 
     async editComment(ref, id, text) {

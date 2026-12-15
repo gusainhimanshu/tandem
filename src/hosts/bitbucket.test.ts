@@ -213,6 +213,20 @@ test('the token goes only to the API host: a redirect there is followed with it,
   assert.ok(seen.every(([url]) => url.startsWith(`${API}/`)))
 })
 
+test('no size rather than 0 files when Bitbucket could not give the whole list: 555, 404, cut short; a real one is counted', async () => {
+  const size = async (stat: unknown) => (await bitbucket(fake((call) => (call.endsWith('/diffstat') ? stat : undefined)).transport).pullRequest(ref)).size
+  for (const stat of [{ status: 555, body: '' }, fail(404), { values: [file('a')], next: `${API}${P}/diffstat?page=2` }]) assert.equal(await size(stat), undefined)
+  assert.deepEqual(await size({ values: [] }), { files: 0, additions: 0, deletions: 0 })
+  assert.deepEqual(await size({ values: [file('a'), file('b', { lines_removed: 4 })] }), { files: 2, additions: 2, deletions: 4 })
+})
+
+test('a comment on the whole pull request is posted with no head check, by design (docs/domain.md): after a push it goes out, a line comment does not', async () => {
+  const { transport, calls } = fake((call) => (call === `GET ${P}` ? pull({ source: end('3'.repeat(12)) }) : undefined))
+  await bitbucket(transport).comment(ref, null, 'All.')
+  assert.deepEqual(calls(), [`POST ${P}/comments`])
+  await assert.rejects(bitbucket(transport).comment(ref, anchor, 'Nit.'), /the pull request changed/)
+})
+
 const anchor: Anchor = { path: 'src/sort.ts', side: 'new', newLine: 2, headSha: H, baseSha: B }
 
 test('a line comment sends path and `to` for a new line, `from` for an old one; a whole-pull-request one sends text only', async () => {
@@ -360,14 +374,17 @@ test('a suggestion Bitbucket would commit otherwise than written has no Apply bu
     for (const suggestion of list) {
       const text = agentBody({ text: 'Try:', suggestion }, 'claude')
       const { raw, read } = await roundTrip(text)
-      assert.equal(raw, text.replace(/(?<=\n`{3,})suggestion\n/, `${info}\n`), JSON.stringify(suggestion))
+      const said = info === 'suggestion' ? text : text.replace(/(?<=\n`{3,})suggestion\n/, `${info}\n`).replace('\n\nLeft by', '\n\n`suggestion`: no Apply button, because Bitbucket would change this text while applying it. Copy it by hand.\n\nLeft by')
+      assert.equal(raw, suggestion === '' ? text.replace('```suggestion\n```', '`suggestion`: delete this line.') : said, JSON.stringify(suggestion))
+      const { notice } = await bitbucket(fake().transport).comment(ref, anchor, text)
+      assert.equal(notice !== undefined, info === 'suggested', 'the agent is told, only when it is so')
       assert.equal(read, text)
     }
   }
 })
 
 test('every body Tandem builds is read back exactly, so its own comments and summary are known again', async () => {
-  const bits = ['\\&', '\\\\&', '&amp;', '\\&amp;', '&#126;', TICKS, `${TICKS}suggested`, '~~~', '<a>', '\r\n', '\n', 'x', '\\']
+  const bits = ['\\&', '\\\\&', '&amp;', '\\&amp;', '&#126;', TICKS, `${TICKS}suggested`, '', '\t', '`suggestion`: delete this line.', '\n\n`suggestion`: no Apply button, because Bitbucket would change this text while applying it. Copy it by hand.', '~~~', '<a>', '\r\n', '\n', 'x', '\\']
   for (const a of bits) for (const b of bits) {
     const input: AgentText = { text: `t ${a}${b}${a}`, code: `${b}${a}`, suggestion: `${a}\n${b}` }
     const text = agentBody(input, 'claude')

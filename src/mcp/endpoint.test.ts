@@ -257,7 +257,7 @@ test('a second listener on a held port reports it taken', async () => {
 
 const H = 'a'.repeat(40)
 const ref: PullRequestRef = { kind: 'github', host: 'github.com', path: 'o/r', number: 7 }
-function fakeTools() {
+function fakeTools(notice?: string) {
   const posted: { anchor: Anchor | null; body: string }[] = []
   const adapter = {
     me: async () => 'me',
@@ -266,7 +266,7 @@ function fakeTools() {
     threads: async () => ({ threads: [], more: 0 }),
     comment: async (_r: PullRequestRef, anchor: Anchor | null, body: string): Promise<Comment> => {
       posted.push({ anchor, body })
-      return { id: '1', login: 'me', body, createdAt: '', url: 'https://github.com/o/r/pull/7#c1' }
+      return { id: '1', login: 'me', body, createdAt: '', url: 'https://github.com/o/r/pull/7#c1', ...(notice ? { notice } : {}) }
     }
   } as unknown as HostAdapter
   const d = { now: () => 0, storage: { get: async () => null } } as unknown as Deps
@@ -284,6 +284,15 @@ test('tandem_comment hands text, code, lang and suggestion to the comment action
   assert.equal(posted[0]!.body, agentBody({ text: 'Use this', code: 'f()', lang: 'ts', suggestion }, 'codex'))
   assert.ok(posted[0]!.body.includes(`\n${suggestion}\n`))
   assert.equal(posted[0]!.anchor?.newLine, 2)
+})
+
+test('tandem_comment tells the agent what was posted otherwise than asked, and says nothing when nothing was', async () => {
+  const input = { url: URL7, path: 'a.ts', line: 2, headSha: H, suggestion: 'x' }
+  for (const notice of [undefined, 'posted as plain code']) {
+    const answer = JSON.stringify(await fakeTools(notice).run('tandem_comment', input))
+    assert.equal(answer.includes('notice'), notice !== undefined)
+    if (notice) assert.ok(answer.includes(notice))
+  }
 })
 
 test('tandem_comment refuses a body or any field the schema does not name, with the reason', async () => {

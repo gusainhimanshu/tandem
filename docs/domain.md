@@ -56,6 +56,10 @@ API roots: GitHub `api.github.com` (`R` = `/repos/{o}/{r}/pulls/{n}`); GitLab `h
 
 **Bitbucket**: [`POST B/comments`](https://developer.atlassian.com/cloud/bitbucket/rest/api-group-pullrequests/#api-repositories-workspace-repo-slug-pullrequests-pull-request-id-comments-post) `{content:{raw}, inline:{path, to}}`. `to` = new-file line, `from` = old-file line; multi-line adds `start_to`/`start_from`. **No commit SHA**, so you cannot pin a comment to the diff you read: re-check the head commit before posting. An unchanged line takes either side, and reads back on the side it was sent (live, 15 Dec 2026); a renamed file takes its new path, with `from` for an old line. Read back, the head a comment stands on is in `links.code.href` (`…:<head>..<base>`): after a push Bitbucket moves it, and the line number, to the new head, unless the line is gone; then the old head stays. `inline.outdated` was never sent live; it is in [Bitbucket's own example](https://developer.atlassian.com/cloud/bitbucket/rest/api-group-pullrequests/#api-repositories-workspace-repo-slug-pullrequests-pull-request-id-activity-get) but not in its schema. At most 200 comments per pull request (403 after that).
 
+**A comment on the whole pull request** is posted with no head check, on every host: it is about no line and names no commit, so a push cannot put it in the wrong place, and no host takes a commit for it. A line comment and a verdict are refused once the head moved. (Tandem's AI summary is checked all the same, by the review run, before it is posted; it names its head.)
+
+**A lost answer to Bitbucket's approve call** (the connection broke after the call went out) can leave an approval with no comment saying an agent gave it: Tandem cannot tell whether it went through.
+
 The model therefore keeps: head, base and start SHA; old and new path; side; old and new line for both ends.
 
 ### Drafts, replies, resolve

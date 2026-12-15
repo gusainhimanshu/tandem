@@ -207,6 +207,14 @@ test('a run posts its line comments, then one summary comment, and is done with 
   assert.deepEqual(read.review, { state: 'done', risks: 3 })
 })
 
+test('no run starts on a pull request with no head commit (a deleted fork): refused with the reason, no agent launched', async () => {
+  const w = world()
+  w.prs[7]!.head = ''
+  const s = await worker(w)
+  await assert.rejects(s.run(), /no longer has the head commit/)
+  assert.equal(w.launches.length, 0)
+})
+
 test('a run that posts many line comments reloads the panel once per visible state, and the tab on every step', async () => {
   const w = world()
   const s = await worker(w)

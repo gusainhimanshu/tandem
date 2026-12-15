@@ -2177,7 +2177,7 @@ test('files the host could not list: said with its reason and Try again; the des
   const t = await open({
     'pr.get': () =>
       unread
-        ? get({ files: [], complete: false, filesProblem: why, threads: [{ id: 'g', outdated: false, resolved: false, comments: [comment('1', 'someone', 'Looks big.')] }] })
+        ? get({ pr: pr({ size: undefined }), files: [], complete: false, filesProblem: why, threads: [{ id: 'g', outdated: false, resolved: false, comments: [comment('1', 'someone', 'Looks big.')] }] })
         : get(),
     'pr.file': { rows },
     'verdict.post': { ok: true },
@@ -2186,6 +2186,8 @@ test('files the host could not list: said with its reason and Try again; the des
   assert.equal(byTag(box, 'h2')[0]!.textContent, 'The changed files could not be read')
   assert.ok(texts(box).includes(why))
   assert.ok(!texts(t.root).includes('This pull request changes no files.'))
+  assert.match(byClass(t.root, 'meta')[0]!.textContent, /by sample-author(?! ·)/)
+  assert.doesNotMatch(t.root.textContent, /\b0 files|\+0/, 'no size is claimed when the host gave none')
   assert.ok(texts(t.root).includes('Looks big.'), 'comments not on a line are shown')
   assert.ok(texts(t.root).includes('Limits each share link to 60 views a minute.'), 'the description is there')
   // Nothing was drawn to approve: Approve and the allowance are off with the reason; Ask for changes is on.
