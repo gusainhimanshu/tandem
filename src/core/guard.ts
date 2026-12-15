@@ -268,22 +268,17 @@ export const isRunning = (runId: string): boolean => running.has(runId)
 
 const save = (deps: Deps) => deps.storage.set(TERMINALS_KEY, Object.fromEntries(terminals) as Json)
 
-// Forgets terminals Orca confirms are closed: its answer for their workspace holds other terminals, is not a full
-// page, and does not hold them; or Orca's whole, non-empty list of workspaces no longer has their workspace. A failed,
-// cut-short or empty listing proves nothing, so the terminal stays guarded.
+// Forgets terminals Orca confirms are closed, and only those: its answer for their workspace holds other terminals, is
+// not a full page, and does not hold them. A failed or an empty listing proves nothing, so the terminal stays guarded.
+// Orca's list of workspaces says only whom to ask: a workspace that a whole, non-empty list does not have is not asked
+// about (Orca logs an error for each such ask), and its terminals stay guarded. A missing workspace forgets nothing.
+// shortcut: those terminals are kept for good, one small stored record and one read at load each; keep only their ids if a store ever nears a thousand.
 export async function prune(deps: Deps): Promise<void> {
   let changed = false
   const ids = await (deps.workspaceIds?.() ?? Promise.resolve(null)).catch(() => null)
-  const gone = (workspaceId: string) => ids !== null && ids.length > 0 && !ids.includes(workspaceId)
+  const listed = (workspaceId: string) => ids === null || ids.length === 0 || ids.includes(workspaceId)
   for (const workspaceId of new Set([...terminals.values()].map((t) => t.workspaceId))) {
-    if (gone(workspaceId)) {
-      for (const [id, t] of terminals) {
-        if (t.workspaceId !== workspaceId || running.has(t.runId)) continue
-        terminals.delete(id)
-        changed = true
-      }
-      continue // its terminals are not asked about: Orca has no such workspace
-    }
+    if (workspaceId === '' || !listed(workspaceId)) continue // '': an old or damaged entry names no workspace, so no listing can speak for it
     const open = await deps.terminals(workspaceId).catch(() => [])
     if (open.length === 0 || open.length >= LIST_MAX) continue
     for (const [id, t] of terminals) {

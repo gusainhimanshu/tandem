@@ -29,7 +29,7 @@ export type Deps = {
   run: Run
   fetch: typeof fetch
   workspaces(): Promise<Workspace[]>
-  // Every workspace id Orca has, or null when its answer was cut short: only a whole list says a workspace is gone.
+  // Every workspace id Orca has, or null when its answer was cut short: only a whole list says which workspaces to ask about.
   workspaceIds?(): Promise<string[] | null>
   terminals(workspaceId: string): Promise<{ id: string; title?: string }[]>
   launchAgent(params: { workspaceId: string; agent: string; prompt?: string }): Promise<{ terminalId: string }>

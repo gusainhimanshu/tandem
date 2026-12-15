@@ -9,7 +9,7 @@ import { test } from 'node:test'
 import type { Deps, ToolEvent } from './core/deps.ts'
 import { failSafe, register, type Parts } from './hooks.ts'
 import { TOOL_NAMES } from './mcp/tools.ts'
-import { envWithout, fullPathsOnly, run, start } from './worker.ts'
+import { envWithout, fullPathsOnly, makeDeps, run, start } from './worker.ts'
 
 type Handler = (event: any, next: (event?: any) => unknown) => unknown
 
@@ -260,6 +260,17 @@ test('whatever PATH holds, the worker starts no program from a checkout', async 
     if (what !== 'only that') assert.match(out.git![1], /^git version/, what)
     assert.equal(existsSync(ran), false, what)
   }
+})
+
+test("workspaceIds: Orca's whole list of workspaces gives their ids; a list cut short gives null, which proves nothing", async () => {
+  let answer: unknown
+  const deps = makeDeps({ host: { call: async (name: string) => (assert.equal(name, 'workspace.list'), answer) } } as never)
+  answer = { workspaces: [{ id: 'a' }, { id: 'b' }], truncated: false }
+  assert.deepEqual(await deps.workspaceIds!(), ['a', 'b'])
+  answer = { workspaces: [{ id: 'a' }, { id: 'b' }], truncated: true }
+  assert.equal(await deps.workspaceIds!(), null)
+  answer = { workspaces: [], truncated: false }
+  assert.deepEqual(await deps.workspaceIds!(), [], 'an empty list is passed on as it is: guard.prune takes it as proving nothing')
 })
 
 test('envWithout drops the named variables, whatever their case, and keeps the rest', () => {

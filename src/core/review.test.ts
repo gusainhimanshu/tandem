@@ -75,6 +75,7 @@ function world() {
     auto: undefined as undefined | typeof guard.autoAllowed,
     duringLaunch: undefined as undefined | ((terminalId: string) => void),
     failListing: false,
+    asked: [] as string[], // the workspaces whose terminals Orca was asked for
     ids: 'whole' as 'whole' | 'truncated' | 'empty' | 'failed', // what Orca's workspace list answers
     cannotWrite: undefined as undefined | HostError, // the host refuses every write, as a GitLab below Tandem's oldest does
     who: { loggedIn: true, email: 'pelican.person@example.invalid' } as unknown // what the launch script stores
@@ -148,7 +149,8 @@ async function worker(w: World, opts: { noDeny?: boolean; load?: boolean; notRea
       const ws = w.workspaces.find((x) => x.path === o.cwd)!
       return { code: 0, stdout: args[0] === 'rev-parse' ? ws.head : (ws.remote ?? 'git@github.com:O/R.git'), stderr: '' }
     },
-    terminals: async () => {
+    terminals: async (workspaceId: string) => {
+      w.asked.push(workspaceId)
       if (w.failListing) throw new Error('not now')
       return w.open.map((id) => ({ id }))
     },
@@ -812,6 +814,42 @@ test('a review agent reading 30 files on GitLab costs one list and the head befo
   assert.ok(heads >= 2 && requests >= 1, 'the new run read the list again')
 })
 
+test("the run's file list: the head is checked before and after the list, and a list is one run's, not one head's", async () => {
+  const w = world()
+  const s = await worker(w)
+  await s.run()
+  const term = w.launches.at(-1)!.terminalId
+  const adapter = s.adapter as unknown as Record<string, any>
+  const own = { pullRequest: adapter.pullRequest, files: adapter.files }
+  let lists = 0
+  let next: string[] = [] // the heads the host names in its next answers
+  adapter.files = (r: PullRequestRef) => ((lists++), own.files(r))
+  adapter.pullRequest = async (r: PullRequestRef) => ({ ...(await own.pullRequest(r)), head: { sha: next.shift() ?? w.prs[r.number]!.head, branch: 'feature' } })
+  const read = (terminalId = term) => s.call(terminalId, tandem('get_diff'), { url: url(), path: 'a.ts' })
+  // Another head before the list, the run's head after it: refused, although the last answer is right.
+  next = [H2, H1]
+  refusedWith(await read(), /the pull request changed during this review/)
+  // The run's head before the list, another after it (a push while the list was read): refused too.
+  next = [H1, H2]
+  refusedWith(await read(), /the pull request changed during this review/)
+  assert.equal(lists, 2, 'neither list was kept')
+  // Both right: served, and kept for this run.
+  assert.match((await read()).text, /"rows"/)
+  assert.match((await read()).text, /"rows"/)
+  assert.equal(lists, 3, 'one list for both reads')
+  // The run ends with no result; the person asks again at the same head: a new run, which reads its own list.
+  await s.status(term, 'blocked') // the agent asked for a permission: the run ends as failed
+  assert.equal(s.entry().state, 'failed')
+  assert.ok((await read()).isError)
+  assert.equal(lists, 3, 'the ended run is served nothing, from the host or from what was kept')
+  await s.run()
+  const again = w.launches.at(-1)!.terminalId
+  assert.notEqual(again, term)
+  assert.equal(s.entry().headSha, H1, 'the same head')
+  assert.match((await read(again)).text, /"rows"/)
+  assert.equal(lists, 4, "not the first run's list, although the head is the same")
+})
+
 test('a head that moved drops the result and asks for a new run', async () => {
   const w = world()
   const s = await worker(w)
@@ -1186,30 +1224,81 @@ test('a terminal is forgotten only when Orca lists others in its workspace and n
   assert.equal(await kept(), false)
 })
 
-test('terminals of workspaces Orca no longer has are forgotten, so the list does not grow run after run', async () => {
+// What Orca's list of workspaces may and may not do (docs/architecture.md, "A review terminal is a review terminal for
+// as long as it exists"): it says whom to ask, never whom to forget.
+const elsewhere = [{ id: 'other', kind: 'worktree', path: '/other', branch: 'main', hostId: 'local', head: OTHER }]
+const storedTerminals = (w: World) => Object.keys((w.store.get('reviewTerminals') as object) ?? {})
+
+test('a review terminal whose workspace Orca no longer lists is not asked about, and is never forgotten', async () => {
   const w = world()
   const s = await worker(w)
-  const stored = () => Object.keys((w.store.get('reviewTerminals') as object) ?? {}).length
-  w.failListing = true // as Orca answers terminal.list for a workspace that is gone: selector_not_found
-  for (let i = 0; i < 30; i++) {
-    w.workspaces = [{ id: `ws${i}`, kind: 'worktree', path: `/ws${i}`, branch: 'feature', hostId: 'local', head: OTHER }] as typeof w.workspaces
-    w.prs[7]!.head = i.toString(16).padStart(40, 'a')
+  await s.run()
+  await s.submit() // term_1: its run has ended
+  w.prs[7]!.head = H2
+  await s.run() // term_2: its run is still running
+  assert.deepEqual(storedTerminals(w), ['term_1', 'term_2'])
+  w.workspaces = elsewhere as typeof w.workspaces // Orca's whole list: only 'other'
+  w.failListing = true // as Orca answers terminal.list for a workspace it does not have: an error, and a line in its log
+  for (const ids of ['whole', 'truncated', 'empty', 'failed'] as const) {
+    w.ids = ids
+    w.asked = []
+    await guard.prune(s.deps)
+    assert.deepEqual(storedTerminals(w), ['term_1', 'term_2'], `${ids}: both kept, the one that ended and the one that is running`)
+    assert.deepEqual(w.asked, ids === 'whole' ? [] : ['main'], `${ids}: asked only when the list of workspaces proves nothing`)
+  }
+  // Also when Orca would list the workspace's terminals without them: it is not asked, so nothing is taken from it.
+  w.ids = 'whole'
+  w.failListing = false
+  w.open = ['x']
+  await guard.prune(s.deps)
+  assert.deepEqual(storedTerminals(w), ['term_1', 'term_2'])
+  // The workspace is listed again (a project shown again, a list that had been wrong): the ordinary rule is back.
+  w.workspaces = [{ id: 'main', kind: 'worktree', path: '/main', branch: 'main', hostId: 'local', head: OTHER }] as typeof w.workspaces
+  await guard.prune(s.deps)
+  assert.deepEqual(storedTerminals(w), ['term_2'], 'Orca listed its workspace without term_1; the running one is kept whatever Orca lists')
+})
+
+test("the tester's case: after a prune with the workspace gone, a session from that terminal still cannot comment, ask for a review or approve", async () => {
+  for (const noDeny of [false, true]) { // with the hook's deny, and with the tools' own check alone
+    const w = world()
+    const s = await worker(w, { noDeny })
     await s.run()
     await s.submit()
+    const term = w.launches.at(-1)!.terminalId
+    const sentBefore = w.sent.length
+    w.workspaces = elsewhere as typeof w.workspaces
+    w.failListing = true
+    await guard.prune(s.deps)
+    assert.ok(guard.terminalOf(term), 'still a review terminal')
+    for (const [name, input] of [['approve', { url: url(), headSha: H1 }], ['comment', { url: url(), text: 'x' }], ['review', { url: url() }]] as const) {
+      const answer = await s.call(term, tandem(name), input)
+      if (noDeny) refusedWith(answer, /a review terminal never uses tandem_/)
+      else assert.match(answer.denied ?? '', /./, `${name} is denied by the hook`)
+    }
+    assert.equal(w.approvals, 0, 'the switch is on, and nothing was approved')
+    assert.equal(w.sent.length, sentBefore, 'nothing was written to the host')
+    assert.equal(w.launches.length, 1, 'no review was started')
+    // The same after a restart: the stored list still names it.
+    await guard.load(s.deps)
+    const again = await s.call(term, tandem('approve'), { url: url(), headSha: H1 })
+    assert.ok(noDeny ? /a review terminal never uses tandem_approve/.test(again.text) : again.denied)
+    assert.equal(w.approvals, 0)
   }
-  assert.ok(stored() <= 2, `${stored()} terminals kept after 30 runs in workspaces that are gone`)
-  // Nothing is forgotten on an answer that proves nothing: a cut-short, empty or failed list of workspaces.
-  const before = stored()
-  assert.ok(before >= 1, 'the last run\'s terminal, whose workspace is still there')
-  w.workspaces = [{ id: 'elsewhere', kind: 'worktree', path: '/elsewhere', branch: 'main', hostId: 'local', head: OTHER }] as typeof w.workspaces
-  for (const ids of ['truncated', 'empty', 'failed'] as const) {
+})
+
+test('a stored review terminal with no workspace id is kept and guarded: no list of workspaces can speak for it', async () => {
+  const w = world()
+  w.store.set('reviewTerminals', { term_old: { pr: runKey(ref), runId: 'run-old' } }) // as an old or damaged store holds it
+  const s = await worker(w, { noDeny: true })
+  w.open = ['x']
+  for (const ids of ['whole', 'truncated', 'empty', 'failed'] as const) {
     w.ids = ids
     await guard.prune(s.deps)
-    assert.equal(stored(), before, ids)
+    assert.deepEqual(storedTerminals(w), ['term_old'], ids)
   }
-  w.ids = 'whole'
-  await guard.prune(s.deps)
-  assert.equal(stored(), 0, 'a whole list without their workspace')
+  assert.equal(guard.terminalOf('term_old')?.workspaceId, '')
+  refusedWith(await s.call('term_old', tandem('approve'), { url: url(), headSha: H1 }), /a review terminal never uses tandem_approve/)
+  assert.equal(w.approvals, 0)
 })
 
 test('an agent that sends a denied call all the same is refused, and does not turn the tools off', async () => {
