@@ -68,7 +68,8 @@ function world() {
     endpoint: null as string | null,
     auto: undefined as undefined | typeof guard.autoAllowed,
     duringLaunch: undefined as undefined | ((terminalId: string) => void),
-    failListing: false
+    failListing: false,
+    cannotWrite: undefined as undefined | HostError // the host refuses every write, as a GitLab below Tandem's oldest does
   }
   return w
 }
@@ -112,6 +113,9 @@ async function worker(w: World, opts: { noDeny?: boolean; load?: boolean; notRea
       c.body = body
     },
     approve: async () => void w.approvals++,
+    canWrite: async () => {
+      if (w.cannotWrite) throw w.cannotWrite
+    },
     context: async () => ({ readme: 'R', docs: [], merged: [], issues: [] })
   } as unknown as HostAdapter
   const hooks: Record<string, (event: any, next: (e?: any) => any) => any> = {}
@@ -205,6 +209,26 @@ test('a run posts its line comments, then one summary comment, and is done with 
   const read = await s.pulls.get({ ref })
   assert.deepEqual(read.summary, summary())
   assert.deepEqual(read.review, { state: 'done', risks: 3 })
+})
+
+test('no run starts on a pull request with no head commit (a deleted fork): refused with the reason, no agent launched', async () => {
+  const w = world()
+  w.prs[7]!.head = ''
+  const s = await worker(w)
+  await assert.rejects(s.run(), /no longer has the head commit/)
+  assert.equal(w.launches.length, 0)
+})
+
+test('no run starts, or waits in the queue, on a host that would take none of its comments: refused with the reason, no agent launched', async () => {
+  const w = world()
+  const why = 'refused: this GitLab is 18.11.0, and Tandem posts only to 19.3 or newer. Use the browser here.'
+  const { reviews, entry } = await worker(w)
+  w.cannotWrite = new HostError(why)
+  await assert.rejects(reviews.request(ref, { by: 'request' }), (e: Error) => e.message === why)
+  assert.deepEqual([w.launches.length, w.sent.length, entry()], [0, 0, undefined])
+  w.cannotWrite = undefined
+  assert.equal((await reviews.request(ref, { by: 'request' })).state, 'running')
+  assert.equal(w.launches.length, 1)
 })
 
 test('a run that posts many line comments reloads the panel once per visible state, and the tab on every step', async () => {

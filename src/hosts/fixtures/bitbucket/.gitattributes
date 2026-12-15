@@ -1,0 +1,2 @@
+# A diff is compared byte for byte: no line-end conversion on checkout.
+*.diff -text

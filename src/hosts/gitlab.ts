@@ -51,7 +51,7 @@ const cut = (bytes: Buffer, max: number): string => bytes.subarray(0, Math.max(0
 // fromGitLab undoes exactly this, so a body reads back as Tandem sent it: the summary is trusted only then.
 // A zero-width space already there gets a second one, which keeps the two exact opposites.
 const Z = '\u200B'
-const STARTS = [['%', `[^\\s${Z}]`], ['!', '\\d'], ['[Gg][Ll]-', '\\d'], [':', `(?://|:${Z}*include|[\\w+-]+:)`], ['\\]', '\\('], ['>', `>${Z}*>`]]
+const STARTS = [['%', `[^\\s${Z}]`], ['!', '\\d'], ['[Gg][Ll]-', '\\d'], [':', `(?://|:${Z}*include|[\\w+${Z}-]+:)`], ['\\]', '\\('], ['>', `>${Z}*>`]]
 const ADD = new RegExp(STARTS.map(([start, next]) => `${start}(?=${Z}*${next})`).join('|'), 'g')
 const REMOVE = new RegExp(STARTS.map(([start, next]) => `(?<=${start})${Z}(?=${Z}*${next})`).join('|'), 'g')
 // Anything invisible before the start counts as a space: more than GitLab skips, and never less.
@@ -267,8 +267,10 @@ export const gitlab: MakeAdapter = (transport: Transport): HostAdapter => {
       for (const r of reviewers) verdicts.set(username(r?.user), r?.state === 'requested_changes' ? 'changes_requested' : 'none')
       // Approvals are read from their own list: it drops those a push took back, and has people who are no reviewers.
       for (const a of Array.isArray(approvals?.approved_by) ? approvals.approved_by : []) verdicts.set(username(a?.user), 'approved')
-      // A list that cannot be read is files()'s to report: it must not keep the merge request from opening.
-      const counts = stats ?? (await adapter.files(ref).then((l) => l.files, () => []))
+      // Without GitLab's own count, the list's, if it is whole and every file is shown; else no size, never 0. A list that
+      // cannot be read is files()'s to report: it must not keep the merge request from opening.
+      const list = stats?.length ? null : await adapter.files(ref).catch(() => null)
+      const counts = stats?.length ? stats : list?.complete && list.files.every((f) => f.patch !== undefined) ? list.files : null
       const startSha = str(mr?.diff_refs?.start_sha)
       return {
         ref: { kind: 'gitlab', host: ref.host, path: ref.path, number: ref.number },
@@ -284,11 +286,13 @@ export const gitlab: MakeAdapter = (transport: Transport): HostAdapter => {
         base: { sha: str(mr?.diff_refs?.base_sha), branch: str(mr?.target_branch) }, // '' until GitLab has prepared a new merge request
         ...(startSha ? { startSha } : {}),
         reviewers: [...verdicts].map(([login, verdict]) => ({ login, verdict })),
-        size: {
-          files: counts.length || parseInt(str(mr?.changes_count), 10) || 0,
-          additions: counts.reduce((sum, f) => sum + f.additions, 0),
-          deletions: counts.reduce((sum, f) => sum + f.deletions, 0)
-        }
+        ...(counts && {
+          size: {
+            files: counts.length,
+            additions: counts.reduce((sum, f) => sum + f.additions, 0),
+            deletions: counts.reduce((sum, f) => sum + f.deletions, 0)
+          }
+        })
       }
     },
 
@@ -441,6 +445,10 @@ export const gitlab: MakeAdapter = (transport: Transport): HostAdapter => {
       })
       if (!reviewers.some((r) => r?.user?.username === me && r.state === 'requested_changes'))
         throw new HostError('Your text was posted, but GitLab lists no change request from this account. An author often cannot make one. Its activity log may still say you requested changes.', 403)
+    },
+
+    async canWrite() {
+      await supported()
     },
 
     // README and docs/*.md from the target branch, so a merge request cannot rewrite its own context. Issues of this

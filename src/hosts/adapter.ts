@@ -23,6 +23,8 @@ export interface HostAdapter {
   editComment(ref: PullRequestRef, id: string, body: string): Promise<void>
   approve(ref: PullRequestRef, headSha: string, note?: string): Promise<void> // called only by actions.approve, right after it re-read the head
   requestChanges(ref: PullRequestRef, headSha: string, body: string): Promise<void>
+  // Throws the refusal every write would meet on this host, so that a review is not run for nothing. Absent: nothing to ask.
+  canWrite?(): Promise<void>
   context(ref: PullRequestRef): Promise<{
     readme: string
     docs: { path: string; text: string }[]

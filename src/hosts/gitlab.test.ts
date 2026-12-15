@@ -134,6 +134,7 @@ const PROBES = [
   '[[_TOC_]] and [TOC]',
   '!12, group/project!12 and %12, %release, %"next one", group/project%1',
   ':evil_emoji: and (:a:b:)',
+  'issue:GL-12: and :gl-1: and :GL-\u200B1:',
   '>>>\nquote',
   '>>>>> quote',
   '---\na: b',
@@ -185,7 +186,7 @@ test('front matter: no form GitLab accepts opens in agent text, so the fence and
 })
 
 test('escaping and reading back are exact opposites, for any agent text', async () => {
-  const bits = ['%', '!', ':', '>', '>>>', ']', '(', '[', '\\', '/', '//', '1', 'a', ' ', '\n', '\n/', '\n\\/', '\t', '\u200B', '---', '+++', 'coding:', 'include', '`', '```', '\n```\n']
+  const bits = ['%', '!', ':', 'GL-', 'gl-', '>', '>>>', ']', '(', '[', '\\', '/', '//', '1', 'a', ' ', '\n', '\n/', '\n\\/', '\t', '\u200B', '---', '+++', 'coding:', 'include', '`', '```', '\n```\n']
   let seed = 7
   const next = (n: number) => (seed = (seed * 48271) % 2147483647) % n // the same texts on every run
   for (let i = 0; i < 3000; i++) {
@@ -210,7 +211,7 @@ test('a summary comes back as the very body Tandem rendered, whatever its bullet
     agent: 'claude',
     bullets: [
       { topic: 'change', text: 'Covers 40%, see !12 and [x](//evil.example) %"next"' },
-      { topic: 'risk', text: '/merge is >>> run for :all: of x1://a', where: { path: '/lib/%1.ts', line: 3 } },
+      { topic: 'risk', text: '/merge is >>> run for :all: of x1://a, see :GL-12:', where: { path: '/lib/%1.ts', line: 3 } },
       { topic: 'size', text: '3 files' }
     ],
     recommendation: 'comment',
@@ -349,6 +350,20 @@ test('a file list GitLab cannot give is shown as unreadable, with the reason, an
       assert.deepEqual([got.pr.state, got.threads.length], ['open', 1], name)
     }
   }
+})
+
+test('no size rather than 0 files when GitLab could not give all of it: no list, one cut short, a file not shown, a diff not prepared', async () => {
+  const size = async (over: Record<string, unknown>, stats: unknown, diffs: unknown) =>
+    (await gitlab(one(over, (_r, path) => (path === '/../graphql' ? { data: { project: { mergeRequest: { diffStats: stats } } } } : path === `${M}/diffs` ? diffs : undefined)).transport).pullRequest(ref)).size
+  for (const stats of [null, []]) {
+    assert.equal(await size({}, stats, answer(555)), undefined)
+    assert.equal(await size({}, stats, answer(404)), undefined)
+    assert.equal(await size({ changes_count: '1000+' }, stats, [diff('a')]), undefined)
+    assert.equal(await size({}, stats, [diff('a', { too_large: true, diff: '' })]), undefined)
+    assert.equal(await size({ diff_refs: null, changes_count: null }, stats, []), undefined)
+    assert.deepEqual(await size({}, stats, [diff('a')]), { files: 1, additions: 2, deletions: 1 })
+  }
+  assert.deepEqual(await size({}, [{ path: 'a', additions: 5, deletions: 4 }], answer(555)), { files: 1, additions: 5, deletions: 4 }) // GitLab's own count needs no list
 })
 
 test('pages: a full page with no next-page header is not taken for the last one', async () => {
@@ -495,13 +510,15 @@ test('a GitLab older than 19.3, or of an unknown version, is sent nothing: no co
       () => adapter.comment(ref, { path: 'a.ts', side: 'new', newLine: 1, headSha: H, baseSha: B, startSha: S }, README),
       () => adapter.editComment(ref, '5', README),
       () => adapter.approve(ref, H, README),
-      () => adapter.requestChanges(ref, H, 'x')
+      () => adapter.requestChanges(ref, H, 'x'),
+      () => adapter.canWrite!() // what a review asks before it starts an agent
     ]) await assert.rejects(write, why, JSON.stringify(version))
     assert.deepEqual(sent, [], JSON.stringify(version))
     assert.equal((await adapter.pullRequest(ref)).head.sha, H)
   }
   for (const version of ['19.3.0', '19.3.0-ee', '19.10.2', '20.0.0-pre']) {
     const { transport, sent } = fake(() => note(5), { version })
+    await gitlab(transport).canWrite!()
     await gitlab(transport).comment(ref, null, README)
     assert.equal(sent.length, 1, version)
   }
@@ -599,7 +616,7 @@ function web(reply: (url: URL) => globalThis.Response) {
 
 test('an API base with a path: every call, GraphQL included, stays under it, with the token in Authorization only', async () => {
   const { calls, fetchFn } = web(({ pathname: path }) =>
-    Response.json(path.endsWith('/graphql') ? { data: { project: { mergeRequest: { diffStats: [] } } } } : path.endsWith('/7') ? MR : path.endsWith('/approvals') ? { approved_by: [] } : [])
+    Response.json(path.endsWith('/graphql') ? { data: { project: { mergeRequest: { diffStats: [{ path: 'a', additions: 1, deletions: 0 }] } } } } : path.endsWith('/7') ? MR : path.endsWith('/approvals') ? { approved_by: [] } : [])
   )
   await gitlab(httpsTransport(fetchFn, 'https://git.example.org/gl/api/v4', `Bearer ${TOKEN}`)).pullRequest({ ...ref, host: 'git.example.org' })
   const base = 'https://git.example.org/gl/api'

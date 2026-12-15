@@ -1,6 +1,7 @@
 // Tandem's worker. It fills Deps from Orca, awaits guard.load() (the stored review terminals), then
 // registers the hooks and every area. No later task edits this file (docs/architecture.md, task 1).
 import { execFile } from 'node:child_process'
+import tls from 'node:tls'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { Deps, Json, Run } from './core/deps.ts'
 import * as auth from './handlers/auth.ts'
@@ -64,6 +65,18 @@ export function makeDeps(orca: OrcaWorkerApi): Deps {
   }
 }
 
+// Node trusts only its own list of certificate authorities. A security program or a company proxy that inspects HTTPS
+// signs with one the computer's owner or administrator installed, which browsers accept and Node refuses. This adds the
+// operating system's list to Node's, for every connection of this worker. Nothing is switched off: a certificate from
+// anyone on neither list, or for another host name, is refused as before (docs/architecture.md, T14).
+export function trustSystemCertificates(log: (message: string) => void, from: Pick<typeof tls, 'getCACertificates' | 'setDefaultCACertificates'> = tls): void {
+  try {
+    from.setDefaultCACertificates([...from.getCACertificates('default'), ...from.getCACertificates('system')])
+  } catch {
+    log("the operating system's certificates could not be read: only Node's own list is trusted") // or an Orca whose Node is too old
+  }
+}
+
 const areas = [auth, pulls, comments, tools, verdicts, review]
 
 // Orca waits for activate before it delivers the hook that started the worker (probed with `orca plugin
@@ -74,6 +87,7 @@ export const LOAD_TIMEOUT_MS = 2000
 
 export async function start(orca: OrcaWorkerApi, parts: hooks.Parts = hooks.parts, loadTimeoutMs = LOAD_TIMEOUT_MS): Promise<void> {
   const deps = makeDeps(orca)
+  trustSystemCertificates(deps.log)
   let ready = false
   const loading = Promise.resolve()
     .then(() => parts.guard.load(deps))

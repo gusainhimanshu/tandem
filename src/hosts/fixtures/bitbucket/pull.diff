@@ -1,0 +1,24 @@
+diff --git a/src/sort.ts b/src/sort.ts
+index 1111111..2222222 100644
+--- a/src/sort.ts
++++ b/src/sort.ts
+@@ -1,4 +1,5 @@
+ import { a } from './a'
+-const x = 1
++const x = 2
++const y = 3
+ export { x }
+diff --git a/assets/logo.png b/assets/logo.png
+new file mode 100644
+index 0000000..3333333
+Binary files /dev/null and b/assets/logo.png differ
+diff --git a/docs/old.md b/docs/new.md
+similarity index 90%
+rename from docs/old.md
+rename to docs/new.md
+index 4444444..5555555 100644
+--- a/docs/old.md
++++ b/docs/new.md
+@@ -3,2 +3,2 @@
+-old line
++new line

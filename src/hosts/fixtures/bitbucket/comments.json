@@ -1,0 +1,161 @@
+{
+  "pagelen": 100,
+  "size": 5,
+  "values": [
+    {
+      "type": "pullrequest_comment",
+      "id": 901,
+      "user": {
+        "type": "user",
+        "display_name": "Alice Fixture",
+        "nickname": "alice",
+        "uuid": "{00000000-0000-4000-8000-000000000001}",
+        "account_id": "alice-fixture"
+      },
+      "content": {
+        "type": "rendered",
+        "raw": "Why change x?",
+        "markup": "markdown"
+      },
+      "created_on": "2026-01-02T10:01:00Z",
+      "updated_on": "2026-01-02T10:01:00Z",
+      "deleted": false,
+      "pending": false,
+      "inline": {
+        "path": "src/sort.ts",
+        "to": 3,
+        "from": null,
+        "outdated": false,
+        "context_lines": ""
+      },
+      "links": {
+        "html": {
+          "href": "https://bitbucket.org/fixture-owner/fixture-repo/pull-requests/7#comment-901"
+        },
+        "code": {
+          "href": "https://api.bitbucket.org/2.0/repositories/fixture-owner/fixture-repo/diff/fixture-owner/fixture-repo:111111111111..222222222222?path=src%2Fsort.ts"
+        }
+      }
+    },
+    {
+      "type": "pullrequest_comment",
+      "id": 903,
+      "user": null,
+      "content": {
+        "type": "rendered",
+        "raw": "Old remark.",
+        "markup": "markdown"
+      },
+      "created_on": "2026-01-01T09:00:00Z",
+      "updated_on": "2026-01-01T09:00:00Z",
+      "deleted": false,
+      "pending": false,
+      "inline": {
+        "path": "src/sort.ts",
+        "to": null,
+        "from": 2,
+        "outdated": true,
+        "context_lines": ""
+      },
+      "links": {
+        "html": {
+          "href": "https://bitbucket.org/fixture-owner/fixture-repo/pull-requests/7#comment-903"
+        },
+        "code": {
+          "href": "https://api.bitbucket.org/2.0/repositories/fixture-owner/fixture-repo/diff/fixture-owner/fixture-repo:4444444444444444444444444444444444444444..222222222222?path=src%2Fsort.ts"
+        }
+      },
+      "resolution": {
+        "type": "pullrequest_comment_resolution"
+      }
+    },
+    {
+      "type": "pullrequest_comment",
+      "id": 904,
+      "user": {
+        "type": "user",
+        "display_name": "Carol Fixture",
+        "nickname": "carol",
+        "uuid": "{00000000-0000-4000-8000-000000000003}",
+        "account_id": "carol-fixture"
+      },
+      "content": {
+        "type": "rendered",
+        "raw": "Thanks for this.",
+        "markup": "markdown"
+      },
+      "created_on": "2026-01-03T08:00:00Z",
+      "updated_on": "2026-01-03T08:00:00Z",
+      "deleted": false,
+      "pending": false,
+      "links": {
+        "html": {
+          "href": "https://bitbucket.org/fixture-owner/fixture-repo/pull-requests/7#comment-904"
+        }
+      }
+    },
+    {
+      "type": "pullrequest_comment",
+      "id": 905,
+      "user": {
+        "type": "user",
+        "display_name": "Alice Fixture",
+        "nickname": "alice",
+        "uuid": "{00000000-0000-4000-8000-000000000001}",
+        "account_id": "alice-fixture"
+      },
+      "content": {
+        "type": "rendered",
+        "raw": "Looks close.",
+        "markup": "markdown"
+      },
+      "created_on": "2026-01-02T10:00:00Z",
+      "updated_on": "2026-01-02T10:00:00Z",
+      "deleted": false,
+      "pending": false,
+      "links": {
+        "html": {
+          "href": "https://bitbucket.org/fixture-owner/fixture-repo/pull-requests/7#comment-905"
+        }
+      }
+    },
+    {
+      "type": "pullrequest_comment",
+      "id": 902,
+      "user": {
+        "type": "user",
+        "display_name": "Bob Fixture",
+        "nickname": "bob",
+        "uuid": "{00000000-0000-4000-8000-000000000002}",
+        "account_id": "bob-fixture"
+      },
+      "content": {
+        "type": "rendered",
+        "raw": "Tests need it.",
+        "markup": "markdown"
+      },
+      "created_on": "2026-01-02T10:05:00Z",
+      "updated_on": "2026-01-02T10:05:00Z",
+      "deleted": false,
+      "pending": false,
+      "inline": {
+        "path": "src/sort.ts",
+        "to": 3,
+        "from": null,
+        "outdated": false,
+        "context_lines": ""
+      },
+      "links": {
+        "html": {
+          "href": "https://bitbucket.org/fixture-owner/fixture-repo/pull-requests/7#comment-902"
+        },
+        "code": {
+          "href": "https://api.bitbucket.org/2.0/repositories/fixture-owner/fixture-repo/diff/fixture-owner/fixture-repo:111111111111..222222222222?path=src%2Fsort.ts"
+        }
+      },
+      "parent": {
+        "id": 901
+      }
+    }
+  ]
+}

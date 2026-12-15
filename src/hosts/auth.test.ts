@@ -101,9 +101,17 @@ test('GitLab: a signed-in glab first, then a stored token, then none', async () 
 
 test('Bitbucket: no CLI step; a stored token, else none', async () => {
   const f = fakeDeps({ gh: 'in', glab: 'in', secrets: { [tokenKey('https://bitbucket.org')]: JSON.stringify({ token: TOKEN, email: 'a@fixture.test' }) } })
+  // Bitbucket takes email and token as Basic, and only its API host is ever asked.
+  const asked: string[] = []
+  f.deps.fetch = (async (input: URL, init: RequestInit) => {
+    asked.push(String(input))
+    const ok = (init.headers as Record<string, string>).Authorization === `Basic ${Buffer.from(`a@fixture.test:${TOKEN}`).toString('base64')}`
+    return ok ? new Response('{"account_id":"token-fixture"}') : new Response('{}', { status: 401 })
+  }) as typeof fetch
   const auth = createAuth(f.deps)
   const before = f.runs.length
-  assert.equal((await auth.status()).find((r) => r.host === 'bitbucket.org')!.source, 'token')
+  const { source, login } = (await auth.status()).find((r) => r.host === 'bitbucket.org')!
+  assert.deepEqual([source, login, asked], ['token', 'token-fixture', ['https://api.bitbucket.org/2.0/user']])
   assert.ok(f.runs.slice(before).every((x) => !x.args.includes('bitbucket.org')))
   assert.equal((await row(fakeDeps().deps, 'bitbucket.org')).source, 'none')
 })
@@ -207,6 +215,27 @@ test('no handler returns a token, and nothing logs one or puts one in an argumen
     assert.ok(!everything.includes(token), 'a token leaked')
   }
   assert.ok(outputs.some((o) => JSON.stringify(o)?.includes('token-fixture')), 'the token was used')
+})
+
+test('a failed connect leaves one log line with the reason, with no token, email or unknown host in it; one that works leaves none', async () => {
+  const f = fakeDeps()
+  const auth = createAuth(f.deps)
+  const line = async (input: Record<string, unknown>) => {
+    f.logs.length = 0
+    await assert.rejects(auth.setToken({ kind: 'bitbucket', host: 'bitbucket.org', token: WRONG, email: 'a@fixture.test', ...input }))
+    assert.equal(f.logs.length, 1)
+    for (const secret of [WRONG, TOKEN, 'a@fixture.test']) assert.ok(!f.logs[0]!.includes(secret), f.logs[0])
+    return f.logs[0]
+  }
+  assert.equal(await line({}), 'connect to bitbucket.org failed: Bitbucket GET /user answered 401')
+  assert.match((await line({ email: 'no-address' }))!, /needs your Atlassian account email/)
+  assert.equal(await line({ host: TOKEN }), 'connect to a host failed: not a host the user added') // pasted into the wrong field
+  f.deps.fetch = (async () => new Response(JSON.stringify({ error: { message: `no ${WRONG} for a@fixture.test` } }), { status: 403 })) as typeof fetch
+  assert.equal(await line({}), 'connect to bitbucket.org failed: Bitbucket GET /user answered 403: no ••• for •••')
+  f.deps.fetch = (async () => new Response('{"account_id":"x"}')) as typeof fetch
+  f.logs.length = 0
+  await auth.setToken({ kind: 'bitbucket', host: 'bitbucket.org', token: TOKEN, email: 'a@fixture.test' })
+  assert.deepEqual(f.logs, [])
 })
 
 test('needed: a host an open workspace\'s remote points at, or one the user added; every built-in host is still listed', async () => {

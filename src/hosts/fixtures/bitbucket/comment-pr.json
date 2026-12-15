@@ -1,0 +1,25 @@
+{
+  "type": "pullrequest_comment",
+  "id": 907,
+  "user": {
+    "type": "user",
+    "display_name": "Alice Fixture",
+    "nickname": "alice",
+    "uuid": "{00000000-0000-4000-8000-000000000001}",
+    "account_id": "alice-fixture"
+  },
+  "content": {
+    "type": "rendered",
+    "raw": "A note for the whole change.",
+    "markup": "markdown"
+  },
+  "created_on": "2026-01-04T08:01:00Z",
+  "updated_on": "2026-01-04T08:01:00Z",
+  "deleted": false,
+  "pending": false,
+  "links": {
+    "html": {
+      "href": "https://bitbucket.org/fixture-owner/fixture-repo/pull-requests/7#comment-907"
+    }
+  }
+}

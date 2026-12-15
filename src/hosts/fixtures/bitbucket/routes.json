@@ -1,0 +1,43 @@
+{
+  "GET /user": {
+    "file": "user.json"
+  },
+  "GET /repositories/fixture-owner/fixture-repo/pullrequests?q=source.branch.name%3D%22feature%2Fwidgets%22%20AND%20state%3D%22OPEN%22&pagelen=50": {
+    "file": "pulls-for-branch.json"
+  },
+  "GET /repositories/fixture-owner/fixture-repo/pullrequests?q=state%3D%22OPEN%22%20AND%20reviewers.uuid%3D%22%7B00000000-0000-4000-8000-000000000001%7D%22%20AND%20author.uuid!%3D%22%7B00000000-0000-4000-8000-000000000001%7D%22&sort=-updated_on&pagelen=50&fields=%2Bvalues.participants": {
+    "file": "awaiting.json"
+  },
+  "GET /repositories/fixture-owner/fixture-repo/pullrequests/7": {
+    "file": "pull.json"
+  },
+  "GET /repositories/fixture-owner/fixture-repo/pullrequests/7/commits?pagelen=100&fields=values.hash": {
+    "file": "commits.json"
+  },
+  "GET /repositories/fixture-owner/fixture-repo/commit/222222222222?fields=hash": {
+    "file": "commit-base.json"
+  },
+  "GET /repositories/fixture-owner/fixture-repo/pullrequests/7/diffstat?pagelen=100": {
+    "file": "diffstat-1.json"
+  },
+  "GET /repositories/fixture-owner/fixture-repo/diffstat/fixture-owner/fixture-repo:111111111111..222222222222?page=2": {
+    "file": "diffstat-2.json"
+  },
+  "GET /repositories/fixture-owner/fixture-repo/pullrequests/7/diff": {
+    "file": "pull.diff",
+    "headers": {
+      "content-type": "text/plain"
+    }
+  },
+  "GET /repositories/fixture-owner/fixture-repo/pullrequests/7/comments?pagelen=100": {
+    "file": "comments.json"
+  },
+  "POST /repositories/fixture-owner/fixture-repo/pullrequests/7/comments": {
+    "file": "comment-pr.json",
+    "status": 201
+  },
+  "POST /repositories/fixture-owner/fixture-repo/pullrequests/7/comments?fields=%2Binline": {
+    "file": "comment-line.json",
+    "status": 201
+  }
+}
