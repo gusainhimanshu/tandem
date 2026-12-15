@@ -8,7 +8,7 @@ import { test } from 'node:test'
 import { agentBody } from '../src/core/marker.ts'
 import { renderSummary } from '../src/core/review.ts'
 import { summaryProblem } from '../src/core/summary.ts'
-import { anchorFor, changed as prChanged, parsePointer, placeFor, PROBE_WAIT_MS, readSummary, safeUrl, short, start, type Env } from './review.ts'
+import { anchorFor, changed as prChanged, parsePointer, phaseOf, placeFor, PROBE_WAIT_MS, readSummary, safeUrl, short, start, type Env } from './review.ts'
 
 class FNode {
   childNodes: FNode[] = []
@@ -107,8 +107,9 @@ class FEl extends FNode {
     this.selectionStart = a
     this.selectionEnd = b
   }
+  // Like a browser: a disabled control cannot take the focus.
   focus(_options?: { preventScroll?: boolean }) {
-    this.doc.activeElement = this
+    if (!this.disabled) this.doc.activeElement = this
   }
   // A tiny tag parser: enough to turn markup into the elements and attributes a browser would make.
   set innerHTML(html: string) {
@@ -1385,7 +1386,11 @@ test('rule 2: a push while reading, then Approve, sends nothing for the new head
   assert.ok(texts(bar(t)).includes(`On ${short(NEW)}`))
   await button(bar(t), 'Approve').fire('click')
   await settle()
-  assert.deepEqual(verdicts(t).map((c) => c.input.headSha), [NEW], 'only after the person drew the new head')
+  assert.equal(verdicts(t).length, 0, 'drawn, but not yet looked at: a press on Approve right after the swap does nothing')
+  await button(noteOf(t), `Decide on ${short(NEW)}`).fire('click')
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  assert.deepEqual(verdicts(t).map((c) => c.input.headSha), [NEW], 'only after the person drew the new head and said they looked')
 })
 
 test('rule 3: typing during a Refresh keeps every key, the caret and the focus; an empty open box survives', async () => {
@@ -1641,8 +1646,16 @@ test('should-fix: files that fail do not replace a good diff; "Approved" and its
   await settle()
   w.state.head = H // what the old look will say
   look.forEach((r) => r())
+  await Promise.resolve()
+  await Promise.resolve() // the old look has read its answer
+  w.state.head = NEW // the host is where the Refresh found it
   await settle()
-  assert.equal(byClass(bar(t), 'why')[0]!.textContent, '', 'no backwards "new commits" from an old look')
+  assert.doesNotMatch(byClass(bar(t), 'why')[0]!.textContent, /New commits/, 'no backwards "new commits" from an old look')
+  assert.doesNotMatch(noteOf(t).textContent, /New commits/)
+  await probed() // the two reads disagreed, so the tab looked once more: still no "new commits"
+  assert.doesNotMatch(byClass(bar(t), 'why')[0]!.textContent, /New commits/)
+  await button(noteOf(t), `Decide on ${short(NEW)}`).fire('click')
+  assert.equal(byClass(bar(t), 'why')[0]!.textContent, '')
   // The reason shows beside the disabled buttons also when a comment was being sent as the push was learnt.
   w.hold.post = true
   await byClass(t.root, 'line')[2]!.fire('click')
@@ -1672,4 +1685,309 @@ test('should-fix: a draft listed apart and a new box on the same line number kee
   const focused = t.doc.activeElement as FEl
   assert.equal(focused.value, 'about the new line 15', 'the focus went back to the right box')
   assert.deepEqual(byTag(t.root, 'textarea').map((a) => a.value).sort(), ['about the new line 15', 'about the old line 15'])
+})
+
+// ---- The architect's pass: one state (phaseOf) says what the tab may do; a new head needs a second press. ----
+const decide = (t: { root: FNode }) => button(noteOf(t), /^Decide on /)
+const said = (t: { root: FNode }) => byTag(byClass(bar(t), 'result')[0]!, 'span')[0]!.textContent
+const onces = (t: { calls: { name: string }[] }) => t.calls.filter((c) => c.name === 'approval.allowOnce').length
+// A worker whose every pr.get waits until the test answers it with a head, in any order.
+function manual() {
+  const pending: ((head: string) => void)[] = []
+  const answers = { 'pr.get': () => new Promise((r) => pending.push((head) => r(get({ pr: pr({ head: { sha: head, branch: 'b' } }) })))), 'pr.file': { rows }, 'verdict.post': { ok: true } }
+  const answer = async (i: number, head: string) => {
+    assert.ok(pending[i], `read ${i} has begun`)
+    pending[i]!(head)
+    await settle()
+  }
+  const opened = async () => {
+    const p = open(answers)
+    await settle()
+    await answer(0, H)
+    return p
+  }
+  return { pending, answer, opened }
+}
+
+test('phaseOf: one order decides, and the verdict controls are on in the fresh phase only', async () => {
+  const on = { head: H, host: { head: H, seq: 1 }, refreshing: false, sending: false, look: false }
+  assert.equal(phaseOf(on), 'fresh')
+  assert.equal(phaseOf({ ...on, sending: true }), 'sending')
+  assert.equal(phaseOf({ ...on, sending: true, look: true }), 'look')
+  assert.equal(phaseOf({ ...on, sending: true, look: true, host: { head: NEW, seq: 2 } }), 'stale')
+  assert.equal(phaseOf({ ...on, sending: true, look: true, host: { head: NEW, seq: 2 }, refreshing: true }), 'refreshing')
+  assert.equal(phaseOf({ ...on, host: undefined }), 'fresh', 'before any read there is nothing newer')
+  // Each phase, reached the way a person reaches it, and what the bar may do in it.
+  const w = live()
+  const t = await open({ ...w.answers, 'approval.allowOnce': { until: 0 } })
+  const controls = () => [button(bar(t), 'Approve'), button(bar(t), 'Ask for changes'), button(bar(t), 'Let an agent approve this head once')]
+  const off = () => controls().map((b) => b.disabled)
+  const why = () => byClass(bar(t), 'why')[0]!.textContent
+  assert.deepEqual([off(), why()], [[false, false, false], ''], 'fresh')
+  w.hold.get = true
+  await button(header(t), 'Refresh').fire('click')
+  assert.deepEqual([off(), why()], [[true, true, true], 'Refreshing…'], 'refreshing')
+  w.hold.get = false
+  await w.release()
+  assert.deepEqual([off(), why()], [[false, false, false], ''], 'fresh again at the same head')
+  w.state.head = NEW
+  prChanged(t.env, ref)
+  await probed()
+  assert.deepEqual([off(), why()], [[true, true, true], `New commits (${short(NEW)}): refresh to see them before you decide.`], 'stale')
+  await button(noteOf(t), 'Refresh').fire('click')
+  await settle()
+  assert.deepEqual([off(), why()], [[true, true, true], `Now showing ${short(NEW)}: look at it, then press "Decide on ${short(NEW)}" at the top.`], 'look')
+  await decide(t).fire('click')
+  assert.deepEqual([off(), why()], [[false, false, false], ''], 'fresh at the new head')
+  w.hold.verdict = true
+  void button(bar(t), 'Approve').fire('click')
+  await settle()
+  assert.deepEqual([off(), why()], [[true, true, true], ''], 'sending')
+  await w.release()
+  assert.deepEqual(off(), [true, false, false], 'fresh, with Approve locked by the approval')
+})
+
+test('reviewer must-fix 1: approve, then ask for changes at the same head, then Refresh: the bar says what was sent last and Approve is open', async () => {
+  const w = live()
+  const t = await open(w.answers)
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  assert.equal(said(t), `Approved at ${short(H)}.`)
+  assert.equal(button(bar(t), 'Approve').disabled, true)
+  await button(bar(t), 'Ask for changes').fire('click')
+  await typeIn(byTag(bar(t), 'textarea')[0]!, 'Add a TTL.')
+  await byTag(bar(t), 'form')[0]!.fire('submit')
+  await settle()
+  assert.equal(said(t), `Asked for changes at ${short(H)}.`)
+  assert.equal(button(bar(t), 'Approve').disabled, false, 'a change of mind unlocks Approve')
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(said(t), `Asked for changes at ${short(H)}.`, 'not "Approved": the last verdict is the one it says')
+  assert.equal(button(bar(t), 'Approve').disabled, false)
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(said(t), `Approved at ${short(H)}.`)
+  assert.equal(button(bar(t), 'Approve').disabled, true, 'and back again')
+})
+
+test('reviewer must-fix 2: typing in the Ask for changes box goes on through a Refresh that brings a new head; nothing is sent until the person decides', async () => {
+  const w = live()
+  const t = await open(w.answers)
+  await button(bar(t), 'Ask for changes').fire('click')
+  const area = byTag(bar(t), 'textarea')[0]!
+  await typeIn(area, 'Please add a TTL to the')
+  assert.ok(t.doc.activeElement === area)
+  w.hold.get = true
+  w.state.head = NEW
+  await button(header(t), 'Refresh').fire('click')
+  assert.ok(t.doc.activeElement === area, 'the box keeps the focus while the Refresh reads')
+  assert.equal(button(bar(t), 'Send: ask for changes').disabled, true)
+  await typeIn(area, 'Please add a TTL to the counter key')
+  area.setSelectionRange(12, 12)
+  w.hold.get = false
+  await w.release()
+  const now = byTag(bar(t), 'textarea')[0]!
+  assert.ok(now !== area && t.doc.activeElement === now, 'after the swap the focus is in the box, drawn anew, not on the notice')
+  assert.equal(now.value, 'Please add a TTL to the counter key')
+  assert.deepEqual([now.selectionStart, now.selectionEnd], [12, 12], 'with its caret')
+  await typeIn(now, 'Please add a TTL to the counter key before this ships')
+  assert.match(noteOf(t).textContent, new RegExp(`Now showing ${short(NEW)}: look at it before you decide`), 'the notice says why Send is off')
+  // The head changed: the box takes text, but neither Send nor Ctrl+Enter sends until "Decide on <head>".
+  assert.equal(button(bar(t), 'Send: ask for changes').disabled, true)
+  await now.fire('keydown', { key: 'Enter', ctrlKey: true })
+  await now.fire('keydown', { key: 'Enter', ctrlKey: true, repeat: true })
+  await byTag(bar(t), 'form')[0]!.fire('submit')
+  await settle()
+  assert.equal(verdicts(t).length, 0)
+  await decide(t).fire('click')
+  assert.equal(byTag(bar(t), 'textarea')[0], now, 'deciding redraws nothing')
+  assert.equal(now.value, 'Please add a TTL to the counter key before this ships')
+  await now.fire('keydown', { key: 'Enter', ctrlKey: true, repeat: true })
+  await settle()
+  assert.equal(verdicts(t).length, 0, 'a held Ctrl+Enter is not a press')
+  await now.fire('keydown', { key: 'Enter', ctrlKey: true })
+  await settle()
+  assert.deepEqual(verdicts(t).map((c) => c.input), [{ ref, verdict: 'request_changes', headSha: NEW, body: 'Please add a TTL to the counter key before this ships' }])
+})
+
+test('a new head needs a second press: after a Refresh that changed the head no verdict control acts until "Decide on <head>"', async () => {
+  const w = live()
+  const t = await open({ ...w.answers, 'approval.allowOnce': { until: 0 } })
+  button(bar(t), 'Approve').focus()
+  w.state.head = NEW
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.ok(texts(bar(t)).includes(`On ${short(NEW)}`), 'the new head is drawn')
+  assert.match(noteOf(t).getAttribute('class')!, /\blook\b/)
+  assert.ok(t.doc.activeElement === noteOf(t), 'the focus is on the notice: not on Approve, and not on the Decide button')
+  // Clicking on through the swap, as somebody who keeps pressing Approve does: nothing is sent, also if a control were turned back on.
+  for (const name of ['Approve', 'Ask for changes', 'Let an agent approve this head once']) {
+    assert.equal(button(bar(t), name).disabled, true, name)
+    await button(bar(t), name).fire('click')
+    ;(button(bar(t), name) as any).disabled = false
+    await button(bar(t), name).fire('click')
+  }
+  await settle()
+  assert.deepEqual([verdicts(t).length, onces(t), byTag(bar(t), 'form').length], [0, 0, 0])
+  // The Decide button: a held key and the second click of a double-click are not presses.
+  let prevented = 0
+  await decide(t).fire('keydown', { key: 'Enter', repeat: true, preventDefault: () => prevented++ })
+  await decide(t).fire('keydown', { key: 'Enter', repeat: false, preventDefault: () => prevented++ })
+  assert.equal(prevented, 1, 'a repeated keydown is stopped before it can click')
+  await decide(t).fire('click', { detail: 2 })
+  assert.match(byClass(bar(t), 'why')[0]!.textContent, /^Now showing/, 'the second click of a double-click on Refresh does not decide')
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  assert.equal(verdicts(t).length, 0)
+  await decide(t).fire('click', { detail: 1 })
+  assert.equal(byClass(bar(t), 'why')[0]!.textContent, '')
+  assert.equal(button(bar(t), 'Approve').disabled, false)
+  assert.equal(noteOf(t).textContent, `Approve and Ask for changes are on for ${short(NEW)}.`)
+  assert.ok(t.doc.activeElement === noteOf(t), 'the focus stays on the notice, never on a verdict control')
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  assert.deepEqual(verdicts(t).map((c) => c.input.headSha), [NEW])
+  // A Refresh at the same head asks for no second press.
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(button(bar(t), 'Ask for changes').disabled, false)
+  assert.equal(noteOf(t).textContent, `Refreshed. Still at ${short(NEW)}.`)
+  // A second new head before the first was decided on: still one press, for the head on screen.
+  w.state.head = 'q'.repeat(40)
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  w.state.head = 'r'.repeat(40)
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(decide(t).textContent, `Decide on ${short('r'.repeat(40))}`)
+  await button(header(t), 'Refresh').fire('click') // the same head again: the look is still owed
+  await settle()
+  assert.equal(button(bar(t), 'Approve').disabled, true)
+  assert.ok(decide(t))
+})
+
+test('should-fix 7: a row reached with the arrow keys is not left under the sticky notice, also where the notice wraps', () => {
+  const css = readFileSync(new URL('./review.css', import.meta.url), 'utf8')
+  const tops = [...css.matchAll(/scroll-padding-top:\s*(\d+)px/g)].map((m) => Number(m[1]))
+  assert.deepEqual(tops, [96, 150], 'wide, then narrow (inside the max-width rule)')
+  assert.ok(css.indexOf('scroll-padding-top: 150px') > css.indexOf('@media (max-width: 720px)'))
+  assert.match(css, /\.notice\.changed\.moved, \.notice\.changed\.look \{[^}]*--risk-bg/, 'the look notice is in the warning tone and sticky like the others')
+})
+
+test('should-fix 3: a held key on Refresh does not read again', async () => {
+  const t = await open(live().answers)
+  let prevented = 0
+  await button(header(t), 'Refresh').fire('keydown', { key: 'Enter', repeat: true, preventDefault: () => prevented++ })
+  await button(header(t), 'Refresh').fire('keydown', { key: 'Enter', repeat: false, preventDefault: () => prevented++ })
+  assert.equal(prevented, 1)
+  prChanged(t.env, ref)
+  await probed()
+  await button(noteOf(t), 'Refresh').fire('keydown', { key: 'Enter', repeat: true, preventDefault: () => prevented++ })
+  assert.equal(prevented, 2, "the notice's Refresh too")
+})
+
+test('should-fix 4: a newer head learnt by a look while a Refresh reads is not forgotten: the Refresh reads again', async () => {
+  const m = manual()
+  const t = await m.opened()
+  prChanged(t.env, ref)
+  await new Promise((r) => setTimeout(r, PROBE_WAIT_MS + 50))
+  await settle() // read 1: the look, not answered yet
+  void button(header(t), 'Refresh').fire('click')
+  await settle() // read 2: the Refresh
+  await m.answer(1, NEW) // the look answers first: a push landed
+  assert.match(noteOf(t).textContent, new RegExp(`^New commits since you opened this: ${short(H)} → ${short(NEW)}\\.`))
+  await m.answer(2, H) // the Refresh's own read was from before the push
+  assert.ok(texts(bar(t)).includes(`On ${short(H)}`), 'not swapped to the old answer: it reads again')
+  await m.answer(3, NEW)
+  assert.ok(texts(bar(t)).includes(`On ${short(NEW)}`), 'the newest head is drawn')
+  assert.equal(button(bar(t), 'Approve').disabled, true)
+  assert.ok(decide(t), 'and it waits for the second press')
+})
+
+test('should-fix 4: two reads that disagree and cannot be put in order make the tab look once more', async () => {
+  const m = manual()
+  const t = await m.opened()
+  prChanged(t.env, ref)
+  await new Promise((r) => setTimeout(r, PROBE_WAIT_MS + 50))
+  await settle() // read 1: the look
+  void button(header(t), 'Refresh').fire('click')
+  await settle() // read 2: the Refresh
+  await m.answer(2, H) // the Refresh draws H: "Still at"
+  assert.equal(button(bar(t), 'Approve').disabled, false)
+  await m.answer(1, NEW) // the earlier look answers late, and names another head
+  assert.doesNotMatch(noteOf(t).textContent, /New commits/, 'not believed as it is: a later read said otherwise')
+  await new Promise((r) => setTimeout(r, PROBE_WAIT_MS + 50))
+  await settle()
+  assert.equal(m.pending.length, 4, 'and not thrown away: one more look has begun')
+  await m.answer(3, NEW)
+  assert.equal(button(bar(t), 'Approve').disabled, true, 'the host did move: the bar is off')
+  assert.match(noteOf(t).textContent, /^New commits since you opened this/)
+})
+
+test('should-fix 5: a look that finds the host back at the head on screen ends "new commits"', async () => {
+  const w = live()
+  const t = await open(w.answers)
+  w.state.head = NEW
+  prChanged(t.env, ref)
+  await probed()
+  assert.equal(button(bar(t), 'Approve').disabled, true)
+  w.state.head = H // pushed back to the head this person has on screen
+  prChanged(t.env, ref)
+  await probed()
+  assert.equal(button(bar(t), 'Approve').disabled, false)
+  assert.equal(noteOf(t).textContent, 'This pull request changed. Refresh', 'no stale "New commits: … → …"')
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  assert.deepEqual(verdicts(t).map((c) => c.input.headSha), [H], 'for the head on screen, which the host is at')
+})
+
+test('should-fix 6: the one-off allowance is a send like the others: Refresh waits for it, and one is sent at a time', async () => {
+  const w = live()
+  let release = () => {}
+  const t = await open({ ...w.answers, 'approval.allowOnce': () => new Promise((r) => (release = () => r({ until: Date.parse('2026-12-14T12:30:00Z') }))) })
+  void button(bar(t), 'Let an agent approve this head once').fire('click')
+  await settle()
+  assert.equal(button(bar(t), 'Approve').disabled, true, 'no verdict while the allowance is on its way')
+  await button(bar(t), 'Approve').fire('click')
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.match(header(t).textContent, /Refresh waits until your comment or verdict has been sent\./)
+  assert.equal(gets(t), 1, 'nothing was read')
+  release()
+  await settle()
+  assert.deepEqual([onces(t), verdicts(t).length], [1, 0])
+  assert.ok(texts(bar(t)).some((x) => x.startsWith(`An agent may approve ${short(H)} once`)))
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(gets(t), 2, 'and now it refreshes')
+})
+
+test('should-fix 8: the focus stays in the notice when its text changes; a file that stays unreadable can be left out', async () => {
+  const w = live()
+  let fileFails = false
+  const t = await open({ ...w.answers, 'pr.file': () => { if (fileFails) throw new Error('timed out'); return { rows: w.state.rows } } })
+  prChanged(t.env, ref)
+  await probed()
+  const first = button(noteOf(t), 'Refresh')
+  first.focus()
+  w.state.head = NEW
+  prChanged(t.env, ref)
+  await probed()
+  assert.match(noteOf(t).textContent, /^New commits/)
+  assert.ok(t.doc.activeElement === button(noteOf(t), 'Refresh') && t.doc.activeElement !== first, 'on the new Refresh, not lost to the page')
+  // The file cannot be read at the new head, however often it is tried.
+  fileFails = true
+  await button(noteOf(t), 'Refresh').fire('click')
+  await settle()
+  assert.ok(texts(bar(t)).includes(`On ${short(H)}`), 'the good screen stays')
+  await button(noteOf(t), 'Try again').fire('click')
+  await settle()
+  assert.ok(texts(bar(t)).includes(`On ${short(H)}`))
+  await button(noteOf(t), 'Show it without that file').fire('click')
+  await settle()
+  assert.ok(texts(bar(t)).includes(`On ${short(NEW)}`), 'the way out: the new head, with the file said to be unreadable')
+  assert.ok(texts(t.root).some((x) => x.startsWith('Could not load this file: timed out')))
+  assert.equal(button(bar(t), 'Approve').disabled, true, 'and still the second press before any verdict')
 })

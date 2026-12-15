@@ -125,7 +125,7 @@ button.where { text-decoration: underline; text-underline-offset: 3px; }
 /* Refresh: the notice at the top when the pull request changed, and the reason beside disabled verdict buttons. */
 .notice.changed { position: sticky; top: 0; z-index: 3; margin: 0 0 12px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .notice.changed.none { display: none; }
-.notice.changed.moved { background: var(--risk-bg); color: var(--risk-ink); }
+.notice.changed.moved, .notice.changed.look { background: var(--risk-bg); color: var(--risk-ink); } /* the verdict controls are off: say so in the warning tone */
 .notice.changed.done { color: var(--orca-muted-foreground); position: static; }
 /* A row reached with the arrow keys is not left under the sticky notice. */
 html:has(.notice.changed.moved, .notice.changed:not(.none):not(.done)) { scroll-padding-top: 96px; }
@@ -213,5 +213,6 @@ html:has(.notice.changed.moved, .notice.changed:not(.none):not(.done)) { scroll-
   .decide { margin: auto -12px -24px; padding: 10px 12px; }
   .decide > .acts { margin-left: 0; }
   html { scroll-padding-bottom: 200px; } /* the bar wraps to more lines here */
+  html:has(.notice.changed.moved, .notice.changed:not(.none):not(.done)) { scroll-padding-top: 150px; } /* and so does the notice: 117px at 400px wide */
   .result { text-align: left; }
 }
