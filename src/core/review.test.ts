@@ -1162,7 +1162,7 @@ const has = (cmd: string, args: string[]) => {
 const GIT_BASH = 'C:/Program Files/Git/bin/bash.exe'
 const SHELLS = process.platform === 'win32'
   ? [['cmd.exe', '/d', '/q'], ['powershell.exe', '-NoProfile', '-Command', '-'], ['pwsh.exe', '-NoProfile', '-Command', '-'], [GIT_BASH]].filter(([c]) => c === 'cmd.exe' || (c === GIT_BASH ? existsSync(c) : has(c!, ['-NoProfile', '-Command', 'exit 0'])))
-  : [['sh'], ['bash'], ['zsh'], ['fish']].filter(([c]) => has(c!, ['-c', 'true']))
+  : ['sh', 'bash', 'zsh', 'fish'].flatMap((c) => [`/bin/${c}`, `/usr/bin/${c}`].filter((p) => existsSync(p)).slice(0, 1).map((p) => [p]))
 
 const WIN = process.platform === 'win32'
 // A stand-in for Claude Code in `bin`. On Windows its file names its folder in UTF-8, as some installers write it.
