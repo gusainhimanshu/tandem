@@ -2141,3 +2141,151 @@ test('should-fix, small: a draft on a file left out is told why; the narrow bar 
   const pads = [...css.matchAll(/scroll-padding-bottom:\s*(\d+)px/g)].map((m) => Number(m[1]))
   assert.deepEqual(pads, [120, 230], 'wide, then narrow: the bar is 212px high at 400px with a reason beside the buttons')
 })
+
+// ---- Follow-ups after #15 ----
+test('a line comment box takes no typing while its comment is on its way; editable again after a refusal; gone after success', async () => {
+  let answer: (() => void) | null = null
+  let refuse = true
+  const t = await open({
+    'comment.post': (i: any) => new Promise((ok, no) => (answer = () => (refuse ? no(new Error('refused: the head moved since it was read.')) : ok(comment('c9', 'sample-reviewer', i.body))))),
+  })
+  await byClass(t.root, 'line')[2]!.fire('click')
+  const area = byTag(t.root, 'textarea')[0]!
+  area.value = 'first words'
+  await area.fire('input')
+  void byTag(t.root, 'form')[0]!.fire('submit')
+  await settle()
+  assert.equal((area as any).readOnly, true, 'what is typed after Send would not go with it')
+  assert.equal(area.getAttribute('aria-busy'), 'true')
+  answer!()
+  await settle()
+  assert.equal((area as any).readOnly, false, 'editable again after the refusal, with its text')
+  assert.equal(area.value, 'first words')
+  refuse = false
+  void byTag(t.root, 'form')[0]!.fire('submit')
+  await settle()
+  assert.equal((area as any).readOnly, true)
+  answer!()
+  await settle()
+  assert.equal(byTag(t.root, 'textarea').length, 0, 'sent: the box became the comment')
+  assert.equal(t.calls.filter((c) => c.name === 'comment.post').length, 2)
+})
+
+test('files the host could not list: said with its reason and Try again; the description, comments and Ask for changes still work; Approve is off', async () => {
+  const why = 'Bitbucket could not list the changed files in time (555): the pull request is too large. Open it on the host.'
+  let unread = true
+  const t = await open({
+    'pr.get': () =>
+      unread
+        ? get({ files: [], complete: false, filesProblem: why, threads: [{ id: 'g', outdated: false, resolved: false, comments: [comment('1', 'someone', 'Looks big.')] }] })
+        : get(),
+    'pr.file': { rows },
+    'verdict.post': { ok: true },
+  })
+  const box = byClass(t.root, 'files-unread')[0]!
+  assert.equal(byTag(box, 'h2')[0]!.textContent, 'The changed files could not be read')
+  assert.ok(texts(box).includes(why))
+  assert.ok(!texts(t.root).includes('This pull request changes no files.'))
+  assert.ok(texts(t.root).includes('Looks big.'), 'comments not on a line are shown')
+  assert.ok(texts(t.root).includes('Limits each share link to 60 views a minute.'), 'the description is there')
+  // Nothing was drawn to approve: Approve and the allowance are off with the reason; Ask for changes is on.
+  assert.equal(button(bar(t), 'Approve').disabled, true)
+  assert.equal(button(bar(t), 'Let an agent approve this head once').disabled, true)
+  assert.equal(button(bar(t), 'Ask for changes').disabled, false)
+  assert.equal(byClass(bar(t), 'why')[0]!.textContent, 'The changed files could not be read, so there is nothing to approve yet.')
+  ;(button(bar(t), 'Approve') as any).disabled = false // even if something turned it back on, the press is checked
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  assert.equal(verdicts(t).length, 0)
+  unread = false
+  await button(box, 'Try again').fire('click')
+  await settle()
+  assert.equal(byClass(t.root, 'files-unread').length, 0)
+  assert.equal(byClass(t.root, 'line').length, 3, 'the diff is drawn once the host lists the files')
+})
+
+test('the tab names the head on screen when it asks for a file, so the worker can reuse the list it read for that head', async () => {
+  const t = await open()
+  assert.deepEqual(t.calls.filter((c) => c.name === 'pr.file').map((c) => c.input.head), [H])
+})
+
+test('a Refresh whose file list fails at the same head keeps the diff and the draft; a new head whose files cannot be read is drawn as such, Approve off after Decide', async () => {
+  const w = live(() => (unreadable ? { files: [], complete: false, filesProblem: 'github.com answered 502' } : {}))
+  let unreadable = false
+  const t = await open(w.answers)
+  await byClass(t.root, 'line')[2]!.fire('click')
+  await typeIn(byTag(t.root, 'textarea')[0]!, 'a draft on its line')
+  const before = [...t.root.childNodes]
+  unreadable = true
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.ok([...t.root.childNodes].every((n, i) => n === before[i]), 'the good screen stays, exactly')
+  assert.match(header(t).textContent, /Could not refresh: the changed files could not be read \(github\.com answered 502\)/)
+  assert.equal(byTag(t.root, 'textarea')[0]!.value, 'a draft on its line')
+  assert.equal(byClass(t.root, 'draft').length, 0, 'not told its line changed')
+  w.state.head = NEW
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(byClass(t.root, 'files-unread').length, 1, 'a new head: its files could not be read, said as such')
+  assert.match(byTag(byClass(t.root, 'draft')[0]!, 'label')[0]!.textContent, /its file could not be read/)
+  await button(noteOf(t), `Decide on ${short(NEW)}`).fire('click')
+  await settle()
+  assert.equal(button(bar(t), 'Approve').disabled, true, 'still nothing to approve after Decide')
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  assert.equal(verdicts(t).length, 0)
+})
+
+test('a held Ctrl+Enter in a line comment box sends once, also after a refusal', async () => {
+  const t = await open({ 'comment.post': () => { throw new Error('refused: no.') } })
+  await byClass(t.root, 'line')[2]!.fire('click')
+  const area = byTag(t.root, 'textarea')[0]!
+  area.value = 'held'
+  await area.fire('input')
+  await area.fire('keydown', { key: 'Enter', ctrlKey: true })
+  await settle()
+  for (let i = 0; i < 5; i++) await area.fire('keydown', { key: 'Enter', ctrlKey: true, repeat: true })
+  await settle()
+  assert.equal(t.calls.filter((c) => c.name === 'comment.post').length, 1)
+})
+
+test('a diff that appears where none could be drawn needs "Decide" again: 40 fast clicks on Approve through Try again send nothing until Decide', async () => {
+  let unreadable = false
+  const w = live(() => (unreadable ? { files: [], complete: false, filesProblem: 'github.com answered 502' } : {}))
+  const t = await open(w.answers)
+  unreadable = true
+  w.state.head = NEW
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(byClass(t.root, 'files-unread').length, 1)
+  await button(noteOf(t), `Decide on ${short(NEW)}`).fire('click')
+  await settle()
+  assert.equal(noteOf(t).textContent.includes(`Ask for changes is on for ${short(NEW)}. Approve waits until its files can be read.`), true, 'the notice does not say Approve is on')
+  unreadable = false
+  w.hold.get = true
+  await button(byClass(t.root, 'files-unread')[0]!, 'Try again').fire('click')
+  for (let i = 0; i < 20; i++) { (button(bar(t), 'Approve') as any).disabled = false; await button(bar(t), 'Approve').fire('click') }
+  w.hold.get = false
+  await w.release()
+  for (let i = 0; i < 20; i++) { (button(bar(t), 'Approve') as any).disabled = false; await button(bar(t), 'Approve').fire('click') }
+  await settle()
+  assert.equal(byClass(t.root, 'line').length, 3, 'the diff is drawn')
+  assert.equal(verdicts(t).length, 0, 'no approval of a diff that has only just appeared')
+  assert.match(byClass(bar(t), 'why')[0]!.textContent, /look at it, then press "Decide on/, 'the look is owed again')
+  await button(noteOf(t), `Decide on ${short(NEW)}`).fire('click')
+  await settle()
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  assert.deepEqual(verdicts(t).map((c) => c.input.headSha), [NEW], 'after Decide, with the diff on screen')
+})
+
+test('a Refresh whose whole list fails offers "Show it without the files", not "that file"', async () => {
+  let unreadable = false
+  const w = live(() => (unreadable ? { files: [], complete: false, filesProblem: 'github.com answered 502' } : {}))
+  const t = await open(w.answers)
+  unreadable = true
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.ok(button(header(t), 'Show it without the files'))
+  assert.equal(byTag(header(t), 'button').filter((b) => b.textContent === 'Show it without that file').length, 0)
+})
