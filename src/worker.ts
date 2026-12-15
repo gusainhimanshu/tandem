@@ -12,6 +12,18 @@ import * as tools from './handlers/tools.ts'
 import * as verdicts from './handlers/verdicts.ts'
 import * as hooks from './hooks.ts'
 
+// The worker starts git in checkouts that can hold a stranger's files, so no program may be found there. Windows looks in
+// the folder a program is started in before PATH; and a PATH entry that is not a full path (".", "node_modules/.bin", on
+// POSIX an empty one too) means that folder. Both are closed here, before anything is started, for all the worker starts.
+export function fullPathsOnly(path: string | undefined, windows = process.platform === 'win32'): string {
+  const entries = (windows ? path?.match(/(?:[^;"]|"[^"]*"?)+/g) : path?.split(':')) ?? []
+  const kept = entries.filter((e) => (windows ? /^(?:[a-z]:[\\/]|\\\\)/i.test(e.replaceAll('"', '')) : e.startsWith('/')))
+  // Never empty: POSIX reads an empty PATH as the current folder.
+  return kept.join(windows ? ';' : ':') || (windows ? `${process.env.SystemRoot ?? 'C:\\Windows'}\\System32` : '/usr/bin:/bin')
+}
+process.env.NoDefaultCurrentDirectoryInExePath = '1'
+process.env.PATH = fullPathsOnly(process.env.PATH)
+
 // No shell, ever: text from a pull request goes only to stdin.
 export const run: Run = (cmd, args, options = {}) =>
   new Promise((resolve) => {
