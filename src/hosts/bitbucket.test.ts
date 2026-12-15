@@ -111,7 +111,7 @@ test('a 555, or no answer, on diffstat blocks no verdict and no comment on the w
   const { transport, calls } = fake((c) => (c.endsWith('/diffstat') ? { status: 555, body: '' } : c.endsWith('/diff') ? '' : undefined))
   const adapter = bitbucket(transport)
   const actions = createActions(async () => adapter)
-  const person = { kind: 'person' as const, login: 'alice-fixture' }
+  const person = { kind: 'person' as const }
   await actions.approve(person, ref, H)
   await actions.requestChanges(person, ref, H, 'Split this.')
   await actions.comment(person, ref, null, 'Too large.')
@@ -331,7 +331,7 @@ test("Bitbucket's own words are shown for a refusal (400, 403, 409, 422) and for
 test('through the shared actions: an agent cannot ping @{account_id}, and its approval leaves a comment naming the head', async () => {
   const { transport, sent } = fake()
   const actions = createActions(async () => bitbucket(transport))
-  await actions.comment({ kind: 'agent', name: 'claude', login: 'alice-fixture' }, ref, null, { text: 'ask @{557058:abc-123}, @{00000000-0000-4000-8000-000000000002} and @alice', code: 'a @{557058:abc-123} b' })
+  await actions.comment({ kind: 'agent', name: 'claude' }, ref, null, { text: 'ask @{557058:abc-123}, @{00000000-0000-4000-8000-000000000002} and @alice', code: 'a @{557058:abc-123} b' })
   const raw = (sent.at(-1)!.body as any).content.raw as string
   const [prose, rest] = raw.split('```') as [string, string]
   assert.doesNotMatch(prose, /@[\w{]/)

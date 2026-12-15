@@ -165,7 +165,7 @@ export function createPulls(
     ]
     async function ask(host: Repo): Promise<{ rows: Row[]; complete: boolean }> {
       const adapter = await adapterFor(host).catch((error) => {
-        if (error instanceof HostError) return null // not signed in, or not built yet: the panel's host list says so
+        if (error instanceof HostError) return null // not signed in: the panel's host list says so
         throw error
       })
       if (!adapter) return { rows: [], complete: true }

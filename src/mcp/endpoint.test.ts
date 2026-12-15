@@ -13,7 +13,8 @@ import type { HostAdapter } from '../hosts/adapter.ts'
 import { createListener, HOST, listen, MAX_BODY } from './http.ts'
 import { clearTickets, createServer, LATE, MAX_TICKETS, NOT_FINITE, NOT_FROM_ORCA, TICKET_MS, TRIPPED, type RunTool } from './server.ts'
 import { close, record } from './tickets.ts'
-import { LANGS, TOOL_LIST } from './tools.ts'
+import { LANGS } from '../core/marker.ts'
+import { TOOL_LIST } from './tools.ts'
 
 let clock = 0
 const deps = { now: () => clock } as unknown as Deps

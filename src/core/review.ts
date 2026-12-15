@@ -155,7 +155,7 @@ function checked(input: Record<string, unknown>, entry: Entry, pr: PullRequest, 
     if (typeof path !== 'string' || (side !== 'new' && side !== 'old') || !Number.isSafeInteger(line)) throw refused(`${at} needs path, side ('new' or 'old') and line`)
     const anchor = onLine(at, { path, side, [side === 'new' ? 'newLine' : 'oldLine']: line as number })
     try {
-      return { anchor, body: textOf({ kind: 'agent', name: entry.agent, login: '' }, text as AgentText) }
+      return { anchor, body: textOf({ kind: 'agent', name: entry.agent }, text as AgentText) }
     } catch (error) {
       throw refused(`${at}: ${(error as Error).message.replace(/^refused: /, '')}`)
     }
@@ -187,15 +187,16 @@ export function createReviews(deps: Deps, adapterFor: (repo: Repo) => Promise<Ho
     return mine
   }
 
-  const shown = new Map<string, string>() // each run's state when prs.changed was last posted for it
+  const shown = new Map<string, string>() // each run's state when prs.changed and pr.changed were last posted for it
   const read = async (ref: PullRequestRef) => (await deps.storage.get(runKey(ref))) as unknown as Entry | null
   async function write(entry: Entry): Promise<void> {
     await deps.storage.set(runKey(entry.ref), JSON.parse(JSON.stringify(entry)) as Json)
-    // The panel's list asks every host for the waiting list, and GitHub allows 30 searches a minute: only for what it shows.
+    // The panel's list asks every host for the waiting list, and an open tab reads the whole pull request: only for what they show.
     const key = runKey(entry.ref)
     const state = JSON.stringify(stateOf(entry))
-    if (shown.get(key) !== state) deps.post('prs.changed', null)
+    if (shown.get(key) === state) return
     shown.set(key, state)
+    deps.post('prs.changed', null)
     deps.post('pr.changed', { ref: entry.ref })
   }
   const stateOf = (e: Entry): ReviewState => ({

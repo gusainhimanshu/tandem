@@ -37,7 +37,7 @@ export type Anchor = {
   baseSha: string
   startSha?: string
 }
-export type Actor = { kind: 'person'; login: string } | { kind: 'agent'; name: string; login: string }
+export type Actor = { kind: 'person' } | { kind: 'agent'; name: string }
 // notice: only on the answer to a post: what was posted otherwise than asked, for the agent that asked.
 // editedByOther: false only when the host showed that nobody but its author ever edited the comment. Absent or true: not shown.
 export type Comment = { id: string; login: string; agent?: string; body: string; createdAt: string; url: string; editedByOther?: boolean; notice?: string }

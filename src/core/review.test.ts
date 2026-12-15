@@ -231,19 +231,18 @@ test('no run starts, or waits in the queue, on a host that would take none of it
   assert.equal(w.launches.length, 1)
 })
 
-test('a run that posts many line comments reloads the panel once per visible state, and the tab on every step', async () => {
+test('a run that posts 20 line comments tells the panel and the tab once per visible state, not once per comment', async () => {
   const w = world()
   const s = await worker(w)
   await s.run()
   await s.submit({ comments: Array.from({ length: MAX_COMMENTS }, (_, i) => ({ path: 'a.ts', side: 'new', line: 2, text: `Point ${i}.` })) })
   assert.equal(w.lines.length, MAX_COMMENTS)
   const count = (name: string) => w.posts.filter(([n]) => n === name).length
-  assert.equal(count('prs.changed'), 2, 'running, then done')
-  assert.ok(count('pr.changed') > MAX_COMMENTS)
+  for (const name of ['prs.changed', 'pr.changed']) assert.equal(count(name), 2, `${name}: running, then done`) // each one costs the open tab a whole read
   w.prs[7]!.head = H2
   await s.run()
   await s.status('term_2', 'blocked')
-  assert.equal(count('prs.changed'), 4, 'running, then failed')
+  for (const name of ['prs.changed', 'pr.changed']) assert.equal(count(name), 4, `${name}: running, then failed`)
 })
 
 test('writes to the host are a second apart', async () => {

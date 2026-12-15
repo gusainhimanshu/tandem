@@ -46,15 +46,6 @@ function authorization(kind: HostKind, token: string, email?: string): string {
   return kind === 'bitbucket' ? `Basic ${Buffer.from(`${email}:${token}`).toString('base64')}` : `Bearer ${token}`
 }
 
-function makeAdapter(kind: HostKind, transport: Transport): HostAdapter {
-  try {
-    return adapters[kind](transport)
-  } catch (error) {
-    if (String((error as Error)?.message) === 'not built') throw new HostError(`${NAMES[kind]} is not supported yet`)
-    throw error
-  }
-}
-
 const safe = (error: unknown): string => (error instanceof HostError ? error.message : 'the host could not be reached')
 
 export function createAuth(deps: Deps) {
@@ -128,7 +119,7 @@ export function createAuth(deps: Deps) {
     if (typeof token !== 'string' || !/^[\x21-\x7e]{1,1024}$/.test(token)) throw new HostError('refused: that does not look like a token')
     if (kind === 'bitbucket' && (typeof email !== 'string' || !/^[^\s:@]+@[^\s:@]+$/.test(email))) throw new HostError('refused: Bitbucket needs your Atlassian account email')
     const value = JSON.stringify(kind === 'bitbucket' ? { token, email } : { token })
-    await makeAdapter(entry.kind, httpsTransport(deps.fetch, entry.api, authorization(entry.kind, token, email as string))).me()
+    await adapters[entry.kind](httpsTransport(deps.fetch, entry.api, authorization(entry.kind, token, email as string))).me()
     const key = tokenKey(entry.web)
     if ((await deps.secrets.protection()) === 'unavailable') memory.set(key, value)
     else {
@@ -150,7 +141,7 @@ export function createAuth(deps: Deps) {
         try {
           const { source, transport } = await resolveCached(entry)
           row.source = source
-          if (transport) row.login = await makeAdapter(entry.kind, transport).me()
+          if (transport) row.login = await adapters[entry.kind](transport).me()
           if (source === 'token' && memory.has(tokenKey(entry.web))) row.problem = IN_MEMORY
         } catch (error) {
           row.problem = safe(error)
@@ -222,7 +213,7 @@ export function createAuth(deps: Deps) {
       if (!entry || entry.kind !== repo.kind) throw new HostError(`refused: ${repo.host} is not a host Tandem knows`)
       const { transport } = await resolveCached(entry)
       if (!transport) throw new HostError(`Not signed in to ${entry.host}`, 401)
-      return makeAdapter(entry.kind, transport)
+      return adapters[entry.kind](transport)
     }
   }
 }

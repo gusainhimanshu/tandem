@@ -1,8 +1,7 @@
 // The contract suite: every adapter, on its own recorded fixtures, gives the same model
-// (src/hosts/fixtures/expected.json). An adapter whose stub throws "not built" is skipped, so finishing
-// one needs only its fixtures in src/hosts/fixtures/<kind>/, no edit here.
+// (src/hosts/fixtures/expected.json). None is ever skipped: an adapter with no fixtures in src/hosts/fixtures/<kind>/ fails.
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import type { HostKind } from '../core/model.ts'
 import { adapters } from './index.ts'
@@ -42,16 +41,7 @@ function neutral(value: any): any {
 }
 
 for (const kind of ['github', 'gitlab', 'bitbucket'] as HostKind[]) {
-  let skip: string | false = false
-  try {
-    adapters[kind](async () => ({ status: 500, headers: {}, body: '' }))
-  } catch (error) {
-    if ((error as Error).message !== 'not built') throw error
-    skip = 'not built'
-  }
-  if (!skip && !existsSync(new URL(`${kind}/routes.json`, dir))) skip = 'no fixtures'
-
-  test(`contract: ${kind}`, { skip }, async (t) => {
+  test(`contract: ${kind}`, async (t) => {
     const { transport } = fixtureTransport(kind)
     const adapter = adapters[kind](transport)
     const c = read(`${kind}/case.json`)
