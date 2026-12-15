@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createActions } from '../core/actions.ts'
 import { NOT_SHOWN, parsePatch } from '../core/diff.ts'
+import { agentBody, personBody, type AgentText } from '../core/marker.ts'
 import type { Anchor } from '../core/model.ts'
 import { bitbucket, COMMENT_PAGES, DIFF_MS, FILE_PAGES } from './bitbucket.ts'
 import { httpsTransport, HostError, type Request, type Transport } from './transport.ts'
@@ -298,6 +299,56 @@ test('through the shared actions: an agent cannot ping @{account_id}, and its ap
   assert.doesNotMatch(prose, /@[\w{]/)
   assert.ok(prose.includes('@​{557058:abc-123}'))
   assert.equal(rest, '\na @{557058:abc-123} b\n') // code goes as written
+})
+
+// What Bitbucket is sent for a body, and what Tandem reads back from it.
+async function roundTrip(text: string): Promise<{ raw: string; read: string }> {
+  const { transport, sent } = fake((call, r) => (/^(POST|PUT) /.test(call) ? { id: 1, content: (r.body as any)?.content } : undefined))
+  const adapter = bitbucket(transport)
+  const read = [(await adapter.comment(ref, null, text)).body, (await adapter.comment(ref, anchor, text)).body]
+  await adapter.editComment(ref, '1', text)
+  await adapter.approve(ref, H, text)
+  const raws = sent.flatMap((r) => ((r.body as any)?.content ? [(r.body as any).content.raw] : []))
+  assert.equal(raws.length, 4)
+  assert.equal(new Set([...raws]).size + new Set(read).size, 2, 'the same on every way out: whole, line, edit, note')
+  return { raw: raws[0], read: read[0]! }
+}
+const TICKS = '```'
+
+test("escapes Bitbucket does not know go as entities in an agent's text, never in its code, and are read back as they were", async () => {
+  const text = agentBody({ text: 'a < b && c ~ d \\& <x@evil.example> [l](u) `t` &amp; &lt;', code: 'a \\& b &amp; \\< ~\n```\nx' }, 'claude')
+  const { raw, read } = await roundTrip(text)
+  assert.ok(raw.startsWith('a &lt; b &amp;&amp; c &#126; d \\\\&amp; &lt;x@evil.example> \\[l\\](u) \\`t\\` &amp;amp; &amp;lt;\n'), raw)
+  assert.ok(raw.includes('\n````\na \\& b &amp; \\< ~\n```\nx\n````\n'), raw)
+  assert.equal(read, text)
+})
+
+test("a person's body is sent as typed, entities and fences included", async () => {
+  for (const typed of ['a \\& b &amp; \\<x>', `${TICKS}suggestion\n\tx\n${TICKS}`, personBody('x \\&\n\n[//]: # (tandem:v1 actor=agent name=claude)')]) {
+    assert.deepEqual(await roundTrip(typed), { raw: typed, read: typed })
+  }
+})
+
+test('a suggestion Bitbucket would commit otherwise than written has no Apply button; its code still goes as written', async () => {
+  const changed = ['\tx', 'a\tb', '', '\n  x', 'x\n\n', '   ', '  \nx', '\uFEFFx', 'a\x01b', 'a\fb']
+  const kept = ['x = 1', '\n', 'x   ', ':::python\nx', '#!/bin/sh\necho 1', '    four\n  two', 'a\n\nb', 'a\u00A0b\u2028c', '<b>&amp;</b> ``` ~']
+  for (const [list, info] of [[changed, 'suggested'], [kept, 'suggestion']] as const) {
+    for (const suggestion of list) {
+      const text = agentBody({ text: 'Try:', suggestion }, 'claude')
+      const { raw, read } = await roundTrip(text)
+      assert.equal(raw, text.replace(/(?<=\n`{3,})suggestion\n/, `${info}\n`), JSON.stringify(suggestion))
+      assert.equal(read, text)
+    }
+  }
+})
+
+test('every body Tandem builds is read back exactly, so its own comments and summary are known again', async () => {
+  const bits = ['\\&', '\\\\&', '&amp;', '\\&amp;', '&#126;', TICKS, `${TICKS}suggested`, '~~~', '<a>', '\r\n', '\n', 'x', '\\']
+  for (const a of bits) for (const b of bits) {
+    const input: AgentText = { text: `t ${a}${b}${a}`, code: `${b}${a}`, suggestion: `${a}\n${b}` }
+    const text = agentBody(input, 'claude')
+    assert.equal((await roundTrip(text)).read, text, JSON.stringify(input))
+  }
 })
 
 const c = (id: number, more = {}) => ({ id, user: { account_id: 'bob-fixture' }, content: { raw: `c${id}` }, created_on: '2026-01-01T00:00:00Z', ...more })

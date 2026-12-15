@@ -35,7 +35,37 @@ const str = (x: unknown): string => (typeof x === 'string' ? x : '')
 const num = (x: unknown): number => (typeof x === 'number' && Number.isFinite(x) ? x : 0)
 const who = (user: any): string => str(user?.account_id) || str(user?.uuid) || 'ghost' // a workspace account has no account_id
 const cut = (text: string, max: number): string => Buffer.from(text).subarray(0, Math.max(0, max)).toString('utf8').replace(/\uFFFD$/, '')
-const body = (text: string): Json => ({ content: { raw: text } })
+const body = (text: string): Json => ({ content: { raw: hosted(text, true) } })
+
+// What Bitbucket's renderer does with a body marker.ts built (seen live, 15 Dec 2026), undone when the body is read back:
+// - It does not know \\& \\< \\~ as escapes: the backslash shows, and \\<a@b.com> is still a link. Sent as entities.
+// - "Apply suggestion" commits the text as rendered: tabs as spaces, no blank line at either end, no deletion (an empty
+//   suggestion commits a blank line), control characters lost. Such a suggestion is sent as plain code, with no button.
+// A person's body never ends in Tandem's marker and is left alone. In the rest every backtick and & of the agent's is
+// escaped, so a line that starts with three backticks is Tandem's fence, and an entity is one written here.
+const ENTITIES: Record<string, string> = { '\\&': '&amp;', '\\<': '&lt;', '\\~': '&#126;' }
+const ESCAPES = Object.fromEntries(Object.entries(ENTITIES).map(([escape, entity]) => [entity, escape]))
+function hosted(text: string, send: boolean): string {
+  const lines = text.split('\n')
+  if (!/^\[\/\/\]: # \(tandem:v1 .*\)\s*$/.test(text.trimEnd().split('\n').at(-1)!)) return text
+  for (let i = 0; i < lines.length; i++) {
+    const [, ticks, info] = /^(`{3,})(\w*)$/.exec(lines[i]!) ?? []
+    const end = ticks ? lines.indexOf(ticks, i + 1) : -1
+    if (end < 0) {
+      lines[i] = send ? lines[i]!.replace(/\\./g, (escape) => ENTITIES[escape] ?? escape) : lines[i]!.replace(/&(?:amp|lt|#126);/g, (entity) => ESCAPES[entity]!)
+      continue
+    }
+    if (send && info === 'suggestion' && !appliesAsWritten(lines.slice(i + 1, end))) lines[i] = `${ticks}suggested`
+    if (!send && info === 'suggested') lines[i] = `${ticks}suggestion`
+    i = end
+  }
+  return lines.join('\n')
+}
+function appliesAsWritten(code: string[]): boolean {
+  const blank = (line: string) => line.trim() === ''
+  if (code.length === 0 || /[\x00-\x09\x0b-\x1f\x7f\uFEFF]/.test(code.join('\n'))) return false
+  return code.length === 1 ? code[0] === '' || !blank(code[0]!) : !blank(code[0]!) && !blank(code.at(-1)!)
+}
 
 const VERDICTS: Record<string, Verdict> = { approved: 'approved', changes_requested: 'changes_requested' }
 const STATUSES: Record<string, ChangedFile['status']> = { added: 'added', removed: 'deleted', renamed: 'renamed' }
@@ -154,7 +184,7 @@ export const bitbucket: MakeAdapter = (transport: Transport): HostAdapter => {
   }
 
   const toComment = (c: any): Comment => {
-    const comment: Comment = { id: String(c?.id), login: who(c?.user), body: str(c?.content?.raw), createdAt: str(c?.created_on), url: str(c?.links?.html?.href) }
+    const comment: Comment = { id: String(c?.id), login: who(c?.user), body: hosted(str(c?.content?.raw), false), createdAt: str(c?.created_on), url: str(c?.links?.html?.href) }
     // Bitbucket says when a comment last changed, not who changed it: only one that never changed is known to be its author's alone.
     const changed = Date.parse(str(c?.updated_on)) - Date.parse(str(c?.created_on))
     if (comment.body.includes('tandem:v1 summary') && changed >= 0 && changed < UNEDITED_MS) comment.editedByOther = false
@@ -296,7 +326,7 @@ export const bitbucket: MakeAdapter = (transport: Transport): HostAdapter => {
       await stillAt(ref, anchor.headSha)
       // One address takes both kinds of comment. The query asks for the line in the answer; the contract suite, which
       // answers by address alone, tells the two apart by it.
-      return toComment(await json({ method: 'POST', path: `${path}?fields=%2Binline`, body: { content: { raw: text }, inline: { path: anchor.path, [anchor.side === 'new' ? 'to' : 'from']: line! } } }))
+      return toComment(await json({ method: 'POST', path: `${path}?fields=%2Binline`, body: { ...(body(text) as object), inline: { path: anchor.path, [anchor.side === 'new' ? 'to' : 'from']: line! } } }))
     },
 
     async editComment(ref, id, text) {
