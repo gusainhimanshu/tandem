@@ -427,7 +427,8 @@ export const gitlab: MakeAdapter = (transport: Transport): HostAdapter => {
 
     // The text and the state in one call. It must publish none of the drafts the person wrote on the website: `ids: []`
     // says so from GitLab 19.7; before that there must be no draft. GitLab records a plain review for an account that may
-    // not ask for changes, and says nothing, so the state is read back.
+    // not ask for changes, or for an author no state at all (its activity log says "requested changes" all the same), and
+    // answers as if all went well, so the state is read back.
     async requestChanges(ref, headSha, body) {
       const path = mrPath(ref)
       if (!SHA.test(headSha)) throw new HostError('refused: not a commit SHA')
@@ -439,7 +440,7 @@ export const gitlab: MakeAdapter = (transport: Transport): HostAdapter => {
         throw new HostError(`Your text was posted, but Tandem could not read back whether GitLab recorded that you ask for changes. Look on GitLab before you send it again. (${error instanceof HostError ? error.message : 'error'})`)
       })
       if (!reviewers.some((r) => r?.user?.username === me && r.state === 'requested_changes'))
-        throw new HostError('Your text was posted, but GitLab did not record that you ask for changes: this account may not do that here.', 403)
+        throw new HostError('Your text was posted, but GitLab lists no change request from this account. An author often cannot make one. Its activity log may still say you requested changes.', 403)
     },
 
     // README and docs/*.md from the target branch, so a merge request cannot rewrite its own context. Issues of this

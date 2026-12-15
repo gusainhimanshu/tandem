@@ -445,7 +445,7 @@ test('change requests: text and state in one call that publishes no draft, and t
   const { transport, sent } = changes('19.8.0-pre')
   await gitlab(transport).requestChanges(ref, H, 'Please bound it.')
   assert.deepEqual(posts(sent), [[`${M}/draft_notes/bulk_publish`, { note: 'Please bound it.', reviewer_state: 'requested_changes', ids: [] }]])
-  await assert.rejects(gitlab(changes('19.8.0', 'reviewed').transport).requestChanges(ref, H, 'x'), /did not record that you ask for changes/)
+  await assert.rejects(gitlab(changes('19.8.0', 'reviewed').transport).requestChanges(ref, H, 'x'), /Your text was posted, but GitLab lists no change request from this account\. .*activity log may still say/)
   await assert.rejects(gitlab(transport).requestChanges(ref, H, ' '), /needs text/)
 })
 
