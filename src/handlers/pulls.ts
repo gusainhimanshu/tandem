@@ -84,11 +84,21 @@ export function pointerName(ref: PullRequestRef): string {
 export const LIST_LIMITS = { LOOKUPS: 8, GIT_MS: 2_000, SOON_MS: 3_000, EACH_MS: 6_000, ALL_MS: 10_000, LISTS: 20, LIST_BYTES: 32 * 1024 * 1024 }
 // Orca takes a request's answer of at most 1 MiB of JSON (docs/platform.md). This leaves room for what is not counted.
 // pr.get's description and file list have their own share of it, and comments get what is left. No description GitHub
-// takes (65,536 characters) reaches BODY_BYTES.
+// takes (65,536 characters) reaches BODY_BYTES. One comment has at most COMMENT_BYTES, so that a few long ones cannot push
+// the others out. A title, a branch or a login has TEXT_MAX characters, far above what the hosts allow.
 export const ANSWER_BYTES = 900 * 1024
 const BODY_BYTES = 200 * 1024
 const FILES_BYTES = 500 * 1024
-const CUT = '\n\n[The rest of the description is not shown. Open it on the host.]'
+const COMMENT_BYTES = 16 * 1024
+const TEXT_MAX = 1_000
+const REVIEWERS_MAX = 200
+const clip = (text: string) => (text?.length > TEXT_MAX ? `${text.slice(0, TEXT_MAX)}… [cut: open it on the host]` : text)
+// The start of a long text that fits, with a note that the rest is not shown.
+function start(text: string, bytes: number, what: string): string {
+  let out = text
+  while (out && bytesOf(out) > bytes) out = out.slice(0, out.length >> 1)
+  return out === text ? text : `${out}\n\n[The rest of the ${what} is not shown. Open it on the host.]`
+}
 const bytesOf = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
 
 // The question itself was refused, as too long or as something the host cannot read: not a host that fails.
@@ -352,21 +362,31 @@ export function createPulls(
         thread.comments = thread.comments.map(({ agent: _, ...c }) => {
           const marker = readMarker(c.body) // only Tandem's exact last-line marker; no marker = not known to be an agent
           const agent = marker.agent ?? marker.summary?.agent
-          return agent ? { ...c, agent } : c
+          const body = start(c.body, COMMENT_BYTES, 'comment')
+          return { ...c, ...(agent ? { agent } : {}), ...(body === c.body ? {} : { body, cut: true as const }) }
         })
       }
       let room = FILES_BYTES
       const listed = files.map(({ patch: _, ...f }) => f).filter((f) => (room -= bytesOf(f) + 1) >= 0) // diffs come one file at a time (pr.file)
-      let body = pr.body
-      while (body && bytesOf(body) > BODY_BYTES) body = body.slice(0, body.length >> 1)
+      const reviewers = (pr.reviewers ?? []).slice(0, REVIEWERS_MAX).map((r) => ({ ...r, login: clip(r.login) }))
+      const unnamed = (pr.reviewers?.length ?? 0) - reviewers.length
       const answer = {
-        pr: body === pr.body ? pr : { ...pr, body: body + CUT },
+        pr: {
+          ...pr,
+          url: pr.url?.length > TEXT_MAX * 2 ? '' : pr.url, // half an address leads somewhere else
+          title: clip(pr.title),
+          body: start(pr.body, BODY_BYTES, 'description'),
+          author: clip(pr.author),
+          head: { ...pr.head, branch: clip(pr.head.branch) },
+          base: { ...pr.base, branch: clip(pr.base?.branch) },
+          reviewers: unnamed > 0 ? [...reviewers, { login: `[${unnamed} more not shown]`, verdict: 'none' as const }] : reviewers
+        },
         files: listed,
         complete: complete && listed.length === files.length,
         ...(problem === undefined ? {} : { filesProblem: problem }),
         threads: [] as Thread[],
         moreComments: more,
-        me,
+        me: clip(me),
         ...(summary === undefined ? {} : { summary }),
         ...(review ? { review } : {}),
         agentsMayApprove,

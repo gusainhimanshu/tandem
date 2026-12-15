@@ -13,7 +13,8 @@ import { bitbucket } from '../hosts/bitbucket.ts'
 import { github } from '../hosts/github.ts'
 import { HostError, type Transport } from '../hosts/transport.ts'
 import type { Deps, Run, Workspace } from './deps.ts'
-import type { Comment, PullRequestRef, Repo, Row, Thread } from './model.ts'
+import { renderSummary } from './review.ts'
+import type { Comment, PullRequestRef, Repo, Row, Summary, Thread } from './model.ts'
 
 const ref: PullRequestRef = { kind: 'github', host: 'github.com', path: 'o/r', number: 7 }
 const HEAD = 'c'.repeat(40)
@@ -714,21 +715,21 @@ test("prs.list: a finished review shows on Bitbucket too, where the list names a
 // ---- answers of at most 1 MiB, and the workspace the tab opens in ----
 
 const MIB = 1024 * 1024
-test('pr.get: 60 comments of 20,000 characters still open the pull request: what does not fit is counted as not shown', async () => {
+test('pr.get: 300 comments of 20,000 characters still open the pull request: each is cut, and what does not fit is counted as not shown', async () => {
   const ask = async (text: string, more: number | null) => {
-    const threads: Thread[] = Array.from({ length: 60 }, (_, i) => ({ id: `t${i}`, outdated: false, resolved: false, comments: [{ ...comment(text), id: String(i) }] }))
+    const threads: Thread[] = Array.from({ length: 300 }, (_, i) => ({ id: `t${i}`, outdated: false, resolved: false, comments: [{ ...comment(text), id: String(i) }] }))
     return createPulls(fakeDeps([]).deps, async () => fakeAdapter({ threads: async () => ({ threads, more }) })).get({ ref })
   }
   for (const text of ['x'.repeat(20_000), '\u0939'.repeat(20_000), '"'.repeat(20_000)]) { // three bytes a letter, two a quote in JSON
     const out = await ask(text, 4)
     assert.ok(Buffer.byteLength(JSON.stringify(out)) < MIB)
     assert.ok(out.threads.length > 10)
-    assert.equal(out.threads.length + out.moreComments!, 64)
+    assert.equal(out.threads.length + out.moreComments!, 304)
     assert.deepEqual(out.threads.map((t) => t.id), out.threads.map((_, i) => `t${i}`), 'the first ones, in order')
   }
   assert.equal((await ask('x'.repeat(20_000), null)).moreComments, null)
   const small = await ask('x', 0)
-  assert.deepEqual([small.threads.length, small.moreComments], [60, 0])
+  assert.deepEqual([small.threads.length, small.moreComments], [300, 0])
 })
 
 test('pr.file: a new file of 18,000 short lines is "not shown", a shorter one is', async () => {
@@ -856,10 +857,48 @@ test('pr.get stays under 1 MiB whatever is long: the file list, the description,
   assert.ok(all.files.length > 1_000 && all.files.length < 3_000)
   assert.equal(all.complete, false)
   assert.match(all.pr.body, /^\u0939{10000,}\n\n\[The rest of the description is not shown/)
-  assert.ok(all.threads.length > 0)
   assert.equal(all.threads.length + all.moreComments!, 60)
   const usual = await ask('\u0939'.repeat(65_536), files.slice(0, 500), [])
   assert.deepEqual([usual.pr.body.length, usual.files.length, usual.complete], [65_536, 500, true], 'the longest description GitHub takes is whole')
   const huge = await ask('', [], ['z'.repeat(1_000_000), ...Array(50).fill('short')])
-  assert.deepEqual([huge.threads.length, huge.moreComments], [50, 1], 'one huge comment hides only itself')
+  assert.deepEqual([huge.threads.length, huge.moreComments], [51, 0], 'one huge comment is cut and hides nothing')
+})
+
+test('pr.get: a title of 1.5 MB, and any other single text as long, still give an answer under 1 MiB, and what is cut says so', async () => {
+  const long = 'L'.repeat(1_500_000)
+  const usual = { ref, url: 'https://github.com/o/r/pull/7', title: 'T', body: '', author: 'a', head: { sha: HEAD, branch: 'b' }, base: { sha: 'd'.repeat(40), branch: 'main' }, reviewers: [{ login: 'r', verdict: 'none' }] }
+  const ask = async (over: object, me = 'me') => {
+    const out = await createPulls(fakeDeps([]).deps, async () => fakeAdapter({ me: async () => me, pullRequest: async () => ({ ...usual, ...over }) as never })).get({ ref })
+    assert.ok(Buffer.byteLength(JSON.stringify(out)) < MIB)
+    return out.pr
+  }
+  const all = { title: long, author: long, body: long, head: { sha: HEAD, branch: long }, base: { ...usual.base, branch: long } }
+  for (const [name, value] of Object.entries(all)) await ask({ [name]: value })
+  const pr = await ask({ ...all, url: `https://github.com/${long}`, reviewers: Array(5_000).fill({ login: long, verdict: 'none' }) }, long)
+  for (const text of [pr.title, pr.author, pr.head.branch, pr.base.branch]) assert.match(text, /^L{1000}… \[cut: open it on the host\]$/)
+  assert.deepEqual([pr.head.sha, pr.url, pr.reviewers.at(-1)], [HEAD, '', { login: '[4800 more not shown]', verdict: 'none' }])
+  assert.deepEqual(await ask({}), usual)
+})
+
+test("pr.get: a stranger's long comments, however sized, do not push a later short one out; a cut one says so and keeps its address and agent; the summary is whole", async () => {
+  const text = (bytes: number) => 'x'.repeat(bytes)
+  const asThread = (body: string, i: number): Thread => ({ id: `t${i}`, outdated: false, resolved: false, comments: [{ id: String(i), login: 'stranger', body, createdAt: '', url: `https://github.com/o/r/pull/7#c${i}` }] })
+  for (const sizes of [[900_000], Array(14).fill(64_000), [...Array(14).fill(64_000), 20_000, 4_000, 900, 300, 100]]) {
+    const threads = [...sizes.map(text), `${text(50_000)}\n\n[//]: # (tandem:v1 actor=agent name=claude)`, 'DO NOT MERGE'].map(asThread)
+    const out = await createPulls(fakeDeps([]).deps, async () => fakeAdapter({ threads: async () => ({ threads, more: 0 }) })).get({ ref })
+    const [first, agent, last] = [out.threads[0]!, out.threads.at(-2)!, out.threads.at(-1)!].map((t) => t.comments[0]!)
+    assert.equal(out.moreComments, 0)
+    assert.deepEqual([last!.body, last!.cut], ['DO NOT MERGE', undefined])
+    assert.deepEqual([first!.cut, first!.url], [true, 'https://github.com/o/r/pull/7#c0'])
+    assert.match(first!.body, /^x{4000,}\n\n\[The rest of the comment is not shown/)
+    assert.deepEqual([agent!.agent, agent!.cut], ['claude', true])
+  }
+  // Tandem's own summary is given apart, whole, however long its comment is.
+  const summary: Summary = { headSha: HEAD, agent: 'claude', bullets: [{ topic: 'change', text: 'Adds.' }, { topic: 'size', text: 'One.' }], recommendation: 'comment', notRead: Array.from({ length: 50 }, (_, i) => `${i}/${'p'.repeat(280)}`), moreRisks: 0 }
+  const threads = [...Array(200).fill(text(64_000)), renderSummary(summary)].map(asThread)
+  threads.at(-1)!.comments[0] = { ...threads.at(-1)!.comments[0]!, login: 'me', editedByOther: false }
+  const out = await createPulls(fakeDeps([]).deps, async () => fakeAdapter({ threads: async () => ({ threads, more: 0 }) })).get({ ref })
+  assert.ok(Buffer.byteLength(renderSummary(summary)) > 16 * 1024)
+  assert.deepEqual(out.summary, summary)
+  assert.ok(out.moreComments! > 0)
 })

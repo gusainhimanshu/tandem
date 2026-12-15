@@ -172,13 +172,17 @@ export const github: MakeAdapter = (transport: Transport): HostAdapter => {
         .map((_, i) => `b${i}:pullRequests(headRefName:$b${i},states:OPEN,first:100){pageInfo{hasNextPage} nodes{number title updatedAt headRefOid headRepositoryOwner{login}}}`)
         .join(' ')}}}`
       const variables = { owner: owner!, name: name!, ...Object.fromEntries(branches.map((branch, i) => [`b${i}`, branch])) }
-      // Not graphql(): an error about one branch must not cost the others their answer.
-      const found = (await send({ method: 'POST', path: '/graphql', body: { query, variables } })).json?.data?.repository
+      // Not graphql(): an error about one branch must not cost the others their answer. A branch an error names is not
+      // answered, whatever its list says; an error that names none leaves every branch open.
+      const { json } = await send({ method: 'POST', path: '/graphql', body: { query, variables } })
+      const found = json?.data?.repository
       if (!found) throw new HostError('GitHub GraphQL gave no such repository')
       const out = new Map<string, OpenPull[]>()
+      const failed = (Array.isArray(json.errors) ? json.errors : json.errors ? [json.errors] : []).map((e: any) => e?.path?.[1])
+      if (failed.some((alias: unknown) => typeof alias !== 'string')) return out
       branches.forEach((branch, i) => {
         const list = found[`b${i}`]
-        if (!Array.isArray(list?.nodes) || list.pageInfo?.hasNextPage !== false) return
+        if (failed.includes(`b${i}`) || !Array.isArray(list?.nodes) || list.nodes.includes(null) || list.pageInfo?.hasNextPage !== false) return
         const own = list.nodes.filter((p: any) => Number.isSafeInteger(p?.number) && str(p.headRepositoryOwner?.login).toLowerCase() === owner!.toLowerCase())
         out.set(branch, own.map((p: any): OpenPull => ({ headSha: str(p.headRefOid), ref: { kind: 'github', host: 'github.com', path: repo.path, number: p.number }, title: str(p.title), updatedAt: Date.parse(str(p.updatedAt)) || 0 })))
       })
