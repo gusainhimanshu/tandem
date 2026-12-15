@@ -2248,3 +2248,44 @@ test('a held Ctrl+Enter in a line comment box sends once, also after a refusal',
   await settle()
   assert.equal(t.calls.filter((c) => c.name === 'comment.post').length, 1)
 })
+
+test('a diff that appears where none could be drawn needs "Decide" again: 40 fast clicks on Approve through Try again send nothing until Decide', async () => {
+  let unreadable = false
+  const w = live(() => (unreadable ? { files: [], complete: false, filesProblem: 'github.com answered 502' } : {}))
+  const t = await open(w.answers)
+  unreadable = true
+  w.state.head = NEW
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(byClass(t.root, 'files-unread').length, 1)
+  await button(noteOf(t), `Decide on ${short(NEW)}`).fire('click')
+  await settle()
+  assert.equal(noteOf(t).textContent.includes(`Ask for changes is on for ${short(NEW)}. Approve waits until its files can be read.`), true, 'the notice does not say Approve is on')
+  unreadable = false
+  w.hold.get = true
+  await button(byClass(t.root, 'files-unread')[0]!, 'Try again').fire('click')
+  for (let i = 0; i < 20; i++) { (button(bar(t), 'Approve') as any).disabled = false; await button(bar(t), 'Approve').fire('click') }
+  w.hold.get = false
+  await w.release()
+  for (let i = 0; i < 20; i++) { (button(bar(t), 'Approve') as any).disabled = false; await button(bar(t), 'Approve').fire('click') }
+  await settle()
+  assert.equal(byClass(t.root, 'line').length, 3, 'the diff is drawn')
+  assert.equal(verdicts(t).length, 0, 'no approval of a diff that has only just appeared')
+  assert.match(byClass(bar(t), 'why')[0]!.textContent, /look at it, then press "Decide on/, 'the look is owed again')
+  await button(noteOf(t), `Decide on ${short(NEW)}`).fire('click')
+  await settle()
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  assert.deepEqual(verdicts(t).map((c) => c.input.headSha), [NEW], 'after Decide, with the diff on screen')
+})
+
+test('a Refresh whose whole list fails offers "Show it without the files", not "that file"', async () => {
+  let unreadable = false
+  const w = live(() => (unreadable ? { files: [], complete: false, filesProblem: 'github.com answered 502' } : {}))
+  const t = await open(w.answers)
+  unreadable = true
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.ok(button(header(t), 'Show it without the files'))
+  assert.equal(byTag(header(t), 'button').filter((b) => b.textContent === 'Show it without that file').length, 0)
+})

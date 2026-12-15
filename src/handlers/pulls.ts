@@ -262,7 +262,8 @@ export function createPulls(
       )
       if (problem === undefined) {
         const now = await adapter.pullRequest(ref).then((p) => p.head.sha, () => null)
-        if (now !== pr.head.sha) ({ files, complete, problem } = unreadable('The pull request changed while its files were read. Try again.'))
+        if (now === null) ({ files, complete, problem } = unreadable('The head could not be checked again after its files were read, so they are not shown. Try again.'))
+        else if (now !== pr.head.sha) ({ files, complete, problem } = unreadable('The pull request changed while its files were read. Try again.'))
       }
       if (problem === undefined) keep(listKey(ref), pr.head.sha, files)
       const until = await allowanceUntil(deps, ref, pr.head.sha)
@@ -298,7 +299,20 @@ export function createPulls(
       if (typeof path !== 'string' || path === '') throw new HostError('refused: not a file path')
       const head = (input as { head?: unknown }).head
       const kept = lists.get(listKey(ref))
-      const files = typeof head === 'string' && kept?.head === head ? kept.files : (await filesOf(ref)).files
+      let files: ChangedFile[]
+      if (typeof head !== 'string') files = (await filesOf(ref)).files // the agent tools name no head: the list as it is now
+      else if (kept?.head === head) files = kept.files
+      else {
+        // A head with no list kept for it: read the head, the list, the head again, and serve only that head's list.
+        // Another head's code is never shown under this one: the screen is told to refresh instead.
+        const adapter = await adapterFor(ref)
+        const before = (await adapter.pullRequest(ref)).head.sha
+        const list = await adapter.files(ref)
+        const after = (await adapter.pullRequest(ref)).head.sha
+        if (before !== head || after !== head) throw new HostError('refused: the pull request moved since this screen was read. Refresh to see it.')
+        keep(listKey(ref), head, list.files)
+        files = list.files
+      }
       const file = files.find((f) => f.path === path)
       if (!file) throw new HostError('refused: that file is not in this pull request')
       return parsePatch(file)

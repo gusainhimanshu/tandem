@@ -154,6 +154,11 @@ const tabOf = (env: Env) => tabs.get(env) ?? (tabs.set(env, { changed: false, re
 export type Phase = 'refreshing' | 'stale' | 'look' | 'sending' | 'fresh'
 type PhaseOf = Pick<Tab, 'refreshing' | 'sending' | 'look' | 'head' | 'host'>
 const newerOf = (t: PhaseOf) => (t.head && t.host && t.host.head !== t.head ? t.host.head : undefined)
+// When a Refresh puts the tab in 'look': whenever it draws something to decide on that the person has not had on
+// screen: a new head; verdict controls that were not there (merged or closed, open again); or a diff where none could
+// be drawn (the files were unread, and now are read). A "Decide" pressed with no diff on screen does not count for it.
+export const lookOwed = (before: { head?: string; open?: boolean; unread?: boolean }, after: { head: string; open: boolean; unread: boolean }) =>
+  after.head !== before.head || (before.open === false && after.open) || (!!before.unread && !after.unread)
 export const phaseOf = (t: PhaseOf): Phase => (t.refreshing ? 'refreshing' : newerOf(t) ? 'stale' : t.look ? 'look' : t.sending ? 'sending' : 'fresh')
 // A box whose text is on its way (the "Ask for changes" box while the tab's phase is 'sending', a line comment while
 // its comment.post is out) takes no more typing: what is typed after Send would not go with it. Editable again when
@@ -278,7 +283,7 @@ function decideButton(env: Env): HTMLElement {
       n?.focus({ preventScroll: true })
       t.look = false
       t.gate?.()
-      drawNote(env, `Approve and Ask for changes are on for ${short(t.head!)}.`)
+      drawNote(env, mayApprove(t) ? `Approve and Ask for changes are on for ${short(t.head!)}.` : `Ask for changes is on for ${short(t.head!)}. Approve waits until its files can be read.`)
     },
   }, `Decide on ${short(t.head!)}`)
 }
@@ -736,9 +741,9 @@ export async function start(env: Env): Promise<void> {
 // `anyway`: draw the new state although a file that is on screen cannot be read now.
 async function refresh(env: Env, at: HTMLElement, button: HTMLButtonElement, anyway = false): Promise<void> {
   const tab = tabOf(env)
-  const tell = (text: string, retry = false, orAnyway = false) => {
+  const tell = (text: string, retry = false, orAnyway: false | string = false) => {
     for (const c of [...at.childNodes]) if ((c as HTMLElement).getAttribute?.('class') === 'told') at.removeChild(c)
-    append(at, [h('span', { class: 'told', role: 'alert' }, ` ${text} `, retry ? refreshButton(env, at, 'Try again') : null, orAnyway ? refreshButton(env, at, 'Show it without that file', true) : null)])
+    append(at, [h('span', { class: 'told', role: 'alert' }, ` ${text} `, retry ? refreshButton(env, at, 'Try again') : null, orAnyway ? refreshButton(env, at, orAnyway, true) : null)])
   }
   if (tab.busy) return tell('Refresh waits until your comment or verdict has been sent.')
   if (tab.refreshing) return
@@ -777,10 +782,10 @@ async function refresh(env: Env, at: HTMLElement, button: HTMLButtonElement, any
   // read is drawn as such: there is no diff of it to keep.)
   const listGone = !loaded.data.files.length && !loaded.data.complete
   if (!anyway && listGone && tab.readable?.size && loaded.data.pr.head.sha === tab.head)
-    return (done(), tell(`Could not refresh: the changed files could not be read (${loaded.data.filesProblem ?? 'the host did not list them'}).`, true, true))
+    return (done(), tell(`Could not refresh: the changed files could not be read (${loaded.data.filesProblem ?? 'the host did not list them'}).`, true, 'Show it without the files'))
   // A file whose diff is on screen but cannot be read now: keep the good screen.
   const lost = anyway ? undefined : [...loaded.files].find(([path, got]) => 'failed' in got && tab.readable?.has(path))
-  if (lost) return (done(), tell(`Could not refresh: ${lost[0]} could not be read (${(lost[1] as { failed: string }).failed}).`, true, true))
+  if (lost) return (done(), tell(`Could not refresh: ${lost[0]} could not be read (${(lost[1] as { failed: string }).failed}).`, true, 'Show it without that file'))
   // What the person is in: the focused element (by its key) and, in a text box, the caret.
   const active = env.doc.activeElement as (HTMLElement & Partial<HTMLTextAreaElement>) | null
   const key = active?.getAttribute?.('data-k') ?? pressedIn
@@ -791,7 +796,7 @@ async function refresh(env: Env, at: HTMLElement, button: HTMLButtonElement, any
   const state = loaded.data.pr.state
   // A head this person has not seen, or verdict controls that were not there (it was merged or closed, and is open
   // again): 'look' until they press "Decide on <head>".
-  if (newHead !== tab.head || (tab.open === false && state === 'open')) tab.look = true
+  if (lookOwed(tab, { head: newHead, open: state === 'open', unread: !loaded.data.files.length && !loaded.data.complete })) tab.look = true
   const status = `Refreshed. ${newHead === tab.head ? 'Still at' : 'Now showing'} ${short(newHead)}.${state === 'open' ? '' : ` This pull request is ${state}.`}`
   tab.refreshing = false
   const nodes = render(env, tab.ref!, loaded)

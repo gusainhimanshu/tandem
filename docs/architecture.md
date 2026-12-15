@@ -350,7 +350,7 @@ Both screens are built to the chosen look from the first task that touches them.
   |---|---|---|---|
   | `refreshing` | a Refresh is reading | off, "Refreshing…" | as it was |
   | `stale` | the latest read of the host names another head than the one on screen | off, "New commits" | "New commits: old → new", with Refresh |
-  | `look` | a Refresh drew a head this person had not seen, and they have not yet pressed "Decide on <head>" | off, "look at it" | "Now showing <head>: look at it before you decide", with that button |
+  | `look` | a Refresh drew something to decide on that this person had not had on screen (a new head; verdict controls that were not there; a diff where the files could not be read before: `lookOwed`), and they have not yet pressed "Decide on <head>" | off, "look at it" | "Now showing <head>: look at it before you decide", with that button |
   | `sending` | a verdict or the one-off allowance is on its way | off | as it was |
   | `fresh` | none of the above | on | "This pull request changed" with Refresh if an event came, else quiet |
 
@@ -476,8 +476,9 @@ Requests between screens and worker. Task 1 declares each one, with these types,
                    // the head is read first, the file list after it, then the head again; a list the host cannot give, or one read
                    // while the head moved, is files: [], complete: false and filesProblem (the host's reason), never "no files"
 'pr.file':         (i: { ref: PullRequestRef; path: string; head?: string }) => { rows: { kind: '+' | '-' | ' '; oldLine?: number; newLine?: number; text: string }[]; notShown?: string }
-                   // head: the one on screen; the list pr.get read for exactly that head is reused (bounded in count and bytes),
-                   // any other head, or none, reads the list
+                   // head: the one on screen; the list pr.get read for exactly that head is reused (bounded in count and bytes).
+                   // With no list kept for it, the head, the list and the head again are read, and the file is served only if
+                   // both name that head: else "moved, refresh". No head (the agent tools): the list as it is now.
 'comment.post':    (i: { ref: PullRequestRef; anchor: Anchor; body: string }) => Comment
 'verdict.post':    (i: { ref: PullRequestRef; verdict: 'approve' | 'request_changes'; body?: string; headSha: string }) => { ok: true }
 'repo.setAgentsMayApprove': (i: { repo: Repo; value: boolean }) => { ok: true }
