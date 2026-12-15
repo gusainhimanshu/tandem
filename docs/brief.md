@@ -23,6 +23,8 @@
    - an hourly check while Orca is open, for PRs opened outside Orca where you're a reviewer
    - on request, with a button or an agent command
    - it runs on the review agent chosen in Tandem's settings (Claude Code by default)
+
+   _Note, 15 Dec 2026: in the first version the automatic part (the first two points) is built but switched off; reviews run on request only. See the decision of that date on automatic reviews in docs/decisions.md._
 7. **Git hosts:** GitHub, GitLab (including self-hosted) and Bitbucket Cloud. The plugin uses the GitHub or GitLab command-line tools if they're signed in; otherwise it asks once for a token, kept in an encrypted file whose key is in the computer's secure keychain.
 8. **Everything is posted to the git host,** so the review shows where the team already looks.
 
