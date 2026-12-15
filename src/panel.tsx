@@ -24,10 +24,11 @@ const form = atom({ kind: 'github' as HostKind, host: 'github.com', email: '', b
 // It is emptied the moment it is sent, and whenever the host kind or host changes.
 const token = atom({ value: '', for: '' })
 
-const KIND: Record<HostKind, { label: string; host: string; cli?: string }> = {
-  github: { label: 'GitHub', host: 'github.com', cli: 'gh' },
-  gitlab: { label: 'GitLab', host: 'gitlab.com', cli: 'glab' },
-  bitbucket: { label: 'Bitbucket Cloud', host: 'bitbucket.org' },
+// `needs`: what a token must allow, per host (docs/domain.md, "Auth"). A token that can only read signs in but cannot post.
+const KIND: Record<HostKind, { label: string; host: string; cli?: string; needs: string }> = {
+  github: { label: 'GitHub', host: 'github.com', cli: 'gh', needs: 'A fine-grained token needs Pull requests read and write, Contents read and Issues read; a classic token needs repo.' },
+  gitlab: { label: 'GitLab', host: 'gitlab.com', cli: 'glab', needs: 'The token needs the api scope; read_api cannot post.' },
+  bitbucket: { label: 'Bitbucket Cloud', host: 'bitbucket.org', needs: 'The API token needs read:pullrequest, write:pullrequest, read:repository and read:user (all :bitbucket).' },
 }
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
@@ -41,6 +42,8 @@ const urlOf = (text: string) => {
   }
 }
 const hostOf = (text: string) => urlOf(text)?.host.toLowerCase() ?? ''
+// A host the user added (a GitLab of their own): forgetting its token forgets the host too.
+const added = (h: { host: string }) => !Object.values(KIND).some((k) => k.host === h.host)
 
 // Only the answer to the latest request counts: an older one that arrives late is dropped.
 let authSeq = 0
@@ -83,8 +86,10 @@ async function connect() {
   const t = read(token)
   const secret = t.value.trim() // a pasted token often brings spaces or a newline
   const email = f.email.trim()
+  // GitLab may go without a token: adding the address is enough when glab is signed in to it.
+  const noToken = !secret && f.kind === 'gitlab'
   const errors = {
-    tokenError: !secret ? 'Paste a token first.' : t.for !== target(f) ? 'The host changed: paste the token again.' : '',
+    tokenError: noToken ? '' : !secret ? 'Paste a token first.' : t.for !== target(f) ? 'The host changed: paste the token again.' : '',
     emailError: f.kind === 'bitbucket' && !/^[^\s@]+@[^\s@]+$/.test(email) ? 'Enter the email of your Atlassian account.' : '',
     error: f.kind === 'gitlab' && !hostOf(f.host) ? 'Enter the GitLab address, such as gitlab.example.com.' : '',
   }
@@ -102,7 +107,7 @@ async function connect() {
       const path = urlOf(f.host)?.pathname.replace(/\/+$/, '') ?? ''
       host = (await plugin.request('hosts.add', { webUrl: `https://${host}${path}` })).host
     }
-    await plugin.request('auth.setToken', { host, kind: f.kind, token: secret, ...(f.kind === 'bitbucket' ? { email } : {}) })
+    if (!noToken) await plugin.request('auth.setToken', { host, kind: f.kind, token: secret, ...(f.kind === 'bitbucket' ? { email } : {}) })
     update(form, (p) => ({ ...p, busy: false }))
     set(showForm, false)
     await reload()
@@ -148,7 +153,9 @@ async function forget(host: string) {
   try {
     await plugin.request('auth.clearToken', { host })
     update(auth, (a) =>
-      a.state === 'ok' ? { ...a, value: a.value.map((h) => (h.host === host ? { ...h, source: 'none' as const, login: undefined, problem: undefined, tokenStored: false } : h)) } : a,
+      a.state === 'ok'
+        ? { ...a, value: a.value.filter((h) => !(h.host === host && added(h))).map((h) => (h.host === host ? { ...h, source: 'none' as const, login: undefined, problem: undefined, tokenStored: false } : h)) }
+        : a,
     )
   } catch (e) {
     set(notice, `Could not forget the token for ${host}: ${message(e)}`)
@@ -174,6 +181,10 @@ function ToolsOff({ why }: { why: 'port' | 'tripwire' }) {
           <Text>
             Tandem got a call with no Orca announcement, so it turned its agent tools off. Another program on this computer
             can cause this, and so can an agent's call that was waiting while Tandem or Orca restarted.
+          </Text>
+          <Text>
+            Most often it is an agent in an Orca chat session or on an SSH or WSL host: Orca announces no calls from those, so
+            Tandem's tools work only for agents in a local Orca terminal.
           </Text>
           <Text>Check what was running at the time before you resume.</Text>
           <Row gap="sm">
@@ -240,6 +251,7 @@ function Approvals({ repos }: { repos: { repo: Repo; agentsMayApprove: boolean }
         automations and agents started by other agents. An AI review Tandem runs never approves. Text in a pull request, its
         comments or its issues can sway an agent. Pull requests from forks are excluded.
       </Text>
+      <Text size="xs" weight="semibold">Do not turn this on where an approval merges a pull request by itself.</Text>
       {repos.map((e) => (
         <Stack key={repoKey(e.repo)} gap="xs">
           <Text size="xs" weight="semibold">{`${e.repo.host}/${e.repo.path}`}</Text>
@@ -321,7 +333,7 @@ function Pulls({ anySignedIn }: { anySignedIn: boolean }) {
       ) : null}
       <Row justify="between" align="center">
         <Text muted size="xs">Next hourly check <RelativeTime at={nextCheckAt} /></Text>
-        <Button size="xs" variant="ghost" icon="refresh" onPress={loadPrs}>Check now</Button>
+        <Button size="xs" variant="ghost" icon="refresh" onPress={reload}>Check now</Button>
       </Row>
       {repos?.length ? <Approvals repos={repos} /> : null}
     </Stack>
@@ -335,8 +347,9 @@ function ConnectForm() {
     <Box border radius="md" padding="sm" gap="sm">
       <Heading level={3}>Connect a host</Heading>
       <Text muted size="xs">
-        Signing in to gh or glab is enough. Otherwise paste a token. Tandem sends it only to that host and keeps it in Orca's
-        encrypted secrets, or only until Orca restarts on a computer with no keychain.
+        Signing in to gh or glab is enough; for a GitLab of your own that glab is signed in to, enter its address and leave
+        the token empty. Otherwise paste a token. Tandem sends it only to that host and keeps it in Orca's encrypted
+        secrets, or only until Orca restarts on a computer with no keychain.
       </Text>
       <Select
         label="Host kind"
@@ -377,6 +390,7 @@ function ConnectForm() {
           }}
           onSubmit={() => void connect()}
         />
+        <Text muted size="xs">{KIND[f.kind].needs}</Text>
         {f.tokenError ? <Text tone="danger" size="xs">{f.tokenError}</Text> : null}
       </Stack>
       {f.error ? <Text tone="danger">{f.error}</Text> : null}
@@ -394,7 +408,7 @@ function ForgetToken({ host }: { host: string }) {
   const busy = read(forgetBusy)
   return (
     <Stack gap="xs">
-      <Text size="xs">{`Forget the token for ${host}? Tandem will ask for one again.`}</Text>
+      <Text size="xs">{added({ host }) ? `Forget ${host} and its token? Add it again to use it.` : `Forget the token for ${host}? Tandem will ask for one again.`}</Text>
       <Row gap="sm">
         <Button size="xs" variant="solid" tone="danger" disabled={busy} onPress={() => forget(host)}>{busy ? 'Forgetting…' : 'Forget'}</Button>
         <Button size="xs" variant="ghost" disabled={busy} onPress={() => set(forgetting, '')}>Keep it</Button>

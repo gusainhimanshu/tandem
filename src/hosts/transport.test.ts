@@ -205,3 +205,24 @@ test('a refused certificate is named, in Node\'s own fixed word; any other failu
   }
   for (const code of ['ECONNREFUSED', 'ENOTFOUND', 'UND_ERR_CONNECT_TIMEOUT', undefined, 5, '<img src=x> CERT', 'CERT '.repeat(50)]) assert.equal(await said(code), 'GET a.test failed: no answer')
 })
+
+test('HTTPS: a host that takes the connection and never answers ends in time with "no answer", and no token in the error', async () => {
+  const sockets: import('node:net').Socket[] = []
+  const silent = createServer(() => {}) // accepts, never answers
+  silent.on('connection', (s) => sockets.push(s))
+  await new Promise<void>((r) => silent.listen(0, '127.0.0.1', r))
+  const port = (silent.address() as { port: number }).port
+  const fetchFn: typeof fetch = (input, init) => fetch(String(input).replace('https://a.test', `http://127.0.0.1:${port}`), init)
+  try {
+    const t = httpsTransport(fetchFn, 'https://a.test', `Bearer ${TOKEN}`, 50)
+    const started = Date.now()
+    const error = await t({ method: 'GET', path: '/user' }).then(() => assert.fail('answered'), (e) => e as Error)
+    assert.ok(error instanceof HostError)
+    assert.match(error.message, /no answer/)
+    assert.ok(!String(error).includes(TOKEN))
+    assert.ok(Date.now() - started < 5000)
+  } finally {
+    for (const s of sockets) s.destroy()
+    silent.close()
+  }
+})

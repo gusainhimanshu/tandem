@@ -6,7 +6,7 @@ An Orca plugin where people and AI agents review pull requests together. See [do
 
 Tandem is not released yet. You load it from a copy of this repository as a development plugin. In this first version it reads GitHub pull requests and posts line comments.
 
-1. Install [Orca](https://github.com/stablyai/orca) 1.4.276 or newer, and turn plugins on in Orca's Settings → Plugins.
+1. Install [Orca](https://github.com/stablyai/orca) 1.4.309 or newer, and turn plugins on in Orca's Settings → Plugins.
 2. Sign in to GitHub. Either run `gh auth login` in a terminal, or wait and paste a token into Tandem's panel in step 6.
 3. Get Tandem: `git clone https://github.com/gusainhimanshu/tandem`. There is nothing to build.
 4. Load it: `orca plugin dev load ./tandem`. Orca lists the access Tandem asks for and prints an approval command. Read the list, then run that command if you agree.

@@ -6,7 +6,7 @@ Facts come in three grades. **Confirmed**: run in the spike. **Docs**: stated by
 
 ## Stack
 
-- One Orca plugin at the **repository root** (`orca-plugin.json`), `execution: "trusted-worker"`, `engines.orca: ">=1.4.276"` (the release that reads `mcpServers`).
+- One Orca plugin at the **repository root** (`orca-plugin.json`), `execution: "trusted-worker"`, `engines.orca: ">=1.4.309"` (1.4.276 is the first release that reads `mcpServers`; 1.4.309 is the only one Tandem was run on live).
 - TypeScript, loaded by Orca as written: **no build step, no bundler, no runtime dependency**. Dev dependencies: `typescript` and `@types/node` only. `fetch`, `node:http`, `node:child_process` and `node:test` cover the rest; the MCP protocol is a few JSON-RPC messages written by hand, as the spike did.
 - Relative imports carry the `.ts` extension, so one file loads in Orca, in `node --test` (Node 24 strips types) and in `tsc`.
 
@@ -179,7 +179,7 @@ Under the adapters sits one small seam, `Transport = (request) => Promise<{ stat
 - **CLI**: `gh api` / `glab api --hostname <host>` with `--include`, the body on stdin, started with `execFile` and never through a shell (on Windows a `.cmd` shim would hand its arguments to `cmd.exe`). Tandem never sees the CLI's token. Arguments are only paths built from checked ids; text from a pull request is never an argument.
 - **HTTPS**: `fetch` with the stored token in the `Authorization` header only (`Bearer` for GitHub and GitLab, Basic email + token for Bitbucket). GitLab's `PRIVATE-TOKEN` header is not used: `fetch` forwards it to another origin on a redirect (reproduced by the security review). Every request uses `redirect: 'manual'`; a redirect is followed only to the same scheme, host and port, and only over https.
 
-**Auth order per host** (`src/hosts/auth.ts`), checked when first needed and again after a 401 or a new token:
+**Auth order per host** (`src/hosts/auth.ts`), checked when first needed, again after a 401 or a new token, and on every call while the answer is "not signed in" (so `gh auth login` after Tandem started counts at once; the panel's Check now asks again). `auth.status` asks all hosts at the same time, and an HTTPS call ends after 30 seconds:
 
 1. GitHub: `gh auth status --hostname github.com` succeeds → CLI transport. GitLab: `glab auth status --hostname <host>` succeeds → CLI transport. Bitbucket has no CLI step.
 2. Else a token in the plugin's secrets under `token:<scheme>://<host>:<port>` → HTTPS transport.
@@ -187,7 +187,7 @@ Under the adapters sits one small seam, `Transport = (request) => Promise<{ stat
 
 A CLI that is missing or not on `PATH` (glab here; gh on a Mac started from the Dock, unchecked) simply fails step 1 and falls to step 2. Where `secrets.protection` is `unavailable` (Linux without a keychain, docs), the token from step 3 is kept in the worker's memory only and asked for again after Orca restarts; the panel says so.
 
-**Which host is a remote** (`src/core/repos.ts`, from `git remote get-url origin` in each local Orca workspace): `github.com`, `gitlab.com` and `bitbucket.org` by name. Any other host is GitLab only after the user adds it in the panel with its web URL, or `glab` is signed in to it; the worker confirms with `GET <url>/api/v4/version`. A remote's host is taken from the parsed URL, for the https and both SSH forms (`git@h:p`, `ssh://git@h:2222/p`): any `user@` is dropped, the host is lower-cased and a trailing dot removed, and it must **equal** a known host, so `github.com.evil.com` and `https://github.com@evil.com/` match nothing. A token is stored under scheme, host and port, and sent only there, over https.
+**Which host is a remote** (`src/core/repos.ts`, from `git remote get-url origin` in each local Orca workspace): `github.com`, `gitlab.com` and `bitbucket.org` by name. Any other host is GitLab only after the user adds it in the panel with its web URL; a host `glab` is signed in to is not found by itself. The panel adds it with or without a token: with `glab` signed in to it no token is needed, and a token, when given, is confirmed with `me()` (a failed connect takes a host with no other sign-in out again, and Forget token on an added host forgets the host too). A remote's host is taken from the parsed URL, for the https and both SSH forms (`git@h:p`, `ssh://git@h:2222/p`): any `user@` is dropped, the host is lower-cased and a trailing dot removed, and it must **equal** a known host, so `github.com.evil.com` and `https://github.com@evil.com/` match nothing. A token is stored under scheme, host and port, and sent only there, over https.
 
 ## How each brief line is met
 

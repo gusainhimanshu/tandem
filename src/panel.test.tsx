@@ -110,9 +110,8 @@ test('a token typed for one host is cleared when the host kind or host changes, 
   await panel.type({ label: 'Access token' }, TOKEN)
   await panel.select({ label: 'Host kind' }, 'gitlab')
   assert.equal(panel.valueOf({ label: 'Access token' }), '')
-  await panel.press({ role: 'button', text: 'Connect' })
+  await panel.press({ role: 'button', text: 'Connect' }) // GitLab with no token: glab may sign in; nothing typed is sent
   assert.deepEqual(sent(calls, 'auth.setToken'), [])
-  assert.ok(panel.find({ text: 'Paste a token first.' }))
   await panel.type({ label: 'Access token' }, TOKEN)
   await panel.type({ label: 'GitLab address' }, 'gitlab.example.com', { replace: true })
   assert.equal(panel.valueOf({ label: 'Access token' }), '')
@@ -198,6 +197,12 @@ test('Resume calls tools.resume and nothing else, once even on a double press', 
   await panel.settled()
   assert.deepEqual(calls.slice(before).map((c) => c.name), ['tools.resume'])
   assert.equal(panel.find({ text: 'Agent tools are off' }), null)
+})
+
+test('the tripwire notice names the ordinary cause: an agent in an Orca chat session or on an SSH or WSL host', async () => {
+  panel = await mount(panelModule, { host: host({ 'auth.status': signedIn, 'prs.list': { ...list, toolsOff: 'tripwire' } }, []) })
+  assert.ok(panel.find({ text: /Most often it is an agent in an Orca chat session or on an SSH or WSL host/ }))
+  assert.ok(panel.find({ text: /work only for agents in a local Orca terminal/ }))
 })
 
 test('the port notice has no Resume button', async () => {
@@ -334,6 +339,14 @@ test('when prs.list could not check every workspace, one line under the list say
   assert.equal(panel.find({ text: /not checked in time/ }), null)
 })
 
+test('Check now asks the sign-in again too, so a gh sign-in made after the panel opened shows', async () => {
+  const calls: Call[] = []
+  panel = await mount(panelModule, { host: host({ 'auth.status': (n: number) => (n === 1 ? hosts({ source: 'token', login: 'sample-reviewer' }) : signedIn) }, calls) })
+  await panel.press({ role: 'button', text: 'Check now' })
+  assert.equal(sent(calls, 'auth.status').length, 2)
+  assert.ok(panel.find({ text: /Signed in with gh as sample-reviewer/ }))
+})
+
 // ---- Task 8: the per-repository switch and the riskiest pull request waiting. ----
 const docs = { ...repo, path: 'acme-kitchen/kettle-docs' }
 const repos = [{ repo, agentsMayApprove: false }, { repo: docs, agentsMayApprove: true }]
@@ -364,6 +377,11 @@ test('the switch says what it lets agents do', async () => {
     'Pull requests from forks are excluded.',
   ])
     assert.match(text, new RegExp(part.replace(/[.()]/g, '\\$&')), part)
+})
+
+test('the switch warns: not where an approval merges by itself', async () => {
+  panel = await mount(panelModule, { host: host({ 'auth.status': signedIn, 'prs.list': { ...list, repos } }, []) })
+  assert.ok(panel.find({ text: 'Do not turn this on where an approval merges a pull request by itself.' }))
 })
 
 test('a refused switch keeps its value and says why; no repos, no switch', async () => {
@@ -412,4 +430,40 @@ test('a waiting list that was not read whole says so, and never "none is waiting
   assert.ok(panel.find({ text: /Rate-limit public share links/ }))
   await panel.press({ role: 'button', text: 'Check now' })
   assert.equal(panel.find({ text: line }), null)
+})
+
+test('the Connect form says per host what the token must allow', async () => {
+  panel = await mount(panelModule, { host: host({}, []) })
+  assert.ok(panel.find({ text: /Pull requests read and write, Contents read and Issues read/ }))
+  await panel.select({ label: 'Host kind' }, 'gitlab')
+  assert.ok(panel.find({ text: /needs the api scope; read_api cannot post/ }))
+  await panel.select({ label: 'Host kind' }, 'bitbucket')
+  assert.ok(panel.find({ text: /read:pullrequest, write:pullrequest, read:repository and read:user/ }))
+})
+
+test('a GitLab of your own with no token: the address is added and the panel checks again, with no token sent', async () => {
+  const calls: Call[] = []
+  panel = await mount(panelModule, { host: host({ 'hosts.add': { host: 'git.fixture.test' } }, calls) })
+  await panel.select({ label: 'Host kind' }, 'gitlab')
+  await panel.type({ label: 'GitLab address' }, 'git.fixture.test', { replace: true })
+  await panel.press({ role: 'button', text: 'Connect' })
+  assert.deepEqual(sent(calls, 'hosts.add'), [{ webUrl: 'https://git.fixture.test' }])
+  assert.deepEqual(sent(calls, 'auth.setToken'), [])
+  assert.equal(sent(calls, 'auth.status').length, 2)
+  assert.equal(panel.find({ text: 'Paste a token first.' }), null)
+  // GitHub still needs one.
+  await panel.select({ label: 'Host kind' }, 'github')
+  await panel.press({ role: 'button', text: 'Connect' })
+  assert.ok(panel.find({ text: 'Paste a token first.' }))
+})
+
+test('Forget token on a GitLab you added says it forgets the host too, and its row goes', async () => {
+  const own = { host: 'git.fixture.test', kind: 'gitlab' as const, source: 'token' as Source, needed: true, tokenStored: true }
+  const calls: Call[] = []
+  panel = await mount(panelModule, { host: host({ 'auth.status': { hosts: [...signedIn.hosts, own] }, 'auth.clearToken': { ok: true } }, calls) })
+  await panel.press({ role: 'button', text: 'Forget token' })
+  assert.ok(panel.find({ text: 'Forget git.fixture.test and its token? Add it again to use it.' }))
+  await panel.press({ role: 'button', text: 'Forget' })
+  assert.deepEqual(sent(calls, 'auth.clearToken'), [{ host: 'git.fixture.test' }])
+  assert.equal(panel.find({ text: 'git.fixture.test' }), null)
 })

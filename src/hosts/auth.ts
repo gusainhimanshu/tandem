@@ -1,5 +1,6 @@
-// Auth order per host (docs/architecture.md, "Auth order per host"), checked when first needed and
-// again after a 401 or a new token:
+// Auth order per host (docs/architecture.md, "Auth order per host"), checked when first needed, again
+// after a 401 or a new token, and on every call while the answer is "none" (so `gh auth login` after
+// Tandem started counts at once):
 //   1. the host's CLI is signed in (gh for GitHub, glab for GitLab; Bitbucket has none) → CLI transport
 //   2. a token in the plugin's secrets under token:<scheme>://<host>:<port> → HTTPS transport
 //   3. nothing: the panel shows the Connect form.
@@ -55,6 +56,21 @@ function makeAdapter(kind: HostKind, transport: Transport): HostAdapter {
   }
 }
 
+// At most `limit` at a time (150 workspaces must not mean 150 git processes at once); results keep their order.
+export const GIT_AT_ONCE = 8
+async function inBatches<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = new Array(items.length)
+  let next = 0
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++
+      out[i] = await fn(items[i]!)
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
+  return out
+}
+
 const safe = (error: unknown): string => (error instanceof HostError ? error.message : 'the host could not be reached')
 
 export function createAuth(deps: Deps) {
@@ -105,18 +121,25 @@ export function createAuth(deps: Deps) {
     const gitlabHosts = list.filter((e) => !BUILT_IN.includes(e)).map((e) => e.host)
     // On this machine: Orca's workspace.list names a worktree's host 'local' and a project-group folder's null.
     const local = (await deps.workspaces().catch(() => [])).filter((w) => w.hostId === 'local' || w.hostId === null)
-    const remotes = await Promise.all(local.map((w) => deps.run('git', ['remote', 'get-url', 'origin'], { cwd: w.path, timeoutMs: 10_000 })))
+    const remotes = await inBatches(local, GIT_AT_ONCE, (w) => deps.run('git', ['remote', 'get-url', 'origin'], { cwd: w.path, timeoutMs: 10_000 }))
     return new Set(remotes.flatMap((r) => (r.code === 0 ? [repoFromRemote(r.stdout.trim(), gitlabHosts)?.host ?? ''] : [])))
   }
 
   function resolveCached(entry: Entry) {
     let p = resolved.get(entry.host)
     if (!p) {
-      p = resolve(entry)
-      resolved.set(entry.host, p)
-      p.catch(() => resolved.delete(entry.host))
+      const mine = (p = resolve(entry))
+      resolved.set(entry.host, mine)
+      const drop = () => resolved.get(entry.host) === mine && resolved.delete(entry.host)
+      mine.then((r) => r.source === 'none' && drop(), drop) // never keep "not signed in", nor a failure
     }
     return p
+  }
+
+  async function dropHost(host: string): Promise<void> {
+    const current = await deps.storage.get('hosts')
+    await deps.storage.set('hosts', (Array.isArray(current) ? current : []).filter((h: any) => h?.host !== host))
+    resolved.delete(host)
   }
 
   // The token is checked with me() before it is kept.
@@ -141,10 +164,10 @@ export function createAuth(deps: Deps) {
 
   return {
     async status(): Promise<HostStatus[]> {
-      const out: HostStatus[] = []
       const list = await entries()
       const used = await inUse(list)
-      for (const entry of list) {
+      // All hosts at once: one that does not answer (a company GitLab with the VPN off) must not hold up the rest.
+      return Promise.all(list.map(async (entry) => {
         const tokenStored = (await readToken(entry).catch(() => null)) !== null
         const row: HostStatus = { host: entry.host, kind: entry.kind, source: 'none', needed: used.has(entry.host) || !BUILT_IN.includes(entry), tokenStored }
         try {
@@ -160,9 +183,8 @@ export function createAuth(deps: Deps) {
             row.problem = `${entry.host} refused the sign-in (401): connect again.`
           }
         }
-        out.push(row)
-      }
-      return out
+        return row
+      }))
     },
 
     // A failed connect leaves one log line with the reason: the panel's message is gone once it is closed. Only a host
@@ -176,6 +198,12 @@ export function createAuth(deps: Deps) {
         let why = !entry ? 'not a host the user added' : error instanceof HostError ? error.message : 'the answer could not be read or the token could not be kept'
         for (const secret of [token, email]) if (typeof secret === 'string' && secret !== '') why = why.split(secret).join('•••')
         deps.log(`connect to ${entry?.host ?? 'a host'} failed: ${why}`)
+        // An added host that cannot sign in by any means (no token kept, glab not signed in to it) goes
+        // out again, so a mistyped address does not stay for ever.
+        if (entry && !BUILT_IN.includes(entry) && !(await readToken(entry).catch(() => null))) {
+          const source = (await resolveCached(entry).catch(() => ({ source: 'none' as const }))).source
+          if (source === 'none') await dropHost(entry.host)
+        }
         throw error
       }
     },
@@ -187,6 +215,7 @@ export function createAuth(deps: Deps) {
       memory.delete(key)
       await deps.secrets.delete(key).catch(() => {}) // none stored, or no keychain
       resolved.delete(entry.host)
+      if (!BUILT_IN.includes(entry)) await dropHost(entry.host) // Forget on an added host forgets the host too
       return { ok: true }
     },
 

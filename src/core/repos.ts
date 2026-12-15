@@ -37,8 +37,8 @@ export function parseRemote(remote: string): { host: string; port: string; path:
   return { host, port, path }
 }
 
-// `gitlabHosts`: self-hosted GitLab hosts the user added (`hostname` or `hostname:port`, as stored), or
-// that glab is signed in to. A remote matches one by hostname, since its SSH port is not the web port;
+// `gitlabHosts`: self-hosted GitLab hosts the user added in the panel (`hostname` or `hostname:port`, as
+// stored); a host glab is signed in to counts only once added. A remote matches one by hostname, since its SSH port is not the web port;
 // an https remote with that exact port is preferred. The Repo carries the host as stored.
 export function repoFromRemote(remote: string, gitlabHosts: string[] = []): Repo | null {
   const parsed = parseRemote(remote)

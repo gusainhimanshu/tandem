@@ -278,3 +278,83 @@ test('a stored Bitbucket token without its email is not used', async () => {
   const f = fakeDeps({ secrets: { [tokenKey('https://bitbucket.org')]: JSON.stringify({ token: TOKEN }) } })
   assert.equal((await row(f.deps, 'bitbucket.org')).source, 'none')
 })
+
+test('signing in to gh after Tandem started counts at the next check: "not signed in" is never kept', async () => {
+  const o: Options = { gh: 'out' }
+  const f = fakeDeps(o)
+  const auth = createAuth(f.deps)
+  const github = async () => (await auth.status()).find((r) => r.host === 'github.com')!
+  assert.equal((await github()).source, 'none')
+  o.gh = 'in' // `gh auth login` in a terminal, with the plugin running
+  assert.deepEqual([(await github()).source, (await github()).login], ['cli', 'cli-fixture'])
+  const repo = { kind: 'github' as const, host: 'github.com', path: 'fixture-owner/fixture-repo' }
+  assert.equal(await (await auth.adapter(repo)).me(), 'cli-fixture')
+  // A signed-in answer is kept: gh is not asked again for every call.
+  const asked = f.runs.filter((r) => r.cmd === 'gh' && r.args[0] === 'auth').length
+  await auth.adapter(repo)
+  assert.equal(f.runs.filter((r) => r.cmd === 'gh' && r.args[0] === 'auth').length, asked)
+})
+
+test('status asks every host at the same time, so one host that does not answer holds up no other', async () => {
+  const f = fakeDeps()
+  const auth = createAuth(f.deps)
+  await auth.addHost({ webUrl: 'https://git.fixture.test' })
+  // Each CLI check answers only once all three (gh, glab for gitlab.com and for the added host) have started.
+  let started = 0
+  let serial = false
+  let release!: () => void
+  const all = new Promise<void>((r) => (release = r))
+  const inner = f.deps.run
+  f.deps.run = async (cmd, args, options) => {
+    if (args[0] !== 'auth') return inner(cmd, args, options)
+    if (++started === 3) release()
+    const ok = await Promise.race([all.then(() => true), new Promise<boolean>((r) => setTimeout(() => r(false), 1000))])
+    if (!ok) serial = true
+    return { code: 1, stdout: '', stderr: '' }
+  }
+  const rows = await auth.status()
+  assert.equal(serial, false, 'the host checks ran one after another')
+  assert.equal(started, 3)
+  assert.deepEqual(rows.map((r) => r.host), ['github.com', 'gitlab.com', 'bitbucket.org', 'git.fixture.test']) // order kept
+})
+
+test('a failed connect takes an added host out again when nothing signs in to it; Forget token drops an added host', async () => {
+  const f = fakeDeps({ glab: 'out' })
+  const auth = createAuth(f.deps)
+  const added = async () => ((await f.deps.storage.get('hosts')) as { host: string }[]).map((h) => h.host)
+  await auth.addHost({ webUrl: 'https://gitlab.exmaple.test' })
+  await assert.rejects(auth.setToken({ host: 'gitlab.exmaple.test', kind: 'gitlab', token: WRONG }))
+  assert.deepEqual(await added(), [])
+  assert.equal((await auth.status()).some((r) => r.host === 'gitlab.exmaple.test'), false)
+
+  // glab signed in to it: a wrong token does not take away a host that works.
+  const g = fakeDeps({ glab: 'in' })
+  const auth2 = createAuth(g.deps)
+  await auth2.addHost({ webUrl: 'https://git.fixture.test' })
+  await assert.rejects(auth2.setToken({ host: 'git.fixture.test', kind: 'gitlab', token: WRONG }))
+  assert.deepEqual(((await g.deps.storage.get('hosts')) as { host: string }[]).map((h) => h.host), ['git.fixture.test'])
+  // Forget token on it drops the host as well; on a built-in host it drops only the token.
+  await auth2.clearToken({ host: 'git.fixture.test' })
+  assert.deepEqual(await g.deps.storage.get('hosts'), [])
+  await auth2.clearToken({ host: 'github.com' })
+  assert.ok((await auth2.status()).some((r) => r.host === 'github.com'))
+})
+
+test('status reads every workspace\'s remote, at most 8 git processes at a time', async () => {
+  const remotes = Object.fromEntries(Array.from({ length: 150 }, (_, i) => [`/w/${i}`, i === 149 ? 'git@github.com:fixture-owner/last.git' : 'not a remote']))
+  const f = fakeDeps({ remotes })
+  const inner = f.deps.run
+  let running = 0
+  let most = 0
+  f.deps.run = async (cmd, args, options) => {
+    if (cmd !== 'git') return inner(cmd, args, options)
+    most = Math.max(most, ++running)
+    await new Promise((r) => setTimeout(r, 1))
+    running--
+    return inner(cmd, args, options)
+  }
+  const rows = await createAuth(f.deps).status()
+  assert.equal(f.runs.filter((r) => r.cmd === 'git').length, 150)
+  assert.equal(most, 8)
+  assert.equal(rows.find((r) => r.host === 'github.com')!.needed, true) // the last workspace was read too
+})
