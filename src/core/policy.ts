@@ -64,8 +64,8 @@ export async function takeAgentPermission(deps: Store, { ref, pr }: { ref: PullR
   return fresh && allowance.headSha === pr.head.sha ? 'a one-off allowance from the user' : null
 }
 
-// A terminal Tandem launched for a review stays one for its whole life. This check is only as good as the
-// `reviewTerminals` list task 9 writes to storage: until task 9, nothing writes it and no terminal is refused here.
+// A terminal Tandem launched for a review stays one for its whole life. Read from the list src/core/guard.ts stores,
+// so it holds also while the guard's own copy is not loaded.
 export async function isReviewTerminal(deps: Store, terminalId: string): Promise<boolean> {
   const list = await deps.storage.get('reviewTerminals')
   return !!list && typeof list === 'object' && !Array.isArray(list) && Object.hasOwn(list, terminalId)

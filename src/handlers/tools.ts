@@ -4,16 +4,19 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import { createActions, refused } from '../core/actions.ts'
 import type { Deps, Json } from '../core/deps.ts'
+import * as guard from '../core/guard.ts'
 import type { AgentText } from '../core/marker.ts'
 import { isReviewTerminal } from '../core/policy.ts'
 import type { Anchor, PullRequestRef, Repo } from '../core/model.ts'
 import { repoFromRemote } from '../core/repos.ts'
+import { runKey } from '../core/review.ts'
 import type { HostAdapter } from '../hosts/adapter.ts'
 import { authFor } from '../hosts/auth.ts'
 import type { Server as HttpServer } from 'node:http'
 import { createListener, listen, PORT } from '../mcp/http.ts'
 import { createServer, type RunTool, type Server, type ToolResult } from '../mcp/server.ts'
 import { checkRef, createPulls } from './pulls.ts'
+import { reviewsOf } from './review.ts'
 
 declare module 'orca' {
   interface PluginRequests {
@@ -48,15 +51,28 @@ export function createTools(deps: Deps, adapterFor: (repo: Repo) => Promise<Host
 
   const runTool: RunTool = async (name, input, ticket) => {
     const i = fields(input)
+    // A review terminal is held here too, without the hook's deny: the four review tools, its own run, its own pull request.
+    const t = guard.terminalOf(ticket.terminalId)
+    const isReview = t !== undefined || (ticket.terminalId !== undefined && (await isReviewTerminal(deps, ticket.terminalId)))
+    if (isReview && !guard.REVIEW_TOOLS.includes(`mcp__tandem__${name}`)) throw refused(`a review terminal never uses ${name}`)
+    if (isReview && !(t && guard.isRunning(t.runId))) throw refused('this review has ended')
+    if (name === 'tandem_submit_review') return text(await reviewsOf(deps, adapterFor).submit(ticket.terminalId, i))
     const ref = refFromUrl(i.url, await gitlabHosts())
+    if (t && t.pr !== runKey(ref)) throw refused('this review is of another pull request')
     switch (name) {
       case 'tandem_get_pull_request': {
-        const { agentsMayApprove: _, allowanceUntil: __, ...read } = await pulls.get({ ref }) // what a person allowed is not an agent's to read
+        // What a person allowed is not an agent's to read; an earlier summary is among the comments already.
+        const { agentsMayApprove: _, allowanceUntil: __, summary: ___, review: ____, ...read } = await pulls.get({ ref })
         return text(DATA + JSON.stringify(read))
       }
       case 'tandem_get_diff':
         if (typeof i.path !== 'string' || i.path === '') throw refused('path is the file to read')
         return text(DATA + JSON.stringify(await pulls.file({ ref, path: i.path })))
+      case 'tandem_get_context':
+        return text(DATA + JSON.stringify(await (await adapterFor(ref)).context(ref)))
+      case 'tandem_review':
+        if (!ticket.terminalId) throw refused('asking for a review needs an agent in an Orca terminal')
+        return text(await reviewsOf(deps, adapterFor).request(ref, { by: 'request' }))
       case 'tandem_comment': {
         const unknown = Object.keys(i).filter((k) => !COMMENT_FIELDS.includes(k))
         if (unknown.length > 0) throw refused(`unknown field ${unknown.join(', ')}: a comment is text, code, lang and suggestion, never a Markdown body`)
@@ -72,7 +88,6 @@ export function createTools(deps: Deps, adapterFor: (repo: Repo) => Promise<Host
         const unknown = Object.keys(i).filter((k) => k !== 'url' && k !== 'headSha')
         if (unknown.length > 0) throw refused(`unknown field ${unknown.join(', ')}: an approval is url and headSha`)
         if (!ticket.terminalId) throw refused('approving needs an agent in an Orca terminal')
-        if (await isReviewTerminal(deps, ticket.terminalId)) throw refused('a review terminal never approves')
         if (typeof i.headSha !== 'string' || i.headSha === '') throw refused('headSha is the head commit you read, from tandem_get_pull_request')
         const login = await (await adapterFor(ref)).me()
         await actions.approve({ kind: 'agent', name: ticket.agent, login }, ref, i.headSha)
@@ -103,6 +118,13 @@ let state: { server?: Server; port: string } = { port: 'starting' }
 export function toolsOff(): { toolsOff?: 'port' | 'tripwire' } {
   if (state.server?.tripped) return { toolsOff: 'tripwire' }
   return state.port === 'listening' || state.port === 'starting' ? {} : { toolsOff: 'port' }
+}
+
+// Why a review agent could not use its tools now, or null. Stricter than toolsOff: until the listener holds the port,
+// a review agent would talk to whoever does (Threats, T4).
+export function endpointOff(): string | null {
+  if (state.server?.tripped) return "Tandem's agent tools are off. Resume them in the Tandem panel first."
+  return state.port === 'listening' ? null : "Tandem's agent tools are not up, so no review can start. See the Tandem panel."
 }
 
 // The tripped wire is kept in storage, so a crash or a restart (which any agent can ask Orca for) does not

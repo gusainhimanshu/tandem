@@ -4,11 +4,11 @@ import type { HostAdapter } from '../hosts/adapter.ts'
 import { HostError } from '../hosts/transport.ts'
 import { parsePatch } from './diff.ts'
 import { agentBody, personBody, readMarker, type AgentText } from './marker.ts'
-import type { Actor, Anchor, Comment, PullRequestRef, Repo } from './model.ts'
+import type { Actor, Anchor, ChangedFile, Comment, PullRequest, PullRequestRef, Repo } from './model.ts'
 import type { Deps } from './deps.ts'
 import { repoKey, takeAgentPermission } from './policy.ts'
 
-const MAX_BODY = 65_536 // GitHub's limit, on the body as sent (UTF-16 units, never fewer than GitHub's characters)
+export const MAX_BODY = 65_536 // GitHub's limit, on the body as sent (UTF-16 units, never fewer than GitHub's characters)
 
 export const refused = (why: string) => new HostError(`refused: ${why}`)
 
@@ -80,7 +80,7 @@ export type Actions = ReturnType<typeof createActions>
 
 // A person's typed body, or an agent's plain text made safe (marker.ts). Measured on what is sent: making
 // text safe makes it longer, and nothing is ever cut.
-function textOf(actor: Actor, body: string | AgentText): string {
+export function textOf(actor: Actor, body: string | AgentText): string {
   const typed = typeof body === 'string' ? body.length : Object.values(body ?? {}).join('').length
   const text = typed > MAX_BODY ? null : actor.kind === 'agent' ? made(() => agentBody(body as AgentText, actor.name)) : personBody(body as string)
   const length = text?.length ?? typed
@@ -110,7 +110,11 @@ function shapeOk(a: Anchor): boolean {
 async function onDiff(adapter: HostAdapter, ref: PullRequestRef, anchor: Anchor): Promise<Anchor> {
   const pr = await adapter.pullRequest(ref)
   if (pr.head.sha !== anchor.headSha) throw refused('the pull request changed since it was read. Read it again.')
-  const { files } = await adapter.files(ref)
+  return anchorOn(pr, (await adapter.files(ref)).files, anchor)
+}
+
+// The anchor for a line of the diff, built from the diff itself, or a refusal.
+export function anchorOn(pr: PullRequest, files: ChangedFile[], anchor: Pick<Anchor, 'path' | 'side' | 'newLine' | 'oldLine'>): Anchor {
   const file = files.find((f) => f.path === anchor.path)
   const want = anchor.side === 'new' ? anchor.newLine : anchor.oldLine
   const row = file && want !== undefined

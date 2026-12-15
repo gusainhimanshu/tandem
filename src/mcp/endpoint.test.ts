@@ -172,7 +172,7 @@ test('initialize, ping and tools/list need no ticket; other methods and notifica
   assert.equal(init.result.protocolVersion, '2025-06-18')
   assert.deepEqual(((await server.handle({ jsonrpc: '2.0', id: 1, method: 'ping' })) as any).result, {})
   const names = ((await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/list' })) as any).result.tools.map((t: any) => t.name)
-  assert.deepEqual(names, ['tandem_get_pull_request', 'tandem_get_diff', 'tandem_comment', 'tandem_approve'])
+  assert.deepEqual(names, ['tandem_get_pull_request', 'tandem_get_diff', 'tandem_comment', 'tandem_approve', 'tandem_get_context', 'tandem_review', 'tandem_submit_review'])
   assert.equal(((await server.handle({ jsonrpc: '2.0', id: 1, method: 'server/discover' })) as any).error.code, -32601)
   assert.equal(await server.handle({ jsonrpc: '2.0', method: 'notifications/initialized' }), null)
   assert.equal(trips(), 0)

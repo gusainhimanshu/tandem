@@ -11,6 +11,7 @@ import { repoFromRemote } from '../core/repos.ts'
 import type { HostAdapter } from '../hosts/adapter.ts'
 import { authFor } from '../hosts/auth.ts'
 import { HostError } from '../hosts/transport.ts'
+import { reviewsOf } from './review.ts'
 import { toolsOff } from './tools.ts'
 
 declare module 'orca' {
@@ -130,7 +131,8 @@ export function createPulls(
           if (!ref) return null
           const pr = await adapter.pullRequest(ref)
           // shortcut: the model carries no updated time, so a row shows when it was listed; upgrade if the panel sorts by it.
-          return { ref: pr.ref, title: pr.title, updatedAt: deps.now() }
+          const review = await reviewsOf(deps, adapterFor).state(pr.ref, pr.head.sha)
+          return { ref: pr.ref, title: pr.title, updatedAt: deps.now(), ...(review ? { review } : {}) }
         } catch (error) {
           // A HostError names the call and status only; anything else is not repeated. Counted as not checked.
           deps.log(`prs.list: ${repo.host}/${repo.path} not checked: ${error instanceof HostError ? error.message : 'error'}`)
@@ -178,6 +180,8 @@ export function createPulls(
         switchOn(deps, ref)
       ])
       const until = await allowanceUntil(deps, ref, pr.head.sha)
+      const reviews = reviewsOf(deps, adapterFor)
+      const [summary, review] = await Promise.all([reviews.summary(ref, threads, me), reviews.state(ref, pr.head.sha)])
       for (const thread of threads) {
         thread.comments = thread.comments.map(({ agent: _, ...c }) => {
           const { agent } = readMarker(c.body) // only Tandem's exact last-line marker; no marker = not known to be an agent
@@ -191,6 +195,8 @@ export function createPulls(
         threads,
         moreComments: more,
         me,
+        ...(summary === undefined ? {} : { summary }),
+        ...(review ? { review } : {}),
         agentsMayApprove,
         ...(until === undefined ? {} : { allowanceUntil: until })
       }

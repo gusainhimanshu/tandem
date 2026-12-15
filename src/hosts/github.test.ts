@@ -165,3 +165,61 @@ test("pullRequest: each reviewer's latest verdict, however many reviews come aft
   assert.equal(sent.filter((r) => r.path.includes('/reviews')).length, 0, 'no review pages are read for verdicts')
   assert.deepEqual((sent.find((r) => r.path === '/graphql')!.body as any).variables, { owner: 'fixture-owner', name: 'fixture-repo', number: 7 })
 })
+
+test('editComment edits one comment of the pull request by its id, and refuses anything else as an id', async () => {
+  const { transport, sent } = fake(() => ({ id: 5 }))
+  const adapter = github(transport)
+  await adapter.editComment(ref, '5', 'New text')
+  assert.deepEqual(sent, [{ method: 'PATCH', path: '/repos/fixture-owner/fixture-repo/issues/comments/5', body: { body: 'New text' } }])
+  for (const id of ['', 'x', '5/../6', '-1']) await assert.rejects(adapter.editComment(ref, id, 'x'), /not a comment id/)
+  await assert.rejects(adapter.editComment(ref, '5', ' '), /empty comment/)
+  assert.equal(sent.length, 1)
+})
+
+const b64 = (text: string) => ({ type: 'file', encoding: 'base64', content: Buffer.from(text).toString('base64') })
+const CTX = '/repos/fixture-owner/fixture-repo'
+
+test('context: README and docs come from the target branch, the caps hold, and issues of other repositories are left out', async () => {
+  const issue = (title: string, databaseId: number | null) => ({ title, body: 'b'.repeat(10_000), url: 'u', repository: { databaseId } })
+  const { transport, sent } = fake((r) => {
+    if (r.path === `${CTX}/pulls/7`) return pull({ sha: H, ref: 'evil', repo: { id: 5 } }, { sha: B, ref: 'release/1', repo: { id: 5 } })
+    if (r.path === `${CTX}/readme?ref=release%2F1`) return b64('é'.repeat(8000))
+    if (r.path === `${CTX}/contents/docs?ref=release%2F1`) return [{ type: 'dir', name: 'x.md' }, { type: 'file', name: 'a.png' }, ...[1, 2, 3, 4, 5, 6].map((n) => ({ type: 'file', name: `${n} é.md` }))]
+    if (r.path.startsWith(`${CTX}/contents/docs/`)) return b64('d'.repeat(3000))
+    if (r.path.startsWith(`${CTX}/pulls?state=closed`)) return [{ number: 1, title: 'One', merged_at: 'x' }, { number: 2, title: 'Closed', merged_at: null }]
+    if (r.path === '/graphql') return { data: { repository: { databaseId: 5, pullRequest: { closingIssuesReferences: { nodes: [issue('ours', 5), issue('other', 6), issue('unknown', null)] } } } } }
+    return undefined
+  })
+  const c = await github(transport).context(ref)
+  assert.equal(c.readme, 'é'.repeat(4096))
+  assert.deepEqual(c.docs.map((d) => [d.path, d.text.length]), [['docs/1 é.md', 3000], ['docs/2 é.md', 3000], ['docs/3 é.md', 2192]])
+  assert.deepEqual(c.merged, [{ number: 1, title: 'One' }])
+  assert.deepEqual(c.issues.map((i) => [i.title, i.body.length]), [['ours', 4096]])
+  for (const r of sent) if (/readme|contents/.test(r.path)) assert.ok(r.path.endsWith('?ref=release%2F1'), r.path)
+})
+
+test('context: a repository with no README and no docs gives none; any other error is not hidden', async () => {
+  const answers = (status: number): Transport => async (r) => {
+    if (/readme|contents/.test(r.path)) return { status, headers: {}, body: '{}' }
+    const body = r.path === '/graphql' ? { data: { repository: { databaseId: 5, pullRequest: null } } } : r.path.includes('?state=closed') ? [] : pull({ sha: H }, { sha: B, ref: 'main' })
+    return { status: 200, headers: {}, body: JSON.stringify(body) }
+  }
+  assert.deepEqual(await github(answers(404)).context(ref), { readme: '', docs: [], merged: [], issues: [] })
+  await assert.rejects(github(answers(500)).context(ref), /answered 500/)
+})
+
+test("rate limits: retry-after, else the primary limit's reset, else 60 s; a plain 403 is no rate limit", async () => {
+  const date = 'Tue, 15 Dec 2026 00:00:00 GMT'
+  const reset = String(Date.parse(date) / 1000 + 90)
+  const cases: [number, Record<string, string>, string, number | undefined][] = [
+    [403, { 'retry-after': '7', 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': reset }, '{}', 7],
+    [403, { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': reset, date }, '{"message":"API rate limit exceeded"}', 90],
+    [429, { 'x-ratelimit-remaining': '4000', 'x-ratelimit-reset': reset, date }, '{}', 60],
+    [403, { 'x-ratelimit-remaining': '4000', 'x-ratelimit-reset': reset, date }, '{"message":"You have exceeded a secondary rate limit"}', 60],
+    [403, { 'x-ratelimit-remaining': '4000', 'x-ratelimit-reset': reset, date }, '{"message":"Resource not accessible"}', undefined],
+    [500, {}, '{"message":"rate limit"}', undefined]
+  ]
+  for (const [status, headers, body, wait] of cases) {
+    await assert.rejects(github(async () => ({ status, headers, body })).me(), (e: any) => (assert.equal(e.retryAfter, wait, body), true))
+  }
+})
