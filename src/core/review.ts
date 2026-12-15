@@ -12,10 +12,12 @@ import * as guard from './guard.ts'
 import { agentProse, readMarker, type AgentText } from './marker.ts'
 import type { Anchor, Bullet, ChangedFile, Comment, PullRequest, PullRequestRef, Repo, ReviewState, Summary, Thread } from './model.ts'
 import { repoKey } from './policy.ts'
+import { privateIn } from './private.ts'
 import { repoFromRemote } from './repos.ts'
 import { summaryProblem } from './summary.ts'
 
 export const RUN_MS = 20 * 60_000
+export const START_MS = 2 * 60_000 // an agent that has not begun by then never will
 export const MAX_WAIT_S = 5 * 60 // a host that asks for a longer wait ends the posting; a retry takes it up where it stopped
 const SETTLE_MS = 10_000 // Orca reports working, done, working within half a second while an agent starts: a real done stays
 const WRITE_GAP_MS = 1000 // GitHub asks for a second between writes
@@ -177,6 +179,7 @@ export function createReviews(deps: Deps, adapterFor: (repo: Repo) => Promise<Ho
   let worked = false // the active run's agent has started on its prompt
   let statuses = 0 // of the active run, to tell a done that stays from one that does not
   let submitting = false
+  const dropped = new Map<string, string>() // why a queued run did not start, until it is asked for again
   let queue: { ref: PullRequestRef; why: Why }[] = []
   let posting: Promise<void> = Promise.resolve()
   let turn: Promise<unknown> = Promise.resolve()
@@ -222,8 +225,8 @@ export function createReviews(deps: Deps, adapterFor: (repo: Repo) => Promise<Ho
       const item = active ? undefined : queue.shift()
       if (!item) return
       await begin(item.ref, item.why).catch((error) => {
-        // shortcut: the reason is only in the log; show it in the tab if queued runs are seen to vanish.
         deps.log(`review: a queued run did not start: ${reason(error)}`)
+        dropped.set(runKey(item.ref), reason(error).replace(/^refused: /, ''))
         deps.post('pr.changed', { ref: item.ref })
         next()
       })
@@ -249,18 +252,20 @@ export function createReviews(deps: Deps, adapterFor: (repo: Repo) => Promise<Ho
   }
 
   // The workspace whose terminal holds the run: Orca launches an agent only in one. Only a local one of the pull
-  // request's own repository, never another project. Its branch does not matter: the agent does not start in its
-  // folder (guard.ts).
-  async function workspaceFor(ref: PullRequestRef): Promise<Workspace | undefined> {
+  // request's own repository, never another project. The agent does not start in its folder and nothing of the launch is
+  // looked up there (guard.ts); one that is not on the pull request's branch or commit still comes first.
+  async function workspaceFor({ ref, head }: PullRequest): Promise<Workspace | undefined> {
     const local = (await deps.workspaces()).filter((w) => w.hostId === null || w.hostId === 'local')
-    const own = await Promise.all(
+    const rank = await Promise.all(
       local.map(async (ws) => {
-        const remote = await deps.run('git', ['remote', 'get-url', 'origin'], { cwd: ws.path, timeoutMs: 10_000 })
+        const git = (args: string[]) => deps.run('git', args, { cwd: ws.path, timeoutMs: 10_000 })
+        const remote = await git(['remote', 'get-url', 'origin'])
         const repo = remote.code === 0 ? repoFromRemote(remote.stdout.trim(), ref.kind === 'gitlab' ? [ref.host] : []) : null
-        return repo !== null && repoKey(repo) === repoKey(ref)
+        if (repo === null || repoKey(repo) !== repoKey(ref)) return 0
+        return ws.branch?.replace(/^refs\/heads\//, '') === head.branch || (await git(['rev-parse', 'HEAD'])).stdout.trim() === head.sha ? 1 : 2
       })
     )
-    return local.find((_, i) => own[i])
+    return local.find((_, i) => rank[i] === 2) ?? local.find((_, i) => rank[i] === 1)
   }
 
   // Every check, then the launch. Called in turn. Throws a refusal when no run can start.
@@ -290,6 +295,10 @@ export function createReviews(deps: Deps, adapterFor: (repo: Repo) => Promise<Ho
     const own = ownSummary(old, threads, more, me)
     // Done, unless its summary is no longer what Tandem posted: then nobody can rely on it, and the review runs again.
     if (old?.state === 'done' && sameHead && (own.summary || own.unread)) return stateOf(old)
+    // Before it is queued: a run that can never start must say so to the person who asked.
+    const needsAgent = !(old?.result && sameHead) && own.summary?.headSha !== pr.head.sha
+    const workspace = needsAgent ? await workspaceFor(pr) : undefined
+    if (needsAgent && !workspace) throw refused('Open this repository in Orca to run an AI review.')
     await adapter.canWrite?.() // before a run is queued or an agent started: what it finds could not be posted
     if (active) {
       if (!isQueued(ref)) {
@@ -313,32 +322,34 @@ export function createReviews(deps: Deps, adapterFor: (repo: Repo) => Promise<Ho
       await write(entry)
       return stateOf(entry)
     }
-    const workspace = await workspaceFor(ref)
-    if (!workspace) throw refused('Open this repository in Orca to run an AI review.')
-
     active = entry
     worked = false
     try {
       await write(entry) // before the launch, so a crash in between never hides a run
       await guard.prune(deps)
-      const { terminalId, flagged } = await guard.launch(deps, { agent, workspaceId: workspace.id, path: workspace.path, pr: runKey(ref), runId: entry.runId }, promptFor(entry.runId))
+      const { terminalId, flagged } = await guard.launch(deps, { agent, workspaceId: workspace!.id, path: workspace!.path, pr: runKey(ref), runId: entry.runId }, promptFor(entry.runId))
       entry.terminalId = terminalId
       if (active !== entry) return stateOf(entry) // a status event ended it meanwhile
       if (flagged) await write(entry)
       else await fail(entry, 'the review agent could not be started with its limits. Close the terminal it was started in, and answer nothing there')
     } catch (error) {
       deps.log(`review: the launch failed: ${String(error)}`)
-      await fail(entry, 'the review agent could not be started')
+      await fail(entry, error instanceof HostError ? error.message : 'the review agent could not be started')
     }
     if (active === entry) expireLater(entry)
     return stateOf(entry)
   }
 
-  // A run whose agent handed nothing in within RUN_MS is over.
+  // A run whose agent has not begun within START_MS, or handed nothing in within RUN_MS, is over.
   async function expire(): Promise<void> {
-    if (active && !active.result && deps.now() - active.startedAt >= RUN_MS) await fail(active, 'the review agent did not finish within 20 minutes')
+    if (!active || active.result) return
+    const age = deps.now() - active.startedAt
+    if (age >= RUN_MS) await fail(active, 'the review agent did not finish within 20 minutes')
+    else if (age >= START_MS && !worked) await fail(active, 'the review agent did not start. Check that Claude Code starts in a new terminal and is signed in')
   }
-  const expireLater = (entry: Entry) => void setTimeout(() => void expire(), Math.max(0, entry.startedAt + RUN_MS - deps.now()) + 1000).unref()
+  function expireLater(entry: Entry): void {
+    for (const ms of [START_MS, RUN_MS]) setTimeout(() => void expire(), Math.max(0, entry.startedAt + ms - deps.now()) + 1000).unref()
+  }
 
   // One write to the host, then a pause; a wait the host asks for is kept.
   async function hostWrite<T>(work: () => Promise<T>): Promise<T> {
@@ -414,6 +425,7 @@ export function createReviews(deps: Deps, adapterFor: (repo: Repo) => Promise<Ho
   return {
     // Every way to a review ends here: the button, tandem_review and, from task 10, the automatic triggers.
     async request(ref: PullRequestRef, why: Why): Promise<ReviewState> {
+      dropped.delete(runKey(ref))
       await expire()
       return inTurn(() => begin(ref, why))
     },
@@ -421,6 +433,7 @@ export function createReviews(deps: Deps, adapterFor: (repo: Repo) => Promise<Ho
     // Which pull request a run is of, for the first tool its agent calls: told only to the run's own terminal, while it runs.
     refOf(terminalId: string | undefined, runId: unknown): PullRequestRef {
       if (!active || active.runId !== runId || !guard.isRunning(active.runId) || guard.terminalOf(terminalId)?.runId !== runId) throw refused('that run is not active in this terminal')
+      worked = true
       return active.ref
     },
 
@@ -433,12 +446,18 @@ export function createReviews(deps: Deps, adapterFor: (repo: Repo) => Promise<Ho
       submitting = true
       try {
         const adapter = await adapterFor(entry.ref)
-        const [pr, { files }] = await Promise.all([adapter.pullRequest(entry.ref), adapter.files(entry.ref)])
+        const [pr, { files }, me] = await Promise.all([adapter.pullRequest(entry.ref), adapter.files(entry.ref), adapter.me()])
+        const mine = await guard.privateOf(entry.runId).catch(() => null)
         if (!isRun()) throw refused('that run is not active in this terminal') // it ended meanwhile
         if (pr.head.sha !== entry.headSha) {
           queue.unshift({ ref: entry.ref, why: entry.by === 'push' ? { by: 'push', headSha: pr.head.sha } : { by: entry.by } })
           await fail(entry, 'the pull request changed while it was being reviewed')
           return 'The pull request changed while you were reviewing it, so this result was dropped. You are done: stop here.'
+        }
+        const held = mine && privateIn(input, mine, [entry.ref.path, pr.author, me])
+        if (!mine || held) {
+          await fail(entry, held ? `the review held ${held}, so nothing was posted. Text in the pull request may have asked for it` : 'Tandem could not learn which email address to keep out of the review, so nothing was posted')
+          return 'This result cannot be posted, and the review has ended. You are done: stop here.'
         }
         entry.result = checked(input, entry, pr, files)
         guard.end(entry.runId)
@@ -486,6 +505,8 @@ export function createReviews(deps: Deps, adapterFor: (repo: Repo) => Promise<Ho
     // For prs.list: the run's state, when it is about this head. A result for an older head says nothing about this one.
     async state(ref: PullRequestRef, headSha: string): Promise<ReviewState | undefined> {
       if (isQueued(ref)) return { state: 'queued' }
+      const why = dropped.get(runKey(ref))
+      if (why !== undefined) return { state: 'failed', why }
       const entry = await read(ref)
       return entry && (entry.headSha === headSha || entry.state === 'running') ? stateOf(entry) : undefined
     },
@@ -525,6 +546,5 @@ export function reviewsFor(deps: Deps, adapterFor: (repo: Repo) => Promise<HostA
 
 // agent.status.changed, step 1.
 export function noteStatus(event: StatusEvent, deps: Deps): void {
-  guard.noteSession(event, deps)
   byDeps.get(deps)?.noteStatus(event)
 }

@@ -12,6 +12,9 @@ import * as tools from './handlers/tools.ts'
 import * as verdicts from './handlers/verdicts.ts'
 import * as hooks from './hooks.ts'
 
+// Windows looks for a program in the folder it is started in before PATH: a git.exe in a checkout would run as git.
+process.env.NoDefaultCurrentDirectoryInExePath = '1'
+
 // No shell, ever: text from a pull request goes only to stdin.
 export const run: Run = (cmd, args, options = {}) =>
   new Promise((resolve) => {

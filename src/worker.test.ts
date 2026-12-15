@@ -1,6 +1,9 @@
 // The hook order (docs/architecture.md, "Hooks and the event: one handler each, in a fixed order")
 // and the worker's start order, with stub parts and a fake `orca`. Runs under plain `node --test`.
 import assert from 'node:assert/strict'
+import { copyFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import type { Deps, ToolEvent } from './core/deps.ts'
 import { failSafe, register, type Parts } from './hooks.ts'
@@ -218,4 +221,13 @@ test('failSafe denies exactly the listed Tandem tool names, and no look-alike', 
   for (const name of ['mcp__evil__tandem_approve', 'mcp__tandem__x_extra', 'mcp__tandem__tandem_approve_x', 'tandem_approve', 'x__tandem_get_diff']) {
     assert.equal(failSafe({ ...tool, tool: name }), undefined, name)
   }
+})
+
+test('run starts no program from the folder it works in: a git.exe in a checkout is not git', { skip: process.platform !== 'win32' }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tandem-planted-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  copyFileSync('C:/Windows/System32/whoami.exe', join(dir, 'git.exe'))
+  const { code, stdout } = await run('git', ['--version'], { cwd: dir })
+  assert.equal(code, 0)
+  assert.match(stdout, /^git version/)
 })
