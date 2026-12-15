@@ -3,8 +3,10 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createActions } from '../core/actions.ts'
 import { NOT_SHOWN, parsePatch } from '../core/diff.ts'
+import type { Deps } from '../core/deps.ts'
 import { agentBody, personBody, type AgentText } from '../core/marker.ts'
 import type { Anchor } from '../core/model.ts'
+import { createPulls } from '../handlers/pulls.ts'
 import { bitbucket, COMMENT_PAGES, DIFF_MS, FILE_PAGES } from './bitbucket.ts'
 import { httpsTransport, HostError, type Request, type Transport } from './transport.ts'
 
@@ -116,6 +118,28 @@ test('a 555, or no answer, on diffstat blocks no verdict and no comment on the w
   assert.equal(calls().filter((c) => c.startsWith('POST')).length, 4)
   await assert.rejects(adapter.files(ref), /could not list the changed files/)
   await assert.rejects(bitbucket(fake((c) => (c.endsWith('/diffstat') ? fail(500) : undefined)).transport).pullRequest(ref), /answered 500/)
+})
+
+test('pr.get: a file list Bitbucket cannot give (555, 404 for a deleted fork, no answer in time) opens the pull request with the reason, in time', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const deps = { now: () => 0, log() {}, storage: { get: async () => null, set: async () => {}, delete: async () => {}, keys: async () => [] } } as unknown as Deps
+  for (const [answer, why] of [[{ status: 555, body: '' }, /could not list the changed files/], [fail(404), /diffstat answered 404/], ['slow', /could not list the changed files/]] as const) {
+    const { transport } = fake((call) => (call.endsWith('/diffstat') ? answer : call.endsWith('/diff') ? '' : undefined))
+    const adapter = bitbucket((r) => (answer === 'slow' && r.path.includes('/diffstat') ? new Promise(() => {}) : transport(r)))
+    let got: Awaited<ReturnType<ReturnType<typeof createPulls>['get']>> | undefined
+    const read = createPulls(deps, async () => adapter).get({ ref }).then((r) => (got = r))
+    let waited = 0
+    for (; !got && waited < 30_000; waited += 1000) {
+      await new Promise((resolve) => setImmediate(resolve))
+      t.mock.timers.tick(1000)
+    }
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.ok(got, `answered within 30 s (${String(why)})`)
+    await read
+    assert.deepEqual([got.files, got.complete, got.pr.head.sha], [[], false, H])
+    assert.match(got.filesProblem ?? '', why)
+  }
+  assert.ok(3 * DIFF_MS < 30_000)
 })
 
 test(`a diff that takes longer than ${DIFF_MS / 1000} s is "not shown" too`, async (t) => {

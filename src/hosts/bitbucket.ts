@@ -11,7 +11,8 @@ const API = 'https://api.bitbucket.org/2.0'
 export const FILE_PAGES = 20 // of 100 files
 export const COMMENT_PAGES = 8 // of 100 comments
 // Bitbucket answers 555 only after its own long wait; a diff that takes longer than this counts as one.
-export const DIFF_MS = 15_000
+// pr.get reads the pull request, its files, and the pull request again, each up to this long, and must answer in 30 s.
+export const DIFF_MS = 8_000
 // A comment nobody edited has updated_on a few milliseconds after created_on (16 in Bitbucket's own example).
 const UNEDITED_MS = 100
 
