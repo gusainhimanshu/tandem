@@ -669,6 +669,7 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
     const branch = pr.base.branch ?? ''
     const into = h('span', { class: 'into', title: branch }, `into ${branchText(branch)}`)
     // The way: none to choose with one; with several, "Merge as" starts on the last way used here, else the host's pick.
+    let wayRow: HTMLElement | null = null
     if (mine.ways.length === 1) append(into, [`, as ${mine.ways[0]!.words}`])
     else if (mine.ways.length > 1) {
       if (!mine.ways.some((w) => w.id === tab.way)) tab.way = mine.chosen && mine.ways.some((w) => w.id === mine.chosen) ? mine.chosen : undefined
@@ -677,10 +678,10 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
         tab.way ? null : h('option', { value: '' }, ''), ...mine.ways.map((w) => h('option', { value: w.id }, w.words)))
       ;(list as HTMLSelectElement).value = tab.way ?? ''
       wayList = list
-      append(into, [' ', h('label', { for: id }, 'Merge as'), ' ', list])
+      wayRow = h('span', { class: 'way' }, h('label', { for: id }, 'Merge as'), list)
     }
     const checks = checksSentence(mine.checks)
-    const where = h('span', { class: 'mergeto' }, into, h('span', { class: checks.warn ? 'mergechecks warn' : 'mergechecks muted' }, checks.text))
+    const where = h('span', { class: 'mergeto' }, into, wayRow, h('span', { class: checks.warn ? 'mergechecks warn' : 'mergechecks muted' }, checks.text))
     // One press, with the head on the button. A held key and the second click of a double-click are not presses.
     mergeBtn = h('button', {
       class: 'btn btn-primary', type: 'button', 'data-k': 'merge', onkeydown: onePress,
@@ -701,7 +702,8 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
           }
           tab.merge = { head, outcome: 'merged', actual: out.head }
           closeForm()
-          acts.replaceChildren() // merged: nothing more to offer
+          acts.replaceChildren() // merged: nothing more to offer, and no checks left to tick
+          left.replaceChildren()
           say(mergedSentence(head, out.head, branch))
         }, true)
       },

@@ -2429,6 +2429,7 @@ test('Merge: one press sends merge.post with the head on screen and the way show
   assert.equal(merges(t)[0]!.options?.timeoutMs, COMMENT_WAIT_MS)
   assert.equal(saidIn(t), `Merged ${short(H)} into main.`)
   assert.equal(byTag(bar(t), 'button').filter((b) => /^Merge|agent for changes/.test(b.textContent)).length, 0, 'merged: nothing more is offered')
+  assert.ok(!texts(bar(t)).some((x) => /checks? left/.test(x)), 'nor a check left to tick')
 })
 
 test('Merge as: several ways draw the list on the way chosen before; none chosen, Merge is off with its sentence until one is', async () => {
