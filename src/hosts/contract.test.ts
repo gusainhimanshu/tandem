@@ -64,7 +64,10 @@ for (const kind of ['github', 'gitlab', 'bitbucket'] as HostKind[]) {
     })
 
     await t.test('awaitingMyReview', async () => {
-      assert.deepEqual(await adapter.awaitingMyReview([c.repo]), expected.awaitingNumbers.map((number: number) => ({ ...c.repo, number })))
+      assert.deepEqual(await adapter.awaitingMyReview([c.repo]), {
+        rows: expected.awaiting.map(({ number, ...row }: { number: number }) => ({ ref: { ...c.repo, number }, ...row })),
+        complete: true
+      })
     })
 
     await t.test('pullRequest', async () => {

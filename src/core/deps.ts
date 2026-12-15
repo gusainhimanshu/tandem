@@ -32,7 +32,7 @@ export type Deps = {
   launchAgent(params: { workspaceId: string; agent: string; prompt: string }): Promise<{ terminalId: string }>
   openEditor(params: { workspaceId: string; path: string }): Promise<void>
   // One status bar item for every part: the most severe part's status shows (src/worker.ts).
-  setStatus(params: { part: 'guard' | 'tools' | 'triggers'; text?: string; tone?: 'neutral' | 'accent' | 'success' | 'warning' | 'danger'; tooltip?: string }): Promise<void>
+  setStatus(params: { part: 'guard' | 'tools'; text?: string; tone?: 'neutral' | 'accent' | 'success' | 'warning' | 'danger'; tooltip?: string }): Promise<void>
   post(event: string, payload: Json): void // to every open panel and tab
 }
 

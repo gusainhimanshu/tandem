@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { Anchor } from '../core/model.ts'
-import { github, THREAD_PAGES } from './github.ts'
+import { github, SEARCH_PAGES, THREAD_PAGES } from './github.ts'
 import type { Request, Transport } from './transport.ts'
 
 const H = '1111111111111111111111111111111111111111'
@@ -255,11 +255,12 @@ test('threads: a comment with a summary marker says when anyone but its author e
 })
 
 test('awaitingMyReview: one search over every repository; an item that names no pull request of a GitHub repository is left out', async () => {
-  const on = (repository_url: unknown, number: unknown) => ({ repository_url, number })
+  const on = (repository_url: unknown, number: unknown) => ({ repository_url, number, title: 'T', updated_at: '2026-01-01T00:00:00Z' })
   const { transport, sent } = fake(() => ({
     items: [
       on('https://api.github.com/repos/a/b', 1),
       on('https://api.github.com/repos/c/d.e', 2),
+      { ...on('https://api.github.com/repos/a/b', 8), state: 'closed' },
       on('https://evil.example/repos/a/b', 3),
       on('https://api.github.com/repos/a/../b', 4),
       on('https://api.github.com/repos/a/..', 5),
@@ -268,9 +269,37 @@ test('awaitingMyReview: one search over every repository; an item that names no 
       null
     ]
   }))
-  const gh = { kind: 'github', host: 'github.com' }
-  assert.deepEqual(await github(transport).awaitingMyReview([]), [{ ...gh, path: 'a/b', number: 1 }, { ...gh, path: 'c/d.e', number: 2 }])
+  const row = (path: string, number: number) => ({ ref: { kind: 'github', host: 'github.com', path, number }, title: 'T', updatedAt: Date.UTC(2026, 0, 1) })
+  assert.deepEqual(await github(transport).awaitingMyReview([]), { rows: [row('a/b', 1), row('c/d.e', 2)], complete: true })
   assert.equal(sent.length, 1)
-  assert.equal(new URL(sent[0]!.path, 'https://x').searchParams.get('q'), 'is:pr is:open review-requested:@me')
+  assert.equal(new URL(sent[0]!.path, 'https://x').searchParams.get('q'), 'is:pr is:open review-requested:@me -author:@me archived:false')
   await assert.rejects(github(fake(() => ({ message: 'no list' })).transport).awaitingMyReview([]), /list/)
+})
+
+test('awaitingMyReview: further pages are read up to a cap; a list that is cut short says so', async () => {
+  // `total` pull requests wait, 100 to a page; `over` changes one page's answer.
+  const search = (total: number, over: (page: number) => unknown = () => ({})) =>
+    fake((r) => {
+      const page = Number(new URL(r.path, 'https://x').searchParams.get('page'))
+      const change = over(page)
+      if (change === undefined) return undefined
+      const items = Array.from({ length: Math.max(0, Math.min(100, total - (page - 1) * 100)) }, (_, i) => ({ repository_url: 'https://api.github.com/repos/a/b', number: (page - 1) * 100 + i + 1 }))
+      return { total_count: total, incomplete_results: false, items, ...(change as object) }
+    })
+  const ask = async (f: ReturnType<typeof fake>) => {
+    const { rows, complete } = await github(f.transport).awaitingMyReview([])
+    return [new Set(rows.map((r) => r.ref.number)).size, rows.length, complete, f.sent.length]
+  }
+  assert.deepEqual(await ask(search(100)), [100, 100, true, 1])
+  assert.deepEqual(await ask(search(101)), [101, 101, true, 2])
+  const all = SEARCH_PAGES * 100
+  assert.deepEqual(await ask(search(all)), [all, all, true, SEARCH_PAGES])
+  assert.deepEqual(await ask(search(all + 1)), [all, all, false, SEARCH_PAGES])
+  assert.deepEqual(await ask(search(5, () => ({ incomplete_results: true }))), [5, 5, false, 1])
+  assert.deepEqual(await ask(search(0, () => ({ incomplete_results: true }))), [0, 0, false, 1])
+  assert.deepEqual(await ask(search(101, (page) => (page === 2 ? undefined : {}))), [100, 100, false, 2], 'a later page that fails keeps the first')
+  assert.deepEqual(await ask(search(101, (page) => (page === 2 ? { items: [] } : {}))), [100, 100, false, 2])
+  const twice = { items: [{ repository_url: 'https://api.github.com/repos/a/b', number: 1 }] }
+  assert.deepEqual(await ask(search(2, () => twice)), [1, 1, false, SEARCH_PAGES], 'one on two pages is one row')
+  await assert.rejects(github(search(1, () => undefined).transport).awaitingMyReview([]), /404/)
 })

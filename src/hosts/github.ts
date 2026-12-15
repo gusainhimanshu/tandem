@@ -1,7 +1,7 @@
 // The GitHub adapter (tasks 2, 7, 9, 10). Built here: me, pullRequestForBranch, pullRequest, files,
 // threads, comment, editComment, context, approve, requestChanges, awaitingMyReview. Calls are the ones docs/domain.md names.
 import type { Json } from '../core/deps.ts'
-import type { Anchor, ChangedFile, Comment, PullRequest, PullRequestRef, Repo, Thread, Verdict } from '../core/model.ts'
+import type { Anchor, ChangedFile, Comment, PullRequest, PullRequestRef, Repo, Row, Thread, Verdict } from '../core/model.ts'
 import type { HostAdapter, MakeAdapter } from './adapter.ts'
 import { HostError, type Request, type Response, type Transport } from './transport.ts'
 
@@ -13,6 +13,8 @@ const MAX_FILES = 3000 // GET …/files stops here
 // octocat/Hello-World#1 comments: 3.5 s), so 8 pages (up to ~800 comments) take ~7 s and leave room for
 // slower links and the reads beside it. Eight calls per open is nothing against GitHub's 5,000 an hour.
 export const THREAD_PAGES = 8
+// awaitingMyReview() reads this many pages of 100 at most: GitHub allows 30 searches a minute, for everything the user does.
+export const SEARCH_PAGES = 3
 // What context() gives a review agent at most: bytes of README, of README and docs together, and of one issue.
 export const CONTEXT = { README: 8 * 1024, ALL: 16 * 1024, DOCS: 5, ISSUE: 4 * 1024, MERGED: 20 } as const
 
@@ -381,22 +383,41 @@ export const github: MakeAdapter = (transport: Transport): HostAdapter => {
       }
     },
 
-    // My teams' requests included. An item is taken only with a repository address on this API and a plain owner/name.
-    // shortcut: the 100 changed last; read more pages if someone has more than that waiting.
+    // My teams' requests included, so my own pull requests are left out by name. An item is taken only with a repository
+    // address on this API and a plain owner/name.
     async awaitingMyReview() {
-      const items = (await get(`/search/issues?q=${encodeURIComponent('is:pr is:open review-requested:@me').replaceAll('%20', '+')}&sort=updated&per_page=100`))?.items
-      if (!Array.isArray(items)) throw new HostError('GitHub: a list that is not a list')
-      return items.flatMap((item): PullRequestRef[] => {
-        const url = str(item?.repository_url)
-        const ref: PullRequestRef = { kind: 'github', host: 'github.com', path: url.slice(`${API}/repos/`.length), number: item?.number }
-        if (!url.startsWith(`${API}/repos/`)) return []
+      const q = encodeURIComponent('is:pr is:open review-requested:@me -author:@me archived:false').replaceAll('%20', '+')
+      const rows: Row[] = []
+      const seen = new Set<string>() // a pull request updated between two pages can be on both
+      for (let page = 1; page <= SEARCH_PAGES; page++) {
+        let answer: any
         try {
-          prPath(ref)
-          return [ref]
-        } catch {
-          return []
+          answer = await get(`/search/issues?q=${q}&sort=updated&per_page=100&page=${page}`)
+          if (!Array.isArray(answer?.items)) throw new HostError('GitHub: a list that is not a list')
+        } catch (error) {
+          if (page === 1) throw error
+          return { rows, complete: false } // what was read is worth showing
         }
-      })
+        for (const item of answer.items) {
+          const url = str(item?.repository_url)
+          const key = `${url}#${item?.number}`
+          if (seen.has(key)) continue
+          seen.add(key)
+          if (item?.state === 'closed') continue // the search index can be late
+          const ref: PullRequestRef = { kind: 'github', host: 'github.com', path: url.slice(`${API}/repos/`.length), number: item?.number }
+          try {
+            if (!url.startsWith(`${API}/repos/`)) continue
+            prPath(ref)
+          } catch {
+            continue
+          }
+          rows.push({ ref, title: str(item.title), updatedAt: Date.parse(str(item.updated_at)) || 0 })
+        }
+        if (answer.incomplete_results === true) return { rows, complete: false }
+        if (seen.size >= num(answer.total_count)) return { rows, complete: true }
+        if (answer.items.length === 0) break
+      }
+      return { rows, complete: false }
     }
   }
 }

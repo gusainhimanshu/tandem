@@ -1,6 +1,7 @@
 // Automatic triggers (docs/architecture.md, "Triggers"; task 10). Events go the real way: Orca's hook or event, the one
 // handler in src/hooks.ts, then the triggers and the real review runs. The host, git and Orca are fakes.
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test, type TestContext } from 'node:test'
 import type { HostAdapter } from '../hosts/adapter.ts'
 import { HostError } from '../hosts/transport.ts'
@@ -33,7 +34,7 @@ function world(over: { auto?: ReturnType<typeof guard.autoAllowed>; prs?: Record
     ran: [] as string[],
     launches: 0,
     logs: [] as string[],
-    statuses: [] as { text?: string; tone?: string }[]
+    posts: [] as [string, unknown][]
   }
 }
 type World = ReturnType<typeof world>
@@ -60,7 +61,7 @@ async function worker(w: World) {
       const pick = on.find(([, p]) => p.head === sha) ?? (on.length === 1 ? on[0] : undefined) // with GitHub's fallback
       return host('pullRequestForBranch', pick ? pr(Number(pick[0])) : null)
     },
-    awaitingMyReview: async () => host('awaitingMyReview', Object.entries(w.prs).filter(([, p]) => p.waiting).map(([n]) => pr(Number(n)))),
+    awaitingMyReview: async () => host('awaitingMyReview', { rows: Object.entries(w.prs).filter(([, p]) => p.waiting).map(([n]) => ({ ref: pr(Number(n)), title: 'T', updatedAt: 0 })), complete: true }),
     pullRequest: async (ref: PullRequestRef) => {
       const p = w.prs[ref.number]!
       return host(`pullRequest ${ref.number}`, { ref, state: 'open', draft: p.draft === true, fromFork: p.fromFork === true, head: { sha: p.head, branch: p.branch ?? 'feature' }, base: { sha: MAIN, branch: 'main' } })
@@ -91,8 +92,8 @@ async function worker(w: World) {
       hooks['agent.launch.before']!({ agent: p.agent, workspaceId: p.workspaceId, workspaceKind: 'worktree', terminalId, command: 'claude', env: {} }, (e: any) => e)
       return { terminalId }
     },
-    setStatus: async (s: any) => void w.statuses.push(s),
-    post() {}
+    setStatus: async () => assert.fail('the status bar says nothing about automatic reviews'),
+    post: (name: string, payload: unknown) => void w.posts.push([name, payload])
   } as unknown as Deps
   const adapterFor = async (repo: { kind: string }) => {
     if (repo.kind !== 'github') throw new HostError('Not signed in', 401)
@@ -209,13 +210,14 @@ test('a check runs at 60 minutes and not at 59; a restart after 61 minutes check
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
   const w = world()
   const pass = async (s: { settle(): Promise<void> }, minutes: number) => {
-    for (let i = 0; i < minutes; i++) {
-      w.clock += MIN
-      t.mock.timers.tick(MIN)
+    for (let i = 0; i < minutes * 6; i++) {
+      w.clock += 10_000
+      t.mock.timers.tick(10_000)
       await s.settle()
     }
   }
   const first = await worker(w)
+  w.clock += 10_000
   t.mock.timers.tick(10_000)
   await first.settle()
   assert.equal(checks(w).length, 1, 'the first start checks at once')
@@ -280,7 +282,7 @@ test('a host that asks to wait ends the check, and a host that fails is said in 
   const s = await worker(w)
   w.failWith = new HostError('GitHub answered 429', 429, 60)
   await s.wake()
-  assert.equal(checks(w).at(-1), 'hourly check: 0 waiting (a host did not answer), 0 started')
+  assert.equal(checks(w).at(-1), 'hourly check: 0 waiting (not all read), 0 started')
   const limited = world({ auto: 'all', prs: waiting(5) })
   const asked: number[] = []
   const t = await worker(limited)
@@ -330,7 +332,8 @@ for (const [name, auto, setting, why] of [
     w.settings.autoReview = setting
     const s = await worker(w)
     await everyWay(s)
-    assert.deepEqual([w.launches, runs(w), w.hostCalls], [0, [], []])
+    assert.deepEqual([w.launches, runs(w)], [0, []])
+    assert.ok(!w.hostCalls.includes('awaitingMyReview'), 'the check asks no host')
     assert.deepEqual(checks(w), [`hourly check: started nothing: ${why}`])
     assert.equal((await s.reviews.request(pr(7), { by: 'request' })).state, 'running')
     assert.equal(w.launches, 1)
@@ -345,16 +348,27 @@ test("no pull request from a fork starts from any trigger when autoAllowed() say
   assert.equal((await s.reviews.request(pr(7), { by: 'request' })).state, 'running')
 })
 
-test('the status bar says automatic reviews are off in this version while the setting is on, and only then', async () => {
-  const w = world()
+test("a push tells open tabs that its pull request changed, also in this version; a finished agent tells it once, when the pushed head is found", async () => {
+  const w = world({ prs: { 7: { head: H2 }, 8: { head: H2, branch: 'other' } } })
   const s = await worker(w)
-  await s.wake()
-  assert.match(w.statuses.at(-1)!.text!, /automatic reviews off/)
-  assert.equal(w.statuses.at(-1)!.tone, 'warning', "a neutral part's text is not shown")
-  w.settings.autoReview = false
-  await s.wake()
-  assert.deepEqual(w.statuses.at(-1), { part: 'triggers', tone: 'neutral' })
-  const proven = world({ auto: 'no-forks' })
-  await (await worker(proven)).wake()
-  assert.equal(proven.statuses.at(-1)!.tone, 'neutral')
+  const changed = { ref: pr(7) }
+  const told = () => w.posts.filter(([name]) => name === 'pr.changed').map(([, payload]) => payload)
+  await s.status('done')
+  await s.status('done')
+  assert.deepEqual(told(), [], 'another head than the one on origin, after every turn: nothing to tell')
+  await s.push()
+  assert.deepEqual(told(), [changed], 'the host may not show the pushed head yet')
+  w.prs[7]!.head = H1
+  await s.status('done')
+  await s.status('done')
+  assert.deepEqual(told(), [changed, changed])
+  assert.equal(w.launches, 0)
+})
+
+test('what the setting says of itself is true in this version, and nothing tells anyone to turn it off', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../../orca-plugin.json', import.meta.url), 'utf8'))
+  const { description } = manifest.contributes.settings.find((s: { key: string }) => s.key === 'autoReview')
+  assert.equal(guard.autoAllowed(), 'none') // once this changes, the description must too
+  assert.match(description, /switched off in this version/)
+  assert.doesNotMatch(description, /turn (it|this|the setting) off/i)
 })

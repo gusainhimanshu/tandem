@@ -16,6 +16,7 @@ import { runKey, type Reviews } from './review.ts'
 export const HOUR_MS = 60 * 60_000
 export const WAKE_MS = 5 * 60_000
 export const FIRST_MS = 10_000 // after a start: the agent endpoint is up by then, and a review needs it
+const SLACK_MS = 1_000 // timers and the clock are not the same: a wake a little early must not cost 5 minutes
 export const MAX_PER_CHECK = 3
 const HOURLY_KEY = 'hourly'
 
@@ -61,7 +62,7 @@ export function createTriggers(deps: Deps, adapterFor: (repo: Repo) => Promise<H
   // read, so a commit that was not pushed, or a push that failed, finds nothing new.
   // shortcut: the branch must have its own name on origin, and git must track it there; read the upstream if others are seen.
   async function lookup(workspaceId: string | null, pushed: boolean): Promise<void> {
-    if (workspaceId === null || (await off()) !== null) return
+    if (workspaceId === null) return
     // Orca's hooks name a workspace <repository id>::<path>, not by the id workspace.list gives.
     const ws = (await deps.workspaces()).find((w) => (w.hostId === null || w.hostId === 'local') && (w.id === workspaceId || workspaceId.endsWith(`::${w.path}`)))
     if (!ws) return
@@ -76,32 +77,25 @@ export function createTriggers(deps: Deps, adapterFor: (repo: Repo) => Promise<H
     if (!repo) return
     const adapter = await adapterFor(repo)
     const ref = await adapter.pullRequestForBranch(repo, branch, headSha)
+    if (!ref) return
+    const isHead = (await adapter.pullRequest(ref)).head.sha === headSha
+    // An open tab says the pull request changed. A `done` tells it once, when the head is found, not after every turn.
+    if (pushed || isHead) deps.post('pr.changed', { ref })
     // Another head is what the branch lookup's fallback gives: never reviewed on its own. A later `done` looks again.
-    if (!ref || (await adapter.pullRequest(ref)).head.sha !== headSha) return
+    if (!isHead) return
     found.set(ws.id, headSha)
+    if ((await off()) !== null) return // from here on a run could start
     await reviews.request(ref, { by: 'push', headSha })
   }
-  const note = (workspaceId: string | null, pushed: boolean) => void lookup(workspaceId, pushed).catch((error) => deps.log(`automatic review not started: ${reason(error)}`))
-
-  // Says it in the status bar, since the setting is on by default and nothing would show that it does nothing yet.
-  // A warning, because a neutral part's text is never shown (src/worker.ts).
-  // shortcut: read at each wake, so a changed setting shows within 5 minutes; Deps has no settings event.
-  async function showStatus(): Promise<void> {
-    const on = (await deps.settings.get('autoReview')) !== false
-    await deps.setStatus(
-      on && allowed() === 'none'
-        ? { part: 'triggers', text: 'Tandem: automatic reviews off', tone: 'warning', tooltip: 'Automatic reviews are off in this version, also with "Review automatically" on. Start one with Run AI review. Turn the setting off to hide this.' }
-        : { part: 'triggers', tone: 'neutral' }
-    )
-  }
+  const note = (workspaceId: string | null, pushed: boolean) => void lookup(workspaceId, pushed).catch((error) => deps.log(`after a push or a finished agent: ${reason(error)}`))
 
   // Starts at most MAX_PER_CHECK runs. A pull request whose head was reviewed, or that may not be reviewed on its own, does
   // not use one up, so the rest get their turn at the next check.
   async function startWaiting(): Promise<string> {
     const since = deps.now()
-    const { refs, failed } = await pulls.awaiting()
+    const { rows, complete } = await pulls.awaiting()
     let started = 0
-    for (const ref of refs) {
+    for (const { ref } of rows) {
       if (started === MAX_PER_CHECK) break
       try {
         const { state } = await reviews.request(ref, { by: 'hourly' })
@@ -113,7 +107,7 @@ export function createTriggers(deps: Deps, adapterFor: (repo: Repo) => Promise<H
         if (error instanceof HostError && error.retryAfter !== undefined) break // the host asks to wait
       }
     }
-    return `${refs.length} waiting${failed ? ' (a host did not answer)' : ''}, ${started} started`
+    return `${rows.length} waiting${complete ? '' : ' (not all read)'}, ${started} started`
   }
 
   return {
@@ -126,12 +120,12 @@ export function createTriggers(deps: Deps, adapterFor: (repo: Repo) => Promise<H
 
     // Every WAKE_MS: the hourly check, when the last one is an hour old (or lies in the future: the clock was set back).
     async wake(): Promise<void> {
-      await showStatus().catch((error) => deps.log(`status bar: ${String(error)}`))
-      const age = deps.now() - (await lastCheck(deps))
-      if (age >= 0 && age < HOUR_MS) return
+      const now = deps.now() // the wake's own time, so twelve wakes later the hour is full
+      const age = now - (await lastCheck(deps))
+      if (age >= 0 && age < HOUR_MS - SLACK_MS) return
       const why = await off()
       if (why === null && !ready()) return // the guard or the agent endpoint is not up: the next wake tries again
-      await deps.storage.set(HOURLY_KEY, { lastAt: deps.now() })
+      await deps.storage.set(HOURLY_KEY, { lastAt: now })
       deps.log(`hourly check: ${why === null ? await startWaiting() : `started nothing: ${why}`}`)
       deps.post('prs.changed', null) // the panel reads the waiting list again
     }
@@ -147,8 +141,11 @@ export function start(deps: Deps, triggers?: Triggers): void {
   triggers ??= createTriggers(deps, adapterFor, reviewsOf(deps, adapterFor))
   byDeps.set(deps, triggers)
   const wake = () => void triggers!.wake().catch((error) => deps.log(`hourly check failed: ${reason(error)}`))
-  setTimeout(wake, FIRST_MS).unref()
-  setInterval(wake, WAKE_MS).unref()
+  // The wakes count from the first one, so a check is due exactly at a wake.
+  setTimeout(() => {
+    wake()
+    setInterval(wake, WAKE_MS).unref()
+  }, FIRST_MS).unref()
 }
 
 // agent.tool.after, step 2. Notes the event and returns: the rest happens after.

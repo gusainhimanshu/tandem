@@ -7,11 +7,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createComments } from '../handlers/comments.ts'
-import { createPulls, LIST_LIMITS, pointerName, WAITING_MS } from '../handlers/pulls.ts'
+import { createPulls, LIST_LIMITS, pointerName } from '../handlers/pulls.ts'
 import type { HostAdapter } from '../hosts/adapter.ts'
 import { HostError } from '../hosts/transport.ts'
 import type { Deps, Run, Workspace } from './deps.ts'
-import type { Comment, PullRequestRef } from './model.ts'
+import type { Comment, PullRequestRef, Row } from './model.ts'
 
 const ref: PullRequestRef = { kind: 'github', host: 'github.com', path: 'o/r', number: 7 }
 const HEAD = 'c'.repeat(40)
@@ -46,7 +46,7 @@ function fakeAdapter(over: Partial<HostAdapter> = {}): HostAdapter {
     pullRequest: async () => ({ ref, title: 'Fix it', head: { sha: HEAD, branch: 'b' }, base: { sha: 'd'.repeat(40), branch: 'main' } }),
     files: async () => ({ files: [{ path: 'a.ts', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1,0 +1,1 @@\n+x' }], complete: true }),
     threads: async () => ({ threads: [], more: 0 }),
-    awaitingMyReview: async () => [],
+    awaitingMyReview: async () => ({ rows: [], complete: true }),
     ...over
   } as HostAdapter
 }
@@ -394,61 +394,78 @@ test('prs.list: the focused workspace may use the whole deadline, the others onl
 // ---- the waiting list (task 10) ----
 
 const waitingRef = (number: number): PullRequestRef => ({ kind: 'github', host: 'github.com', path: 'x/y', number })
+const waitingRow = (number: number): Row => ({ ref: waitingRef(number), title: `PR ${number}`, updatedAt: number * 10 })
+const listOf = (...numbers: number[]) => async () => ({ rows: numbers.map(waitingRow), complete: true })
 // GitHub is signed in; every other host is not.
 const onGitHub = (over: Partial<HostAdapter>) => async (repo: { kind: string }) => {
   if (repo.kind !== 'github') throw new HostError('Not signed in', 401)
   return fakeAdapter(over)
 }
-const readPr: HostAdapter['pullRequest'] = async (r) => ({ ref: r, title: `PR ${r.number}`, head: { sha: HEAD, branch: 'b' } }) as never
+const never = () => new Promise<never>(() => {})
+const SHORT = { LOOKUPS: 2, EACH_MS: 30, ALL_MS: 500 }
 
-test('prs.list: the pull requests waiting for my review, in any repository, with the state of their review', async () => {
+test("prs.list: the pull requests waiting for my review, with the host's updated time and the state of their review", async () => {
   const { deps, store } = fakeDeps([])
-  store.set('run:github.com/x/y#2', { ref: waitingRef(2), headSha: HEAD, state: 'done', risks: 3 })
-  store.set('run:github.com/x/y#3', { ref: waitingRef(3), headSha: 'e'.repeat(40), state: 'done', risks: 0 }) // of an older head
-  const out = await createPulls(deps, onGitHub({ awaitingMyReview: async () => [1, 2, 3].map(waitingRef), pullRequest: readPr })).list()
-  assert.deepEqual(out.waiting, [
-    { ref: waitingRef(1), title: 'PR 1', updatedAt: 1000 },
-    { ref: waitingRef(2), title: 'PR 2', updatedAt: 1000, review: { state: 'done', risks: 3 } },
-    { ref: waitingRef(3), title: 'PR 3', updatedAt: 1000 }
-  ])
-  assert.equal(out.unchecked, undefined)
+  const run = (n: number, over: object) => store.set(`run:github.com/x/y#${n}`, { ref: waitingRef(n), headSha: HEAD, ...over })
+  run(2, { state: 'done', risks: 3 })
+  run(3, { headSha: 'e'.repeat(40), state: 'done', risks: 0 }) // of an older head
+  run(4, { headSha: 'e'.repeat(40), state: 'running' })
+  const read: number[] = []
+  const pullRequest: HostAdapter['pullRequest'] = async (r) => (read.push(r.number), { head: { sha: HEAD } } as never)
+  const out = await createPulls(deps, onGitHub({ awaitingMyReview: listOf(1, 2, 3, 4), pullRequest })).list()
+  assert.deepEqual(out.waiting, [waitingRow(1), { ...waitingRow(2), review: { state: 'done', risks: 3 } }, waitingRow(3), { ...waitingRow(4), review: { state: 'running' } }])
+  assert.deepEqual(read, [2, 3], 'only a finished review needs the head')
+  assert.equal(out.waitingIncomplete, undefined)
 })
 
-test('prs.list: a waiting pull request that cannot be read is still listed, and the others are', async () => {
-  const pulls = createPulls(fakeDeps([]).deps, onGitHub({
-    awaitingMyReview: async () => [1, 2, 3].map(waitingRef),
-    pullRequest: async (r) => (r.number === 1 ? new Promise(() => {}) : r.number === 2 ? Promise.reject(new HostError('502')) : readPr(r))
-  }), undefined, { LOOKUPS: 2, EACH_MS: 30, ALL_MS: 500 })
-  assert.deepEqual((await pulls.list()).waiting.map((r) => [r.ref.number, r.title]), [[1, '(title not read)'], [2, '(title not read)'], [3, 'PR 3']])
+test('prs.list: a waiting pull request whose head cannot be read is still listed', async () => {
+  for (const pullRequest of [never, () => Promise.reject(new HostError('502'))]) {
+    const { deps, store } = fakeDeps([])
+    store.set('run:github.com/x/y#1', { ref: waitingRef(1), headSha: HEAD, state: 'done', risks: 0 })
+    assert.deepEqual((await createPulls(deps, onGitHub({ awaitingMyReview: listOf(1, 2), pullRequest }), undefined, SHORT).list()).waiting, [waitingRow(1), waitingRow(2)])
+  }
 })
 
-test('prs.list: a waiting list that fails or hangs never reads as none waiting; a host with no sign-in does not count', async () => {
-  for (const awaitingMyReview of [() => Promise.reject(new HostError('502')), () => new Promise<never>(() => {})]) {
-    const out = await createPulls(fakeDeps([]).deps, onGitHub({ awaitingMyReview }), undefined, { LOOKUPS: 2, EACH_MS: 30, ALL_MS: 500 }).list()
-    assert.deepEqual([out.waiting, out.unchecked], [[], 1])
+test("prs.list: a host that hangs, at its sign-in or at its list, or fails costs the others nothing, and the answer says the list is not whole", async () => {
+  const gitlab: Record<string, () => Promise<HostAdapter>> = {
+    'sign-in hangs': never,
+    'list hangs': async () => fakeAdapter({ awaitingMyReview: never }),
+    'list fails': async () => fakeAdapter({ awaitingMyReview: () => Promise.reject(new HostError('502')) }),
+    'list is cut short': async () => fakeAdapter({ awaitingMyReview: async () => ({ rows: [], complete: false }) })
+  }
+  for (const [what, answer] of Object.entries(gitlab)) {
+    const out = await createPulls(fakeDeps([]).deps, async (repo) => (repo.kind === 'gitlab' ? answer() : onGitHub({ awaitingMyReview: listOf(1) })(repo)), undefined, SHORT).list()
+    assert.deepEqual([out.waiting, out.waitingIncomplete, out.unchecked], [[waitingRow(1)], true, undefined], what)
   }
   const signedOut = await createPulls(fakeDeps([]).deps, async () => { throw new HostError('Not signed in', 401) }).list()
-  assert.deepEqual([signedOut.waiting, signedOut.unchecked], [[], undefined])
+  assert.deepEqual([signedOut.waiting, signedOut.waitingIncomplete], [[], undefined], 'no sign-in is no failure')
 })
 
-test('prs.list: the host is not asked again for each step of a review, but the review state is fresh', async () => {
-  let now = 1000
+test('prs.list asks the host every time: after a failure, after a sign-in, and after a good answer', async () => {
+  const answers = [() => Promise.reject(new HostError('502')), listOf(1), listOf(1, 2)]
+  let signedIn = false
   let asked = 0
-  const { deps, store } = fakeDeps([], { now: () => now })
-  const pulls = createPulls(deps, onGitHub({ awaitingMyReview: async () => (asked++, [waitingRef(1)]), pullRequest: readPr }))
-  await pulls.list()
-  store.set('run:github.com/x/y#1', { ref: waitingRef(1), headSha: HEAD, state: 'running' })
-  assert.deepEqual((await pulls.list()).waiting[0]!.review, { state: 'running' })
-  assert.equal(asked, 1)
-  now += WAITING_MS
-  await pulls.list()
-  assert.equal(asked, 2)
+  const pulls = createPulls(fakeDeps([]).deps, async (repo) => {
+    if (!signedIn) throw new HostError('Not signed in', 401)
+    return onGitHub({ awaitingMyReview: () => answers[asked++]!() })(repo)
+  })
+  const ask = async () => {
+    const out = await pulls.list()
+    return [out.waiting.length, out.waitingIncomplete, asked]
+  }
+  assert.deepEqual(await ask(), [0, undefined, 0])
+  signedIn = true
+  assert.deepEqual(await ask(), [0, true, 1])
+  assert.deepEqual(await ask(), [1, undefined, 2])
+  assert.deepEqual(await ask(), [2, undefined, 3])
 })
 
 test('prs.list: Bitbucket is given the repositories open in Orca, each once; the other hosts need none', async () => {
   const asked: Record<string, unknown> = {}
   const f = manyWorkspaces(3, { remote: (i) => `https://bitbucket.org/${i === 2 ? 'o/other' : 'O/r'}` })
-  const pulls = createPulls(fakeDeps(f.workspaces, { run: f.fakeRun }).deps, async ({ kind }) => fakeAdapter({ pullRequestForBranch: async () => null, awaitingMyReview: async (repos) => ((asked[kind] = repos.map((r) => r.path)), []) }))
+  const pulls = createPulls(fakeDeps(f.workspaces, { run: f.fakeRun }).deps, async ({ kind }) =>
+    fakeAdapter({ pullRequestForBranch: async () => null, awaitingMyReview: async (repos) => ((asked[kind] = repos.map((r) => r.path)), { rows: [], complete: true }) })
+  )
   await pulls.list()
   assert.deepEqual(asked, { github: [], gitlab: [], bitbucket: ['O/r', 'o/other'] })
 })

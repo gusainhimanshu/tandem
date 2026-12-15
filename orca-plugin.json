@@ -58,7 +58,7 @@
       {
         "key": "autoReview",
         "title": "Review automatically",
-        "description": "Start an AI review after an agent pushes or opens a pull request, and once an hour for pull requests waiting for your review.",
+        "description": "Automatic reviews are switched off in this version, whatever you choose here; this setting takes effect in a later version. On then starts an AI review after an agent pushes or opens a pull request, and once an hour for pull requests waiting for your review. Until then, start one with Run AI review.",
         "type": "boolean",
         "default": true
       }

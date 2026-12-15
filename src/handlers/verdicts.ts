@@ -47,6 +47,7 @@ export function createVerdicts(deps: Deps, adapterFor: (repo: Repo) => Promise<H
       const person = { kind: 'person' as const, login: await (await adapterFor(ref)).me() }
       if (verdict === 'approve') await actions.approve(person, ref, headOf(input), body)
       else await actions.requestChanges(person, ref, headOf(input), body ?? '')
+      deps.post('pr.changed', { ref })
       return { ok: true }
     },
 

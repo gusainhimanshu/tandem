@@ -45,6 +45,7 @@ function setup(opts: { reviews?: (r: Request) => { status: number; body: unknown
   const adapter = github(transport)
   const store = new Map<string, Json>()
   const writes: string[] = []
+  const posts: [string, Json][] = []
   const deps = {
     now: () => state.clock,
     log: () => {},
@@ -54,6 +55,7 @@ function setup(opts: { reviews?: (r: Request) => { status: number; body: unknown
       delete: async (k: string) => void (writes.push(`delete ${k}`), store.delete(k)),
       keys: async () => [...store.keys()]
     },
+    post: (name: string, payload: Json) => void posts.push([name, payload]),
     workspaces: async (): Promise<Workspace[]> => [{ id: 'w', kind: 'folder', path: '/x', branch: 'b', hostId: null }],
     run: async () => ({ code: 0, stdout: 'git@github.com:o/r.git\n', stderr: '' })
   } as unknown as Deps
@@ -68,7 +70,7 @@ function setup(opts: { reviews?: (r: Request) => { status: number; body: unknown
     const answer: any = await server.handle({ jsonrpc: '2.0', id: n, method: 'tools/call', params: { name: 'tandem_approve', arguments: args, _meta: { 'claudecode/toolUseId': callId } } })
     return { text: answer.result.content[0].text, isError: answer.result.isError }
   }
-  return { state, reviews, store, writes, deps, tools, verdicts, agentApprove, approved: () => reviews.filter((r) => (r.body as any).event === 'APPROVE') }
+  return { state, reviews, store, writes, posts, deps, tools, verdicts, agentApprove, approved: () => reviews.filter((r) => (r.body as any).event === 'APPROVE') }
 }
 
 const refused = (answer: { text: string; isError?: boolean }, why: RegExp) => {
@@ -313,4 +315,13 @@ test('repoKey lower-cases ASCII letters only: the Kelvin sign and other look-ali
   assert.notEqual(key('o/\u212A'), key('o/k')) // KELVIN SIGN lower-cases to k in JavaScript
   assert.notEqual(key('o/\u0130'), key('o/i')) // LATIN CAPITAL I WITH DOT ABOVE
   assert.equal(key('o/\u212A'), 'github.com/o/\u212A')
+})
+
+test('a verdict tells open tabs that this pull request changed; a refused one tells nothing', async () => {
+  const s = setup()
+  await assert.rejects(s.verdicts.post({ ref, verdict: 'approve', headSha: H2 }), /changed since it was read/)
+  assert.deepEqual(s.posts, [])
+  await s.verdicts.post({ ref, verdict: 'approve', headSha: H1 })
+  await s.verdicts.post({ ref, verdict: 'request_changes', body: 'Fix it', headSha: H1 })
+  assert.deepEqual(s.posts, [['pr.changed', { ref }], ['pr.changed', { ref }]])
 })

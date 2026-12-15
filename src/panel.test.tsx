@@ -361,3 +361,16 @@ test('keyboard order with the riskiest box and the switches', async () => {
     'Button Connect another host',
   ])
 })
+
+test('a waiting list that was not read whole says so, and never "none is waiting"', async () => {
+  const line = 'Could not read all the pull requests waiting for your review. Check now tries again.'
+  const partial = { ...list, waitingIncomplete: true }
+  panel = await mount(panelModule, { host: host({ 'auth.status': signedIn, 'prs.list': (n: number) => (n === 1 ? { ...partial, waiting: [] } : n === 2 ? partial : list) }, []) })
+  assert.ok(panel.find({ text: line }))
+  assert.equal(panel.find({ text: /none is waiting/ }), null)
+  await panel.press({ role: 'button', text: 'Check now' })
+  assert.ok(panel.find({ text: line }), 'also beside the rows that were read')
+  assert.ok(panel.find({ text: /Rate-limit public share links/ }))
+  await panel.press({ role: 'button', text: 'Check now' })
+  assert.equal(panel.find({ text: line }), null)
+})
