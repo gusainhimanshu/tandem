@@ -42,7 +42,7 @@ function neutral(value: any): any {
 
 for (const kind of ['github', 'gitlab', 'bitbucket'] as HostKind[]) {
   test(`contract: ${kind}`, async (t) => {
-    const { transport } = fixtureTransport(kind)
+    const { transport, sent } = fixtureTransport(kind)
     const adapter = adapters[kind](transport)
     const c = read(`${kind}/case.json`)
     const ref = { ...c.repo, number: c.number }
@@ -51,6 +51,17 @@ for (const kind of ['github', 'gitlab', 'bitbucket'] as HostKind[]) {
 
     await t.test('pullRequestForBranch picks the one whose head was pushed', async () => {
       assert.deepEqual(await adapter.pullRequestForBranch(c.repo, c.branch, expected.pullRequest.head.sha), { ...c.repo, number: expected.branchNumber })
+    })
+
+    await t.test('pullRequestsForBranches: every open pull request of each branch, in one call', async () => {
+      const before = sent.length
+      const found = await adapter.pullRequestsForBranches!(c.repo, [c.branch])
+      const row = (number: number) => ({ ref: { ...c.repo, number }, title: `Pull ${number}`, updatedAt: Date.UTC(2026, 0, 1) })
+      assert.deepEqual([...found.keys()], [c.branch])
+      const list = found.get(c.branch)!
+      assert.deepEqual(list.map(({ headSha: _, ...rest }) => rest), [row(8), row(expected.branchNumber)])
+      assert.ok(list[1]!.headSha.length >= 12 && expected.pullRequest.head.sha.startsWith(list[1]!.headSha))
+      assert.equal(sent.length, before + 1)
     })
 
     await t.test('awaitingMyReview', async () => {

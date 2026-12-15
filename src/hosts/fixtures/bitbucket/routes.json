@@ -2,6 +2,9 @@
   "GET /user": {
     "file": "user.json"
   },
+  "GET /repositories/fixture-owner/fixture-repo/pullrequests?q=state%3D%22OPEN%22%20AND%20source.branch.name%20IN%20(%22feature%2Fwidgets%22)&pagelen=50": {
+    "file": "pulls-for-branches.json"
+  },
   "GET /repositories/fixture-owner/fixture-repo/pullrequests?q=source.branch.name%3D%22feature%2Fwidgets%22%20AND%20state%3D%22OPEN%22&pagelen=50": {
     "file": "pulls-for-branch.json"
   },

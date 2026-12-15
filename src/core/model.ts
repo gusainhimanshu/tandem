@@ -38,9 +38,10 @@ export type Anchor = {
   startSha?: string
 }
 export type Actor = { kind: 'person' } | { kind: 'agent'; name: string }
+// cut: pr.get gives only the start of a long body; the rest is at `url`.
 // notice: only on the answer to a post: what was posted otherwise than asked, for the agent that asked.
 // editedByOther: false only when the host showed that nobody but its author ever edited the comment. Absent or true: not shown.
-export type Comment = { id: string; login: string; agent?: string; body: string; createdAt: string; url: string; editedByOther?: boolean; notice?: string }
+export type Comment = { id: string; login: string; agent?: string; body: string; createdAt: string; url: string; editedByOther?: boolean; notice?: string; cut?: true }
 export type Thread = { id: string; anchor?: Anchor; outdated: boolean; resolved: boolean; comments: Comment[] }
 export type Bullet = {
   topic: 'product' | 'recent' | 'change' | 'risk' | 'check' | 'size'

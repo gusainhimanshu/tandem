@@ -1,6 +1,13 @@
 {
   "data": {
     "repository": {
+      "b0": {
+        "pageInfo": { "hasNextPage": false },
+        "nodes": [
+          { "number": 8, "title": "Pull 8", "updatedAt": "2026-01-01T00:00:00Z", "headRefOid": "3333333333333333333333333333333333333333", "headRepositoryOwner": { "login": "Fixture-Owner" } },
+          { "number": 7, "title": "Pull 7", "updatedAt": "2026-01-01T00:00:00Z", "headRefOid": "1111111111111111111111111111111111111111", "headRepositoryOwner": { "login": "Fixture-Owner" } }
+        ]
+      },
       "pullRequest": {
         "baseRefOid": "2222222222222222222222222222222222222222",
         "latestOpinionatedReviews": {

@@ -2,7 +2,7 @@
 // threads, comment, editComment, context, approve, requestChanges, awaitingMyReview. Calls are the ones docs/domain.md names.
 import type { Json } from '../core/deps.ts'
 import type { Anchor, ChangedFile, Comment, PullRequest, PullRequestRef, Repo, Row, Thread, Verdict } from '../core/model.ts'
-import type { HostAdapter, MakeAdapter } from './adapter.ts'
+import type { HostAdapter, MakeAdapter, OpenPull } from './adapter.ts'
 import { HostError, type Request, type Response, type Transport } from './transport.ts'
 
 const API = 'https://api.github.com'
@@ -161,6 +161,32 @@ export const github: MakeAdapter = (transport: Transport): HostAdapter => {
       const pick = pulls.find((p) => p?.head?.sha === headSha) ?? (pulls.length === 1 ? pulls[0] : undefined)
       if (!pick || !Number.isSafeInteger(pick.number)) return null
       return { kind: 'github', host: 'github.com', path: repo.path, number: pick.number }
+    },
+
+    // GraphQL, because REST takes one branch a call. Its filter is the branch's name alone, so the owner is compared here,
+    // as REST's head=owner:branch does; a name with over 100 open pull requests (forks' "main") is left to REST.
+    async pullRequestsForBranches(repo, branches) {
+      repoPath(repo)
+      const [owner, name] = repo.path.split('/')
+      const query = `query($owner:String!,$name:String!,${branches.map((_, i) => `$b${i}:String!`).join(',')}){repository(owner:$owner,name:$name){${branches
+        .map((_, i) => `b${i}:pullRequests(headRefName:$b${i},states:OPEN,first:100){pageInfo{hasNextPage} nodes{number title updatedAt headRefOid headRepositoryOwner{login}}}`)
+        .join(' ')}}}`
+      const variables = { owner: owner!, name: name!, ...Object.fromEntries(branches.map((branch, i) => [`b${i}`, branch])) }
+      // Not graphql(): an error about one branch must not cost the others their answer. A branch an error names is not
+      // answered, whatever its list says; an error that names none leaves every branch open.
+      const { json } = await send({ method: 'POST', path: '/graphql', body: { query, variables } })
+      const found = json?.data?.repository
+      if (!found) throw new HostError('GitHub GraphQL gave no such repository')
+      const out = new Map<string, OpenPull[]>()
+      const failed = (Array.isArray(json.errors) ? json.errors : json.errors ? [json.errors] : []).map((e: any) => e?.path?.[1])
+      if (failed.some((alias: unknown) => typeof alias !== 'string')) return out
+      branches.forEach((branch, i) => {
+        const list = found[`b${i}`]
+        if (failed.includes(`b${i}`) || !Array.isArray(list?.nodes) || list.nodes.includes(null) || list.pageInfo?.hasNextPage !== false) return
+        const own = list.nodes.filter((p: any) => Number.isSafeInteger(p?.number) && str(p.headRepositoryOwner?.login).toLowerCase() === owner!.toLowerCase())
+        out.set(branch, own.map((p: any): OpenPull => ({ headSha: str(p.headRefOid), ref: { kind: 'github', host: 'github.com', path: repo.path, number: p.number }, title: str(p.title), updatedAt: Date.parse(str(p.updatedAt)) || 0 })))
+      })
+      return out
     },
 
     async pullRequest(ref): Promise<PullRequest> {

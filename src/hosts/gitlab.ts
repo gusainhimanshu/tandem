@@ -4,7 +4,7 @@ import type { Json } from '../core/deps.ts'
 import { parsePatch } from '../core/diff.ts'
 import { readMarker } from '../core/marker.ts'
 import type { ChangedFile, Comment, PullRequestRef, Repo, Row, Thread, Verdict } from '../core/model.ts'
-import type { HostAdapter, MakeAdapter } from './adapter.ts'
+import type { HostAdapter, MakeAdapter, OpenPull } from './adapter.ts'
 import { CONTEXT, THREAD_PAGES } from './github.ts'
 import { HostError, type Request, type Response, type Transport } from './transport.ts'
 
@@ -258,6 +258,28 @@ export const gitlab: MakeAdapter = (transport: Transport): HostAdapter => {
       const pick = own.find((mr) => mr.sha === headSha) ?? (own.length === 1 ? own[0] : undefined)
       if (!pick || !Number.isSafeInteger(pick.iid)) return null
       return { kind: 'gitlab', host: repo.host, path: repo.path, number: pick.iid }
+    },
+
+    // GraphQL, because REST takes one branch a call. A GitLab that does not know the question answers with errors: then, as
+    // for a list cut short, each branch is asked alone.
+    async pullRequestsForBranches(repo, branches) {
+      projectPath(repo)
+      const query = 'query($path:ID!,$branches:[String!]){project(fullPath:$path){mergeRequests(sourceBranches:$branches,state:opened,first:100){pageInfo{hasNextPage} nodes{iid title updatedAt sourceBranch diffHeadSha sourceProjectId targetProjectId}}}}'
+      const ask = async (path: string) => (await send({ method: 'POST', path: GRAPHQL, body: { query, variables: { path, branches } } })).json
+      let answer = await ask(repo.path)
+      if (!answer?.errors && !answer?.data?.project) {
+        // A renamed project: REST redirects its old path, GraphQL does not. One that is gone fails here.
+        answer = await ask(str((await get(projectPath(repo)))?.path_with_namespace))
+      }
+      const list = answer?.errors ? null : answer?.data?.project?.mergeRequests
+      if (!Array.isArray(list?.nodes) || list.pageInfo?.hasNextPage !== false) return new Map()
+      const out = new Map<string, OpenPull[]>(branches.map((branch) => [branch, []]))
+      for (const mr of list.nodes) {
+        // Not a fork's, as in pullRequestForBranch.
+        if (!Number.isSafeInteger(Number(mr?.iid)) || !Number.isSafeInteger(mr.sourceProjectId) || mr.sourceProjectId !== mr.targetProjectId) continue
+        out.get(str(mr.sourceBranch))?.push({ headSha: str(mr.diffHeadSha), ref: { kind: 'gitlab', host: repo.host, path: repo.path, number: Number(mr.iid) }, title: str(mr.title), updatedAt: Date.parse(str(mr.updatedAt)) || 0 })
+      }
+      return out
     },
 
     async pullRequest(ref) {

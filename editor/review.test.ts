@@ -2296,3 +2296,13 @@ test('a Refresh whose whole list fails offers "Show it without the files", not "
   assert.ok(button(header(t), 'Show it without the files'))
   assert.equal(byTag(header(t), 'button').filter((b) => b.textContent === 'Show it without that file').length, 0)
 })
+
+test('a comment the worker cut has a button to the whole of it on the host; a whole one, or one with an address elsewhere, has none', async () => {
+  const at = (id: string, over: object) => ({ id, outdated: false, resolved: false, comments: [{ ...comment(id, 'another-person', `Text ${id}`), url: `https://github.com/x#${id}`, ...over }] })
+  const threads = [at('1', { cut: true }), at('2', { cut: true, agent: 'claude' }), at('3', {}), at('4', { cut: true, url: 'https://evil.example/x' }), at('5', { cut: true, url: 'javascript:alert(1)' })]
+  const t = await open({ 'pr.get': { pr: pr(), files: [file], complete: true, threads, me: 'me', agentsMayApprove: false, moreComments: 0 } })
+  const buttons = byTag(t.root, 'button').filter((b) => b.textContent.includes('Open the whole comment'))
+  assert.equal(buttons.length, 2)
+  for (const b of buttons) await b.fire('click')
+  assert.deepEqual(t.opened, ['https://github.com/x#1', 'https://github.com/x#2'])
+})

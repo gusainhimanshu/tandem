@@ -647,3 +647,30 @@ test('a redirect to object storage is not followed, so it gets no token', async 
   assert.ok(calls.some((c) => c.url.includes('/repository/files/')))
   assert.deepEqual([...new Set(calls.map((c) => new URL(c.url).host))], ['gitlab.com'])
 })
+
+test("pullRequestsForBranches: a fork's is left out; a cut list or a GitLab that does not know the question answers nothing; a failure is thrown", async () => {
+  const mr = (iid: string, sourceBranch: string, sourceProjectId: unknown = 500) => ({ iid, title: 'T', updatedAt: '2026-01-01T00:00:00Z', sourceBranch, diffHeadSha: H, sourceProjectId, targetProjectId: 500 })
+  const data = (nodes: unknown[], hasNextPage = false) => ({ data: { project: { mergeRequests: { pageInfo: { hasNextPage }, nodes } } } })
+  const ask = (said: unknown, branches = ['a', 'b']) => gitlab(fake(() => said).transport).pullRequestsForBranches!(ref, branches)
+  const found = await ask(data([mr('1', 'a'), mr('2', 'a', 501), mr('3', 'b', null)]))
+  assert.deepEqual([found.get('a')!.map((p) => p.ref), found.get('b')], [[{ ...ref, number: 1 }], []])
+  assert.equal((await ask(data([mr('1', 'a')], true))).size, 0)
+  assert.equal((await ask({ errors: [{ message: "doesn't accept argument" }] })).size, 0)
+  await assert.rejects(ask(answer(502)), /answered 502/)
+})
+
+test('pullRequestsForBranches: a renamed project is asked by the name REST redirects its old path to; its rows keep the name the workspace has; one that is gone fails', async () => {
+  const asked: unknown[] = []
+  const renamed = (now: unknown) =>
+    fake((r, path) => {
+      if (path === P) return now
+      const to = (r.body as { variables: { path: string } }).variables.path
+      asked.push(to)
+      const nodes = [{ iid: '4', title: 'T', updatedAt: '2026-01-01T00:00:00Z', sourceBranch: 'a', diffHeadSha: H, sourceProjectId: 500, targetProjectId: 500 }]
+      return { data: { project: to === 'new-group/new-name' ? { mergeRequests: { pageInfo: { hasNextPage: false }, nodes } } : null } }
+    })
+  const found = await gitlab(renamed({ path_with_namespace: 'new-group/new-name' }).transport).pullRequestsForBranches!(ref, ['a', 'b'])
+  assert.deepEqual(found.get('a')!.map((p) => p.ref), [{ ...ref, number: 4 }])
+  assert.deepEqual([found.get('b'), asked], [[], [ref.path, 'new-group/new-name']])
+  await assert.rejects(gitlab(renamed(undefined).transport).pullRequestsForBranches!(ref, ['a']), /answered 404/)
+})
