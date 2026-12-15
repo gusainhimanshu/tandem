@@ -52,6 +52,18 @@ _Avoid_: Scan, job, auto-review (as a noun)
 An agent's stated stance on a pull request, written as text. It is not a verdict.
 _Avoid_: Agent verdict, vote
 
+**Own pull request**:
+A pull request whose author is the account the person is signed in to the host with. Agents working under that account open such pull requests.
+_Avoid_: Self-authored PR, my PR
+
+**Merge**:
+Putting a pull request's commits into its target branch on the host. In Tandem only a person does it, with the Merge button, and only on their own pull request.
+_Avoid_: Land, ship, accept
+
+**Send-back**:
+A person's request for changes on their own pull request, posted as their comment and kept for the agent working on that branch to read. It is not a verdict.
+_Avoid_: Change request (that is the verdict), feedback, rejection
+
 **Allowance**:
 A person's one-off permission for an agent to approve one pull request at its current head.
 _Avoid_: Grant, override
