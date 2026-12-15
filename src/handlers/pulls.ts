@@ -547,8 +547,10 @@ export function forTab(deps: Deps, pulls: Pick<ReturnType<typeof createPulls>, '
     const ref = checkRef(input)
     const whole = answer.complete && answer.filesProblem === undefined
     if (whole) shown.add(shownKey(ref, pr.head.sha))
-    if (pr.state !== 'open') await openRequests(deps, ref, pr, false) // a closed pull request's requests end here
-    if (pr.state !== 'open' || pr.author === '' || pr.author !== answer.me) return answer
+    if (pr.state !== 'open' || pr.author === '' || pr.author !== answer.me) {
+      await openRequests(deps, ref, pr, false) // every read ends what has ended, here a closed pull request's requests
+      return answer
+    }
     const host = HOST_NAMES[ref.kind]
     const merging: Merging & { chosen?: string } = await (await adapterFor(ref)).merging(ref, pr).catch((error) => {
       const why = error instanceof HostError ? error.message : `${host} gave no reason.`

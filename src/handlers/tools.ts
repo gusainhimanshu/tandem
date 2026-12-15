@@ -66,13 +66,11 @@ export function createTools(deps: Deps, adapterFor: (repo: Repo) => Promise<Host
   // The person's open send-backs for this pull request, for an agent in a local workspace of its repository on its branch
   // (by what git says in that folder now), never for a fork's or a closed one. Fails closed: no match, no request. Only
   // what the person's own send-back stored is ever given; nothing is read back from the host.
-  async function fromThePerson(ticket: Ticket, ref: PullRequestRef, pr: PullRequest): Promise<{ at: number; headSha: string; text: string }[]> {
-    if (pr.state !== 'open') {
-      await openRequests(deps, ref, pr, false) // they end here
-      return []
-    }
-    if (pr.fromFork || !ticket.terminalId || !ticket.workspaceId) return []
-    if ((await openRequests(deps, ref, pr, false)).length === 0) return []
+  // Every read ends what has ended (closed, or the head moved after an agent read it), whoever reads, so a head that comes
+  // back later brings nothing back. A move that no read of Tandem's ever saw cannot be seen from the host's state.
+  async function fromThePerson(ticket: Ticket, ref: PullRequestRef, pr: PullRequest, isReview: boolean): Promise<{ at: number; headSha: string; text: string }[]> {
+    const open = await openRequests(deps, ref, pr, false)
+    if (open.length === 0 || isReview || pr.state !== 'open' || pr.fromFork || !ticket.terminalId || !ticket.workspaceId) return []
     const id = ticket.workspaceId
     // Orca's hooks may name a workspace <repository id>::<path>, not by the id workspace.list gives.
     const ws = (await deps.workspaces()).find((w) => (w.hostId === null || w.hostId === 'local') && (w.id === id || id.endsWith(`::${w.path}`)))
@@ -108,7 +106,7 @@ export function createTools(deps: Deps, adapterFor: (repo: Repo) => Promise<Host
         const { agentsMayApprove: _, allowanceUntil: __, review: ___, ...read } = await pulls.get({ ref })
         // A review's next calls are bound to the run's own ref, so its agent gets that address: the host gives the new one of a renamed repository.
         if (i.run !== undefined) read.pr = { ...read.pr, url: `https://${ref.host}/${ref.path}/${STYLE[ref.kind]}/${ref.number}` }
-        const asked = isReview ? [] : await fromThePerson(ticket, ref, read.pr)
+        const asked = await fromThePerson(ticket, ref, read.pr, isReview)
         return text((asked.length > 0 ? PERSON + JSON.stringify({ fromThePerson: asked }) + '\n' : '') + DATA + JSON.stringify(read))
       }
       case 'tandem_get_diff': {

@@ -3,8 +3,8 @@
 import type { Json } from '../core/deps.ts'
 import { parsePatch } from '../core/diff.ts'
 import { readMarker } from '../core/marker.ts'
-import type { ChangedFile, Comment, PullRequestRef, Repo, Row, Thread, Verdict } from '../core/model.ts'
-import { countChecks, type HostAdapter, type MakeAdapter, type OpenPull } from './adapter.ts'
+import type { ChangedFile, Checks, Comment, PullRequestRef, Repo, Row, Thread, Verdict } from '../core/model.ts'
+import { countChecks, refusedByHost, type HostAdapter, type MakeAdapter, type OpenPull } from './adapter.ts'
 import { CONTEXT, THREAD_PAGES } from './github.ts'
 import { HostError, type Request, type Response, type Transport } from './transport.ts'
 
@@ -110,7 +110,7 @@ function waitFor({ status, headers }: Response): number | undefined {
 
 // GitLab's own words for a refusal, so the person sees it as it is: on one line, at most 300 characters.
 function refusal({ status, body }: Response): string {
-  if (![400, 403, 409, 422].includes(status)) return ''
+  if (![400, 401, 403, 405, 406, 409, 422].includes(status)) return ''
   let json: any
   try {
     json = JSON.parse(body)
@@ -504,9 +504,15 @@ export const gitlab: MakeAdapter = (transport: Transport): HostAdapter => {
       const [project, mr] = await Promise.all([get(projectPath(ref)), get(mrPath(ref))])
       const method = str(project?.merge_method)
       const ways = Object.hasOwn(METHODS, method) ? [{ id: method, words: METHODS[method]! + (mr?.squash_on_merge === true ? ', squashed first' : '') }] : []
+      // Only null means none. A pipeline for another commit (a merged results pipeline runs on a merge commit) or a field
+      // left out (an account that may not view pipelines) is unknown, and unknown is never "no checks".
       const pipeline = mr?.head_pipeline
       // The head pipeline, if it is the head's: one pipeline, counted as one check.
-      const checks = !pipeline || str(pipeline.sha) !== pr.head.sha ? { failed: 0, running: 0, passed: 0 } : countChecks([{ state: pipeline.status }])
+      const checks: Checks =
+        pipeline === null ? { failed: 0, running: 0, passed: 0 }
+        : !pipeline || typeof pipeline !== 'object' ? { problem: 'GitLab did not show this merge request’s pipeline.' }
+        : str(pipeline.sha) !== pr.head.sha ? { problem: 'GitLab’s latest pipeline here is not for this commit (a merged results pipeline, perhaps), so Tandem cannot say.' }
+        : countChecks([{ state: pipeline.status }])
       const off = project?.merge_trains_enabled === true
         ? `${pr.base.branch} merges through GitLab's merge queue. Tandem does not add to a queue: merge on GitLab.`
         : ways.length === 0 ? `GitLab names a way to merge that Tandem does not know (${/^[a-z_]{1,40}$/.test(method) ? method : 'none'}). Merge on GitLab.` : undefined
@@ -520,15 +526,16 @@ export const gitlab: MakeAdapter = (transport: Transport): HostAdapter => {
       const path = mrPath(ref)
       if (!SHA.test(headSha)) throw new HostError('refused: not a commit SHA')
       if (!Object.hasOwn(METHODS, way)) throw new HostError('refused: not a way to merge on GitLab')
+      await supported() // a read: failing here sends nothing
       let answer: any
       try {
         answer = (await send({ method: 'PUT', path: `${path}/merge`, body: { sha: headSha } })).json
       } catch (error) {
-        if (!(error instanceof HostError)) throw error
-        if (error.code === 'timeout') return { outcome: 'pending' }
-        if (error.status < 400 || error.status >= 500 || error.status === 429 || !error.message.endsWith(`answered ${error.status}`)) throw error
+        if (!refusedByHost(error)) return { outcome: 'pending' } // sent, and no clear answer
+        // GitLab's own words come first; only a refusal with none gets its reason from detailed_merge_status.
+        if (!(error as HostError).message.endsWith(`answered ${(error as HostError).status}`) || (error as HostError).status === 429) throw error
         const status = await get(path).then((m) => m?.detailed_merge_status, () => undefined)
-        throw new HostError(`GitLab did not merge it. ${whyNotMerged(status)}`, error.status)
+        throw new HostError(`GitLab did not merge it. ${whyNotMerged(status)}`, (error as HostError).status)
       }
       return answer?.state === 'merged' ? { outcome: 'merged', head: headSha } : { outcome: 'pending' }
     },

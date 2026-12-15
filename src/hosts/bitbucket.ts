@@ -88,7 +88,6 @@ function appliesAsWritten(code: string[]): boolean {
 const VERDICTS: Record<string, Verdict> = { approved: 'approved', changes_requested: 'changes_requested' }
 const STATUSES: Record<string, ChangedFile['status']> = { added: 'added', removed: 'deleted', renamed: 'renamed' }
 
-// Bitbucket's own words for a refusal, on one line, at most 300 characters.
 // A target branch's merge strategies, in the bar's words. One Tandem has no words for is not offered.
 const STRATEGIES: Record<string, string> = {
   merge_commit: 'a merge commit',
@@ -100,6 +99,7 @@ const STRATEGIES: Record<string, string> = {
 }
 export const STATUS_PAGES = 2 // of 100 build statuses
 
+// Bitbucket's own words for a refusal, on one line, at most 300 characters.
 function refusal(text: string): string {
   try {
     const words = str(JSON.parse(text)?.error?.message).replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 300)
@@ -409,15 +409,16 @@ export const bitbucket: MakeAdapter = (transport: Transport): HostAdapter => {
     async merge(ref, headSha, way) {
       if (!SHA.test(headSha)) throw new HostError('refused: not a commit SHA')
       if (!Object.hasOwn(STRATEGIES, way)) throw new HostError('refused: not a way to merge on Bitbucket')
-      const response = await transport({ method: 'POST', path: `${prPath(ref)}/merge`, body: { merge_strategy: way } }).catch((error) => {
-        if (error instanceof HostError && error.code === 'timeout') return null
-        throw error
-      })
-      if (response === null || response.status === 202 || response.status === 555) return { outcome: 'pending' }
-      if (response.status < 200 || response.status > 299) {
-        const words = [400, 403, 405, 409, 422].includes(response.status) ? refusal(response.body) : ''
+      // The merge takes no commit, so Tandem's own read is the only guard: the head is read as the last thing before the
+      // call, and nothing else is awaited between them. What stays open is T16's Bitbucket window.
+      await stillAt(ref, headSha)
+      const response = await transport({ method: 'POST', path: `${prPath(ref)}/merge`, body: { merge_strategy: way } }).catch(() => null)
+      // Sent: only a 4xx, or 503 (Bitbucket could not check its queue, so it did not merge), is a refusal.
+      if (response !== null && ((response.status >= 400 && response.status < 500) || response.status === 503)) {
+        const words = refusal(response.body)
         throw new HostError(`Bitbucket POST ${prPath(ref)}/merge answered ${response.status}${words}`, response.status)
       }
+      if (response === null || response.status < 200 || response.status > 299 || response.status === 202) return { outcome: 'pending' }
       let pr: any
       try {
         pr = JSON.parse(response.body)

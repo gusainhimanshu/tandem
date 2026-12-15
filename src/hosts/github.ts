@@ -2,7 +2,7 @@
 // threads, comment, editComment, context, approve, requestChanges, awaitingMyReview. Calls are the ones docs/domain.md names.
 import type { Json } from '../core/deps.ts'
 import type { Anchor, ChangedFile, Checks, Comment, PullRequest, PullRequestRef, Repo, Row, Thread, Verdict } from '../core/model.ts'
-import { countChecks, type HostAdapter, type MakeAdapter, type OpenPull } from './adapter.ts'
+import { countChecks, refusedByHost, type HostAdapter, type MakeAdapter, type OpenPull } from './adapter.ts'
 import { HostError, type Request, type Response, type Transport } from './transport.ts'
 
 const API = 'https://api.github.com'
@@ -419,8 +419,8 @@ export const github: MakeAdapter = (transport: Transport): HostAdapter => {
       const answer = await send({ method: 'PUT', path: `${prPath(ref)}/merge`, body: { sha: headSha, merge_method: way } }).then(
         (r) => r.json,
         (error) => {
-          if (error instanceof HostError && error.code === 'timeout') return null // sent, no answer: GitHub has not said
-          throw error
+          if (refusedByHost(error)) throw error
+          return null // sent, and no clear answer: GitHub has not said
         }
       )
       return answer?.merged === true ? { outcome: 'merged', head: headSha } : { outcome: 'pending' }

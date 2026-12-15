@@ -37,6 +37,8 @@ test('checks: failed, running and passed by state; STARTUP_FAILURE, STALE, COMPL
   assert.deepEqual(countChecks([{ state: 'NEUTRAL' }, { state: 'SKIPPED' }, { state: 'successful' }]), { failed: 0, running: 0, passed: 3 })
   assert.deepEqual(countChecks([{ state: 'INPROGRESS' }, { state: 'running' }, { state: 'EXPECTED' }, { state: 'manual' }]), { failed: 0, running: 4, passed: 0 })
   assert.deepEqual(countChecks([]), { failed: 0, running: 0, passed: 0 })
+  // CheckStatusState REQUESTED: "The check suite or run has been requested" (GitHub's schema): not started, so running.
+  assert.deepEqual(countChecks([{ state: 'REQUESTED', count: 2 }]), { failed: 0, running: 2, passed: 0 })
 })
 
 // ---- GitHub ----
@@ -135,14 +137,16 @@ test("GitLab: one way, the project's method, in words; ', squashed first' follow
   assert.match(unknown.off!, /does not know \(semi_linear_x\)/)
 })
 
-test("GitLab: merge trains turn Merge off; the head pipeline is the checks, and another commit's is none", async () => {
+test("GitLab: merge trains turn Merge off; the head pipeline is the checks; only no pipeline is none, another commit's or a hidden one is unknown", async () => {
   assert.equal((await gitlab(gl({ project: { merge_trains_enabled: true } }).transport).merging(glRef, pr())).off, "main merges through GitLab's merge queue. Tandem does not add to a queue: merge on GitLab.")
   const checks = async (head_pipeline: unknown) => (await gitlab(gl({ mr: { head_pipeline } }).transport).merging(glRef, pr())).checks
   assert.deepEqual(await checks({ sha: H, status: 'failed' }), { failed: 1, running: 0, passed: 0 })
   assert.deepEqual(await checks({ sha: H, status: 'running' }), { failed: 0, running: 1, passed: 0 })
   assert.deepEqual(await checks({ sha: H, status: 'success' }), { failed: 0, running: 0, passed: 1 })
   assert.deepEqual(await checks(null), { failed: 0, running: 0, passed: 0 })
-  assert.deepEqual(await checks({ sha: OTHER, status: 'success' }), { failed: 0, running: 0, passed: 0 })
+  assert.match((await checks({ sha: OTHER, status: 'failed' }) as { problem: string }).problem, /not for this commit/, 'a merged results pipeline')
+  const hidden = await gitlab(fake((call) => (call === `GET ${P}` ? { merge_method: 'merge' } : call === `GET ${M}` ? { squash_on_merge: false } : undefined)).transport).merging(glRef, pr())
+  assert.match((hidden.checks as { problem: string }).problem, /did not show/, 'a field left out: an account that may not view pipelines')
 })
 
 test('GitLab: the merge sends only the head; merged when GitLab says merged; no answer is pending', async () => {
@@ -196,12 +200,16 @@ test('GitLab: each detailed_merge_status value gives its sentence, and an unknow
 const bbRef = { kind: 'bitbucket' as const, host: 'bitbucket.org', path: 'w/r', number: 7 }
 const R = '/repositories/w/r'
 const B = `${R}/pullrequests/7`
-function bb(over: { branch?: object; statuses?: unknown; merge?: unknown } = {}) {
+// `head`: what Bitbucket gives as the pull request's source commit at each read; `step` counts the calls made so far.
+function bb(over: { branch?: object; statuses?: unknown; merge?: unknown; head?: (step: number) => string } = {}) {
+  let step = 0
   return fake((call) => {
+    step++
+    if (call === `GET ${B}`) return { id: 7, state: 'OPEN', source: { commit: { hash: (over.head?.(step) ?? H).slice(0, 12) } } }
     if (call === `GET ${R}/refs/branches/main`) return { merge_strategies: ['merge_commit', 'squash', 'fast_forward', 'octopus'], default_merge_strategy: 'squash', ...over.branch }
     if (call === `GET ${B}/statuses`) return over.statuses ?? { values: [] }
     if (call === `POST ${B}/merge`) return over.merge ?? { state: 'MERGED', source: { commit: { hash: H.slice(0, 12) } } }
-    if (call === `GET ${B}/commits`) return { values: [{ hash: OTHER }] }
+    if (call === `GET ${B}/commits`) return { values: [{ hash: H }, { hash: OTHER }] }
   })
 }
 
@@ -231,8 +239,78 @@ test('Bitbucket: the merge sends the strategy; its 12-character name of the name
 })
 
 test("Bitbucket: 202, 555 and no answer are pending, never merged; a refusal keeps Bitbucket's words", async () => {
-  for (const merge of [json(202, { task_id: 'x' }), json(555, {}), timeout(), { state: 'OPEN' }])
-    assert.deepEqual(await bitbucket(bb({ merge }).transport).merge(bbRef, H, 'merge_commit'), { outcome: 'pending' })
+  const unparsed: Response = { status: 200, headers: {}, body: '<html>' }
+  for (const merge of [json(202, { task_id: 'x' }), json(555, {}), json(500), json(502), json(504), unparsed, timeout(), new HostError('POST api.bitbucket.org failed: socket hang up'), { state: 'OPEN' }])
+    assert.deepEqual(await bitbucket(bb({ merge }).transport).merge(bbRef, H, 'merge_commit'), { outcome: 'pending' }, JSON.stringify(merge))
+  await assert.rejects(bitbucket(bb({ merge: json(503, { type: 'error', error: { message: 'Merge queue could not be checked' } }) }).transport).merge(bbRef, H, 'merge_commit'), /503: Merge queue could not be checked/, '503: it could not check its queue, so it did not merge')
   await assert.rejects(bitbucket(bb({ merge: json(400, { type: 'error', error: { message: 'You can\'t merge until you resolve all merge checks.' } }) }).transport).merge(bbRef, H, 'merge_commit'), /400: You can't merge until/)
   await assert.rejects(bitbucket(bb().transport).merge(bbRef, H, 'octopus'), /not a way to merge/)
+})
+
+// ---- Once the merge call is out, anything short of a clear answer is pending ----
+
+test('GitHub and GitLab: a lost gh or glab connection, a 500, 502 or 504, or a 200 Tandem cannot read is pending; a 4xx is a refusal', async () => {
+  const unparsed: Response = { status: 200, headers: {}, body: '<html>' }
+  // gh and glab exit 1 with no HTTP answer when the connection drops: the transport's own error, no timeout code.
+  const lost = new HostError('gh api PUT failed (exit 1)')
+  for (const merge of [json(500), json(502), json(504), unparsed, lost, timeout()]) {
+    assert.deepEqual(await github(gh({ merge }).transport).merge(ghRef, H, 'merge'), { outcome: 'pending' }, `GitHub ${JSON.stringify(merge)}`)
+    assert.deepEqual(await gitlab(gl({ merge }).transport).merge(glRef, H, 'merge'), { outcome: 'pending' }, `GitLab ${JSON.stringify(merge)}`)
+  }
+  await assert.rejects(github(gh({ merge: json(422, { message: 'Merge method squash is not allowed' }) }).transport).merge(ghRef, H, 'squash'), /422: Merge method squash is not allowed/)
+})
+
+test('a lost connection through the real gh transport is pending', async () => {
+  const { cliTransport } = await import('./transport.ts')
+  const run = async () => ({ code: 1, stdout: '', stderr: 'error connecting to api.github.com' })
+  const host = fake(() => undefined)
+  const transport: Transport = async (r) => (r.method === 'PUT' ? cliTransport(run as any, 'gh', 'github.com')(r) : host.transport(r))
+  assert.deepEqual(await github(transport).merge(ghRef, H, 'merge'), { outcome: 'pending' })
+})
+
+test("GitLab: a 405 with GitLab's own words keeps them; only a refusal with none gets detailed_merge_status", async () => {
+  await assert.rejects(gitlab(gl({ merge: json(405, { message: 'Branch cannot be merged' }), status: 'mergeable' }).transport).merge(glRef, H, 'merge'), /405: Branch cannot be merged/)
+  await assert.rejects(gitlab(gl({ merge: json(405, {}), status: 'mergeable' }).transport).merge(glRef, H, 'merge'), /GitLab says it can be merged, but refused/)
+})
+
+test('GitLab: the version read before the merge failing is a refusal and sends nothing', async () => {
+  const sent: Request[] = []
+  const adapter = gitlab(async (r) => (sent.push(r), r.path === '/version' ? json(500) : json(200, { state: 'merged' })))
+  await assert.rejects(adapter.merge(glRef, H, 'merge'))
+  assert.equal(sent.filter((r) => r.method === 'PUT').length, 0)
+})
+
+test("Bitbucket: the head is read as the last thing before the merge; a push at any earlier step is refused and nothing is sent", async () => {
+  const { merge } = await import('../core/actions.ts')
+  // Steps of one merge, in order: the pull request and the account, the branch and statuses (merging), then the last read.
+  // A head that moves at read n means every read from n on gives OTHER.
+  const pull = (head: string) => ({ id: 7, state: 'OPEN', author: { account_id: 'me' }, source: { commit: { hash: head.slice(0, 12) }, branch: { name: 'feature' } }, destination: { branch: { name: 'main' }, commit: { hash: B12 } } })
+  const B12 = '2'.repeat(12)
+  // Read 1: actions.merge reads the pull request. Read 2: the last read, after the branch and statuses. A push from read 3 on
+  // lands after the last read: that is T16's window, and it is merged.
+  const expected = ['refused', 'refused', 'merged']
+  for (let pushAt = 1; pushAt <= 3; pushAt++) {
+    let reads = 0
+    const sent: Request[] = []
+    const transport: Transport = async (r) => {
+      sent.push(r)
+      const call = `${r.method} ${r.path.split('?')[0]}`
+      if (call === `GET ${B}`) return json(200, pull(++reads >= pushAt ? OTHER : H))
+      if (call === 'GET /user') return json(200, { account_id: 'me' })
+      if (call === `GET ${B}/commits`) return json(200, { values: [{ hash: H }, { hash: OTHER }] })
+      if (call === `GET ${R}/commit/${B12}`) return json(200, { hash: '2'.repeat(40) })
+      if (call === `GET ${R}/refs/branches/main`) return json(200, { merge_strategies: ['merge_commit'] })
+      if (call === `GET ${B}/statuses`) return json(200, { values: [] })
+      if (call === `GET ${B}/diffstat`) return json(200, { values: [] })
+      if (call === `POST ${B}/merge`) return json(200, { state: 'MERGED', source: { commit: { hash: H.slice(0, 12) } } })
+      return json(404)
+    }
+    const adapter = bitbucket(transport)
+    const outcome = await merge(async () => adapter, bbRef, H, 'merge_commit', () => true).then((o) => o.outcome, (e) => e.message)
+    const posted = sent.some((r) => r.method === 'POST')
+    if (expected[pushAt - 1] === 'refused') {
+      assert.match(String(outcome), /changed since it was read/, `a push seen at read ${pushAt}`)
+      assert.equal(posted, false, `a push seen at read ${pushAt}: nothing sent`)
+    } else assert.equal(outcome, 'merged', 'a push after the last read')
+  }
 })

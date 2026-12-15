@@ -1,7 +1,7 @@
 // The HostAdapter interface (docs/architecture.md, "One model, three hosts"). Every call is the one
 // named for that host in docs/domain.md; host quirks stay inside the adapter that has them.
 import type { Anchor, ChangedFile, Comment, Merging, MergeOutcome, PullRequest, PullRequestRef, Repo, Row, Thread } from '../core/model.ts'
-import type { Transport } from './transport.ts'
+import { HostError, type Transport } from './transport.ts'
 
 // headSha as the host's list gives it: Bitbucket's has 12 characters.
 export type OpenPull = Row & { headSha: string }
@@ -54,7 +54,8 @@ export type MakeAdapter = (transport: Transport) => HostAdapter
 // Check states of every host, written lower case without '_' (GitHub's IN_PROGRESS, Bitbucket's INPROGRESS). A state in
 // neither list (failure, error, timed out, cancelled, stopped, action required, GitHub's STARTUP_FAILURE, STALE and
 // COMPLETED, and any other) is counted as failed, never as passed: "all passed" is said only when each one is known to have passed.
-const RUNNING = new Set('pending queued inprogress waiting expected created manual running preparing scheduled waitingforresource'.split(' '))
+// GitHub's REQUESTED: "The check suite or run has been requested" (CheckStatusState), not started yet.
+const RUNNING = new Set('requested pending queued inprogress waiting expected created manual running preparing scheduled waitingforresource'.split(' '))
 const PASSED = new Set('success successful neutral skipped'.split(' '))
 export function countChecks(states: { state: unknown; count?: unknown }[]): { failed: number; running: number; passed: number } {
   const out = { failed: 0, running: 0, passed: 0 }
@@ -65,3 +66,7 @@ export function countChecks(states: { state: unknown; count?: unknown }[]): { fa
   }
   return out
 }
+
+// After a merge call has been sent, only a host's 4xx answer is a refusal. Anything else (no answer, a lost gh or glab
+// connection, a 5xx, a 2xx Tandem cannot read) may have merged, so it is "the host has not said", never "refused".
+export const refusedByHost = (error: unknown): boolean => error instanceof HostError && error.status >= 400 && error.status < 500
