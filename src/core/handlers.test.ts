@@ -499,3 +499,118 @@ test('review.open: a look-alike letter (the Kelvin sign) in a repository name is
   await assert.rejects(pulls.open({ ref: { ...ref, path: 'o/k8s' } }), /as a local project first/)
   assert.deepEqual(opened, [])
 })
+
+test('a 300-file pull request reads its file list once per head: pr.get reads it, pr.file reuses it for that head only', async () => {
+  const many = Array.from({ length: 300 }, (_, i) => ({ path: `f${i}.ts`, status: 'modified' as const, additions: 1, deletions: 0, patch: '@@ -1,0 +1,1 @@\n+x' }))
+  let head = HEAD
+  let reads = 0
+  let fail = false
+  const adapter = fakeAdapter({
+    files: async () => {
+      reads++
+      if (fail) throw new HostError('github.com answered 502')
+      return { files: many, complete: true }
+    },
+    pullRequest: async (r) => ({ ref: r, title: 'Big', head: { sha: head, branch: 'b' }, base: { sha: 'd'.repeat(40), branch: 'main' } }) as never,
+  })
+  const { deps } = fakeDeps([])
+  const pulls = createPulls(deps, async () => adapter)
+  await pulls.get({ ref })
+  for (const f of many) await pulls.file({ ref, path: f.path, head })
+  assert.equal(reads, 1, 'one list read for the screen and its 300 files')
+  await assert.rejects(pulls.file({ ref, path: 'f0.ts', head: 'e'.repeat(40) }), /moved since this screen was read/)
+  assert.equal(reads, 2, 'another head is read again, not answered from the kept list, and not served: the host is at another head')
+  await pulls.file({ ref, path: 'f0.ts' })
+  assert.equal(reads, 3, 'a caller that names no head (an agent tool) reads the list')
+  await pulls.file({ ref: { ...ref, number: 8 }, path: 'f0.ts', head })
+  assert.equal(reads, 4, 'nothing is reused across pull requests')
+  head = 'f'.repeat(40)
+  await pulls.get({ ref }) // a Refresh: read again, for the new head
+  await pulls.file({ ref, path: 'f1.ts', head })
+  assert.equal(reads, 5)
+  fail = true
+  const out = await pulls.get({ ref })
+  assert.equal(out.filesProblem, 'github.com answered 502')
+  fail = false
+  await pulls.file({ ref, path: 'f1.ts', head })
+  assert.equal(reads, 7, 'after a failed read nothing is kept: the next file reads the list')
+})
+
+test('pr.get with a file list the host cannot give: no files, incomplete, the host\'s reason, and the rest is still read', async () => {
+  const { deps } = fakeDeps([])
+  const out = await createPulls(deps, async () =>
+    fakeAdapter({ files: async () => { throw new HostError('Bitbucket could not list the changed files in time (555): the pull request is too large. Open it on the host.', 555) } })
+  ).get({ ref })
+  assert.deepEqual([out.files, out.complete, out.filesProblem], [[], false, 'Bitbucket could not list the changed files in time (555): the pull request is too large. Open it on the host.'])
+  assert.equal(out.pr.title, 'Fix it')
+  assert.equal(out.me, 'me')
+})
+
+test('pr.get reads the head, then the list, then the head again: a push between them makes the list unreadable, never the old list under the new head', async () => {
+  const order: string[] = []
+  let head = HEAD
+  const adapter = fakeAdapter({
+    pullRequest: async (r) => (order.push(`head ${head.slice(0, 1)}`), { ref: r, title: 'T', head: { sha: head, branch: 'b' }, base: { sha: 'd'.repeat(40), branch: 'main' } }) as never,
+    files: async () => {
+      order.push('list')
+      head = 'e'.repeat(40) // a push lands while the list is read
+      return { files: [{ path: 'a.ts', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1,0 +1,1 @@\n+x' }], complete: true }
+    },
+  })
+  const pulls = createPulls(fakeDeps([]).deps, async () => adapter)
+  const out = await pulls.get({ ref })
+  assert.deepEqual(order, ['head c', 'list', 'head e'], 'the list is read after the head, and the head again after it')
+  assert.deepEqual([out.files, out.complete, out.filesProblem], [[], false, 'The pull request changed while its files were read. Try again.'])
+  // The tester's sequence: the screen asks for a file of the head it drew; the host is at the new head now.
+  order.length = 0
+  await assert.rejects(pulls.file({ ref, path: 'a.ts', head: HEAD }), /moved since this screen was read\. Refresh to see it/)
+  assert.deepEqual(order, ['head e', 'list', 'head e'], 'nothing was kept for that head: head, list, head again, and the new head\'s code is not served under the old one')
+})
+
+test('the kept file lists are bounded by size as well as by count, and the agent tools keep none', async () => {
+  const patch = '@@ -1,0 +1,1 @@\n+' + 'x'.repeat(1000)
+  let reads = 0
+  const adapter = fakeAdapter({ files: async () => (reads++, { files: [{ path: 'a.ts', status: 'modified', additions: 1, deletions: 0, patch }], complete: true }) })
+  const small = createPulls(fakeDeps([]).deps, async () => adapter, undefined, { LIST_BYTES: 1000 })
+  await small.get({ ref })
+  await small.file({ ref, path: 'a.ts', head: HEAD })
+  assert.equal(reads, 2, 'a list larger than the bound is not kept')
+  reads = 0
+  const none = createPulls(fakeDeps([]).deps, async () => adapter, undefined, { LISTS: 0 })
+  await none.get({ ref })
+  await none.file({ ref, path: 'a.ts', head: HEAD })
+  assert.equal(reads, 2, 'LISTS 0 keeps nothing (the agent tools)')
+})
+
+test('pr.file for a head with no list kept: served only when the head is the same before and after the list read', async () => {
+  let head = HEAD
+  let reads = 0
+  const content = () => (head === HEAD ? '+aaaa 0' : '+bbbb 0')
+  const adapter = fakeAdapter({
+    pullRequest: async (r) => ({ ref: r, title: 'T', head: { sha: head, branch: 'b' }, base: { sha: 'd'.repeat(40), branch: 'main' } }) as never,
+    files: async () => {
+      reads++
+      const list = { files: [{ path: 'a.ts', status: 'modified' as const, additions: 1, deletions: 0, patch: `@@ -1,0 +1,1 @@\n${content()}` }], complete: true }
+      if (reads === 1) head = 'e'.repeat(40) // a push during the first list read
+      return list
+    },
+  })
+  const pulls = createPulls(fakeDeps([]).deps, async () => adapter)
+  await assert.rejects(pulls.file({ ref, path: 'a.ts', head: HEAD }), /moved/, 'H1 asked, the host moved during the read: refused, not H1\'s name on H2\'s code')
+  const ok = await pulls.file({ ref, path: 'a.ts', head: 'e'.repeat(40) })
+  assert.deepEqual(ok.rows.map((r) => r.text), ['bbbb 0'], 'the head on screen, unchanged during the read: served')
+  const noHead = await pulls.file({ ref, path: 'a.ts' })
+  assert.deepEqual(noHead.rows.map((r) => r.text), ['bbbb 0'], 'the agent tools name no head: the list as it is now, as before')
+})
+
+test('pr.get: when only the second head read fails, the files are withheld and that is what it says, not a push', async () => {
+  let n = 0
+  const adapter = fakeAdapter({
+    pullRequest: async (r) => {
+      if (n++ === 1) throw new HostError('github.com answered 502')
+      return { ref: r, title: 'T', head: { sha: HEAD, branch: 'b' }, base: { sha: 'd'.repeat(40), branch: 'main' } } as never
+    },
+  })
+  const out = await createPulls(fakeDeps([]).deps, async () => adapter).get({ ref })
+  assert.deepEqual([out.files, out.filesProblem], [[], 'The head could not be checked again after its files were read, so they are not shown. Try again.'])
+})
