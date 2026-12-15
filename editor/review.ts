@@ -126,6 +126,7 @@ export function placeFor(d: Draft, path: string, rows: Row[]): number {
 export type Tab = {
   ref?: PullRequestRef
   head?: string // the head on screen
+  open?: boolean // the pull request on screen is open: only then is there anything to decide
   host?: { head: string; seq: number } // the head the host named in the read that began last (see heard)
   seq: number // counts reads of the pull request, in the order they began
   changed: boolean // a pr.changed arrived since the screen was drawn
@@ -168,8 +169,10 @@ function heard(t: Tab, head: string, seq: number): boolean {
   t.host = { head, seq }
   return moved
 }
-const waits = new WeakMap<Env, ReturnType<typeof setTimeout>>()
+type Timer = ReturnType<typeof setTimeout> & { unref?: () => void }
+const waits = new WeakMap<Env, { quiet?: Timer; max?: Timer }>()
 export const PROBE_WAIT_MS = 300 // a review run posts several changes in a row: one look at the host for them
+export const PROBE_MAX_MS = 2000 // but events that keep coming faster than that do not put the look off for ever
 const sameRef = (a: PullRequestRef | undefined, b: PullRequestRef) =>
   !!a && a.host === b.host && a.path.toLowerCase() === b.path.toLowerCase() && a.number === b.number
 
@@ -181,10 +184,26 @@ export function changed(env: Env, ref: PullRequestRef): void {
   t.changed = true
   t.seen++
   if (!t.ready) return // during the first load: the notice comes once the screen is drawn
-  clearTimeout(waits.get(env))
-  const w = setTimeout(() => void probe(env), PROBE_WAIT_MS) as ReturnType<typeof setTimeout> & { unref?: () => void }
-  w.unref?.()
-  waits.set(env, w)
+  drawNote(env) // at once: a burst of events faster than the wait still says it changed
+  lookSoon(env)
+}
+// A look at the host's head once things have been quiet for PROBE_WAIT_MS, and PROBE_MAX_MS after the first ask at the latest.
+function lookSoon(env: Env) {
+  const w = waits.get(env) ?? (waits.set(env, {}), waits.get(env)!)
+  const look = () => {
+    clearTimeout(w.quiet)
+    clearTimeout(w.max)
+    w.quiet = w.max = undefined
+    void probe(env)
+  }
+  const timer = (ms: number) => {
+    const t = setTimeout(look, ms) as Timer
+    t.unref?.() // never keeps a test process alive
+    return t
+  }
+  clearTimeout(w.quiet)
+  w.quiet = timer(PROBE_WAIT_MS)
+  w.max ??= timer(PROBE_MAX_MS)
 }
 async function probe(env: Env) {
   const t = tabOf(env)
@@ -193,7 +212,7 @@ async function probe(env: Env) {
   try {
     const head = ((await env.request('pr.get', { ref: t.ref })) as PrAnswer).pr.head.sha
     // A later read has answered already. If the two disagree they cannot be put in order: look once more.
-    if (t.host && seq < t.host.seq) return void (head !== t.host.head && changed(env, t.ref!))
+    if (t.host && seq < t.host.seq) return void (head !== t.host.head && lookSoon(env)) // not an event: the notice does not say "changed"
     if (heard(t, head, seq)) t.seen++ // the head moved: a Refresh that is reading reads again
     t.gate?.()
   } catch {
@@ -206,7 +225,8 @@ function drawNote(env: Env, status?: string) {
   const n = t.note
   if (!n) return
   const newer = newerOf(t)
-  const sig = `${t.head}|${newer}|${t.changed}|${t.look}|${status}`
+  const look = t.look && !!t.open // a pull request that is not open has nothing to decide: the press stays owed
+  const sig = `${t.head}|${newer}|${t.changed}|${look}|${status}`
   if (sig === t.noteSig) return
   t.noteSig = sig
   // The focus may be on a button of the notice that is about to be replaced: it goes to its successor, or stays on the notice.
@@ -216,11 +236,11 @@ function drawNote(env: Env, status?: string) {
   if (newer) append(n, [h('strong', {}, 'New commits since you opened this: '), `${short(t.head!)} → ${short(newer)}. Approve and Ask for changes wait until you refresh. `, refreshButton(env, n)])
   else {
     // A head drawn by Refresh that the person has not looked at yet: the verdict controls wait for this second press.
-    if (t.look) append(n, [h('strong', {}, `Now showing ${short(t.head!)}: look at it before you decide. `), decideButton(env), ' '])
-    if (t.changed) append(n, [t.look ? 'It changed again. ' : 'This pull request changed. ', refreshButton(env, n)])
-    else if (status && !t.look) append(n, [status])
+    if (look) append(n, [h('strong', {}, `Now showing ${short(t.head!)}: look at it before you decide. `), decideButton(env), ' '])
+    if (t.changed) append(n, [look ? 'It changed again. ' : 'This pull request changed. ', refreshButton(env, n)])
+    else if (status && !look) append(n, [status])
   }
-  n.setAttribute('class', newer ? 'notice changed moved' : t.look ? 'notice changed look' : t.changed ? 'notice changed' : status ? 'notice changed done' : 'notice changed none')
+  n.setAttribute('class', newer ? 'notice changed moved' : look ? 'notice changed look' : t.changed ? 'notice changed' : status ? 'notice changed done' : 'notice changed none')
   if (inside) {
     const next = findKey(n, active!.getAttribute('data-k') ?? '') as HTMLElement | null
     if (!next) n.setAttribute('tabindex', '-1')
@@ -465,6 +485,18 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
 
   if (pr.state !== 'open') {
     append(acts, [h('p', { class: 'muted' }, `This pull request is ${pr.state}: there is nothing to decide.`)])
+    // What the person was writing in "Ask for changes" is not lost with the box: its text, with no Send, to copy or
+    // discard. If the pull request is opened again, a Refresh brings the box back with it.
+    const kept = tab.asks
+    if (kept?.text.trim()) {
+      const id = `v${++uid}`
+      const area = h('textarea', { id, rows: 3, 'data-k': 'ask', oninput: () => (kept.text = area.value) }) as HTMLTextAreaElement
+      area.value = kept.text
+      const box = h('div', { class: 'box ask' },
+        h('label', { for: id }, `Your request for changes on #${ref.number}, not sent: this pull request is ${pr.state}.`), area,
+        h('div', { class: 'acts' }, h('button', { class: 'btn btn-ghost', type: 'button', onclick: () => ((tab.asks = undefined), box.parentNode?.removeChild(box)) }, 'Discard')))
+      bar.insertBefore(box, bar.childNodes[0] ?? null)
+    }
     return bar
   }
   // Your own pull request: the host decides whether you may, and its answer is shown as it comes.
@@ -479,6 +511,7 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
     const off = phaseOf(tab) !== 'fresh'
     setText(why, whyNot(tab))
     for (const b of [ask, sendBtn, onceBtn]) if (b) (b as HTMLButtonElement).disabled = off
+    if (askArea) askArea.readOnly = tab.sending // what is typed after Send would go with the box: it waits for the answer
     ;(approve as HTMLButtonElement).disabled = off || (tab.verdict?.kind === 'approve' && tab.verdict.head === head)
   }
   // Every send from the bar: in the fresh phase only, one at a time, and a Refresh waits for it and reads what it changed.
@@ -544,6 +577,7 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
   // Ask for changes needs text: a box opens above the bar.
   let form: HTMLElement | null = null
   let sendBtn: HTMLElement | null = null
+  let askArea: HTMLTextAreaElement | null = null
   const ask = h('button', {
     class: 'btn btn-secondary', type: 'button', 'aria-expanded': 'false',
     onclick: () => void (phaseOf(tab) === 'fresh' && openAsk()),
@@ -555,6 +589,7 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
       kept.open = true
       const area = h('textarea', { id, rows: 3, 'data-k': 'ask', oninput: () => (kept.text = area.value) }) as HTMLTextAreaElement
       area.value = kept.text
+      askArea = area
       sendBtn = h('button', { class: 'btn btn-secondary', type: 'submit' }, 'Send: ask for changes')
       const err = h('p', { class: 'err', role: 'alert' })
       const send = async (e?: Event) => {
@@ -733,13 +768,17 @@ async function refresh(env: Env, at: HTMLElement, button: HTMLButtonElement, any
   const view = env.doc.defaultView
   const y = view?.scrollY ?? 0
   const newHead = loaded.data.pr.head.sha
-  if (newHead !== tab.head) tab.look = true // a head this person has not seen: 'look' until they press "Decide on <head>"
+  const state = loaded.data.pr.state
+  // A head this person has not seen, or verdict controls that were not there (it was merged or closed, and is open
+  // again): 'look' until they press "Decide on <head>".
+  if (newHead !== tab.head || (tab.open === false && state === 'open')) tab.look = true
+  const status = `Refreshed. ${newHead === tab.head ? 'Still at' : 'Now showing'} ${short(newHead)}.${state === 'open' ? '' : ` This pull request is ${state}.`}`
   tab.refreshing = false
   const nodes = render(env, tab.ref!, loaded)
   env.root.replaceChildren()
   append(env.root, nodes)
   view?.scrollTo?.(0, y)
-  drawNote(env, `Refreshed. Still at ${short(newHead)}.`)
+  drawNote(env, status)
   if (key) {
     // The focus goes back where the person was. A Refresh button that is gone after the swap (the notice's) hands it
     // to the one in the header. A control that is off now (a verdict control at a new head) cannot take it: the
@@ -769,6 +808,7 @@ function render(env: Env, ref: PullRequestRef, loaded: Loaded): Node[] {
   const now = env.now ?? Date.now
   const { data } = loaded
   tab.head = data.pr.head.sha
+  tab.open = data.pr.state === 'open'
   heard(tab, tab.head, loaded.seq) // a look that began after this read and named another head still stands: 'stale'
   tab.readable = new Set([...loaded.files].filter(([, got]) => !('failed' in got)).map(([path]) => path))
   const kept = () => keptOf(env)
@@ -913,7 +953,8 @@ function render(env: Env, ref: PullRequestRef, loaded: Loaded): Node[] {
   }
   for (const t of threads) if (!placed.has(t)) loose.appendChild(h('div', { class: 'loose-item' }, t.anchor ? h('p', { class: 'mono muted' }, `${t.anchor.path}:${t.anchor.newLine ?? t.anchor.oldLine ?? ''}${t.outdated ? ' (outdated)' : ''}`) : null, thread(t)))
   const apart = kept().filter((d) => !placedDrafts.has(d))
-  for (const d of apart) loose.appendChild(draftBox(env, d, 'that line changed or is gone since you wrote this'))
+  const unread = (path: string) => { const got = loaded.files.get(path); return !!got && 'failed' in got }
+  for (const d of apart) loose.appendChild(draftBox(env, d, unread(d.path) ? 'its file could not be read, so its line could not be found' : 'that line changed or is gone since you wrote this'))
   if (threads.some((t) => !placed.has(t)) || apart.length) loose.removeAttribute('hidden')
   return screen
 

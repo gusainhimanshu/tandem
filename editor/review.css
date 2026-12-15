@@ -212,7 +212,7 @@ html:has(.notice.changed.moved, .notice.changed:not(.none):not(.done)) { scroll-
   .grid { grid-template-columns: minmax(0, 1fr); }
   .decide { margin: auto -12px -24px; padding: 10px 12px; }
   .decide > .acts { margin-left: 0; }
-  html { scroll-padding-bottom: 200px; } /* the bar wraps to more lines here */
+  html { scroll-padding-bottom: 230px; } /* the bar wraps to more lines here: 212px at 400px wide with a reason beside the buttons */
   html:has(.notice.changed.moved, .notice.changed:not(.none):not(.done)) { scroll-padding-top: 150px; } /* and so does the notice: 117px at 400px wide */
   .result { text-align: left; }
 }
