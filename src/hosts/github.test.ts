@@ -253,3 +253,41 @@ test('threads: a comment with a summary marker says when anyone but its author e
     assert.deepEqual(threads.map((t) => t.comments[0]!.editedByOther), [true, true, true, true, true, undefined], how)
   }
 })
+
+test('awaitingMyReview: one search over every repository; an item that names no pull request of a GitHub repository is left out', async () => {
+  const on = (repository_url: unknown, number: unknown) => ({ repository_url, number, title: 'T', updated_at: '2026-01-01T00:00:00Z' })
+  const { transport, sent } = fake(() => ({
+    items: [
+      on('https://api.github.com/repos/a/b', 1),
+      on('https://api.github.com/repos/c/d.e', 2),
+      { ...on('https://api.github.com/repos/a/b', 8), state: 'closed' },
+      on('https://evil.example/repos/a/b', 3),
+      on('https://api.github.com/repos/a/../b', 4),
+      on('https://api.github.com/repos/a/..', 5),
+      on('https://api.github.com/repos/a/b', '6'),
+      on(undefined, 7),
+      null
+    ]
+  }))
+  const row = (path: string, number: number) => ({ ref: { kind: 'github', host: 'github.com', path, number }, title: 'T', updatedAt: Date.UTC(2026, 0, 1) })
+  assert.deepEqual(await github(transport).awaitingMyReview([]), { rows: [row('a/b', 1), row('c/d.e', 2)], complete: true })
+  assert.equal(sent.length, 1)
+  assert.equal(new URL(sent[0]!.path, 'https://x').searchParams.get('q'), 'is:pr is:open review-requested:@me -author:@me archived:false')
+  await assert.rejects(github(fake(() => ({ message: 'no list' })).transport).awaitingMyReview([]), /list/)
+})
+
+test('awaitingMyReview: one page of 100; a list that is cut short, or that GitHub calls incomplete, says so', async () => {
+  const search = (total: number, incomplete_results = false) =>
+    fake(() => ({ total_count: total, incomplete_results, items: Array.from({ length: Math.min(100, total) }, (_, i) => ({ repository_url: 'https://api.github.com/repos/a/b', number: i + 1 })) }))
+  const ask = async (f: ReturnType<typeof fake>) => {
+    const { rows, complete } = await github(f.transport).awaitingMyReview([])
+    return [rows.length, complete, f.sent.length]
+  }
+  assert.deepEqual(await ask(search(0)), [0, true, 1])
+  assert.deepEqual(await ask(search(100)), [100, true, 1])
+  assert.deepEqual(await ask(search(101)), [100, false, 1])
+  assert.deepEqual(await ask(search(301)), [100, false, 1])
+  assert.deepEqual(await ask(search(5, true)), [5, false, 1])
+  assert.deepEqual(await ask(search(0, true)), [0, false, 1])
+  await assert.rejects(github(fake(() => undefined).transport).awaitingMyReview([]), /404/)
+})

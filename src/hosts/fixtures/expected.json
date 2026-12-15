@@ -1,6 +1,7 @@
 {
   "me": "alice-fixture",
   "branchNumber": 7,
+  "awaiting": [{ "number": 9, "title": "Cap the widget count", "updatedAt": 1767225600000 }],
   "pullRequest": {
     "title": "Add widget sorting",
     "body": "Sorts widgets by name.\n\nFixes nothing real.",

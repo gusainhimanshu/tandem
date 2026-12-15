@@ -1,0 +1,15 @@
+{
+  "total_count": 1,
+  "incomplete_results": false,
+  "items": [
+    {
+      "number": 9,
+      "title": "Cap the widget count",
+      "updated_at": "2026-01-01T00:00:00Z",
+      "repository_url": "https://api.github.com/repos/fixture-owner/fixture-repo",
+      "html_url": "https://github.com/fixture-owner/fixture-repo/pull/9",
+      "user": { "login": "bob-fixture" },
+      "pull_request": { "url": "https://api.github.com/repos/fixture-owner/fixture-repo/pulls/9" }
+    }
+  ]
+}

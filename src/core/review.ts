@@ -187,10 +187,15 @@ export function createReviews(deps: Deps, adapterFor: (repo: Repo) => Promise<Ho
     return mine
   }
 
+  const shown = new Map<string, string>() // each run's state when prs.changed was last posted for it
   const read = async (ref: PullRequestRef) => (await deps.storage.get(runKey(ref))) as unknown as Entry | null
   async function write(entry: Entry): Promise<void> {
     await deps.storage.set(runKey(entry.ref), JSON.parse(JSON.stringify(entry)) as Json)
-    deps.post('prs.changed', null)
+    // The panel's list asks every host for the waiting list, and GitHub allows 30 searches a minute: only for what it shows.
+    const key = runKey(entry.ref)
+    const state = JSON.stringify(stateOf(entry))
+    if (shown.get(key) !== state) deps.post('prs.changed', null)
+    shown.set(key, state)
     deps.post('pr.changed', { ref: entry.ref })
   }
   const stateOf = (e: Entry): ReviewState => ({
