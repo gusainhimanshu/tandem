@@ -352,6 +352,16 @@ test('an opening list with workspaces not checked is asked for once more by itse
   assert.equal(panel.find({ text: /not checked in time/ }), null)
 })
 
+test('signed in nowhere, on first open: the sign-in text, not "not checked", and the list is not asked for again', async () => {
+  const calls: Call[] = []
+  const none = { mine: [], waiting: [], nextCheckAt: 0, unchecked: 5 } // with no sign-in every workspace counts as not checked
+  panel = await mount(panelModule, { host: host({ 'auth.status': signedOut, 'prs.list': none }, calls) })
+  await panel.settled()
+  assert.ok(panel.summary().some((l) => l.includes('Sign in to see pull requests')), JSON.stringify(panel.summary()))
+  assert.equal(panel.find({ text: /not checked in time/ }), null)
+  assert.equal(sent(calls, 'prs.list').length, 1, 'asking again would change nothing')
+})
+
 test('"No pull requests" is not said while some workspaces were not checked', async () => {
   const partial = { mine: [], waiting: [], nextCheckAt: 0, unchecked: 113 }
   panel = await mount(panelModule, { host: host({ 'auth.status': signedIn, 'prs.list': partial }, []) })
