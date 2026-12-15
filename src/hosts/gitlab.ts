@@ -536,6 +536,8 @@ export const gitlab: MakeAdapter = (transport: Transport): HostAdapter => {
         // GitLab's own words come first; only a refusal with none gets its reason from detailed_merge_status.
         const { message, status: code } = error as HostError
         if (!message.endsWith(`answered ${code}`) || code === 429) throw new HostError(message.replace(/^GitLab .*? answered/, 'GitLab answered'), code) // no request path
+        // A bare 401: this account may not merge here (its sign-in read the merge request), whatever the status says.
+        if (code === 401) throw new HostError('GitLab did not merge it. Your GitLab account may not merge here.', 401)
         const status = await get(path).then((m) => m?.detailed_merge_status, () => undefined)
         throw new HostError(`GitLab did not merge it. ${whyNotMerged(status)}`, code)
       }
