@@ -226,10 +226,11 @@ export const gitlab: MakeAdapter = (transport: Transport): HostAdapter => {
     const ids = notes.filter((n) => str(n.body).includes('tandem:v1 summary') && Number.isSafeInteger(n.id)).map((n) => n.id).slice(-MARKED)
     const found = new Map<unknown, boolean>()
     if (ids.length === 0) return found
-    const data = await graphql(`{${ids.map((id) => `n${id}:note(id:"gid://gitlab/Note/${id}"){author{username} lastEditedAt lastEditedBy{username}}`).join(' ')}}`)
+    const data = await graphql(`{${ids.map((id) => `n${id}:note(id:"gid://gitlab/Note/${id}"){author{username} createdAt lastEditedAt lastEditedBy{username}}`).join(' ')}}`)
     for (const id of ids) {
       const note = data?.[`n${id}`]
-      if (note?.lastEditedAt === null && note.lastEditedBy === null) found.set(id, false)
+      // Never edited: no editor, and the last edit is the creation itself (as gitlab.com answers) or nothing.
+      if (note?.lastEditedBy === null && note.createdAt && (note.lastEditedAt === null || note.lastEditedAt === note.createdAt)) found.set(id, false)
       else if (note?.lastEditedBy?.username && note.author?.username && note.lastEditedBy.username !== note.author.username) found.set(id, true)
     }
     return found

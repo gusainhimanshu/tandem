@@ -363,14 +363,16 @@ test('threads: system notes are left out, an unchanged line keeps both numbers, 
 
 test('editedByOther: false only for a summary nobody ever edited, true when someone else did, unset when GitLab cannot tell', async () => {
   const body = 'x\n\n[//]: # (tandem:v1 summary head=... )'
-  const discussions = [note(1, { body }), note(2, { body }), note(3, { body }), note(4, { body }), note(5)].map((n) => ({ id: `d${n.id}`, notes: [n] }))
-  const told = (last: string | null) => ({ author: ME, lastEditedAt: last && '2026-01-02T00:00:00Z', lastEditedBy: last && { username: last } })
-  const graph = { data: { n1: told(null), n2: told('mallory-fixture'), n3: told('alice-fixture'), n4: null } }
+  const discussions = [note(1, { body }), note(2, { body }), note(3, { body }), note(4, { body }), note(5), note(6, { body })].map((n) => ({ id: `d${n.id}`, notes: [n] }))
+  // As gitlab.com answers: a comment nobody edited has no editor, and its own creation time as the time of the last edit.
+  const created = '2026-01-01T00:00:00Z'
+  const told = (last: string | null, at = last ? '2026-01-02T00:00:00Z' : created) => ({ author: ME, createdAt: created, lastEditedAt: at, lastEditedBy: last && { username: last } })
+  const graph = { data: { n1: told(null), n2: told('mallory-fixture'), n3: told('alice-fixture'), n4: null, n6: told(null, '2026-01-02T00:00:00Z') } } // 6: edited, by an account that is gone
   const read = async (t: Transport) => (await gitlab(t).threads(ref)).threads.map((x) => x.comments[0]!.editedByOther)
   const { transport, sent } = reading(discussions, graph)
-  assert.deepEqual(await read(transport), [false, true, undefined, undefined, undefined])
+  assert.deepEqual(await read(transport), [false, true, undefined, undefined, undefined, undefined])
   assert.match(String((sent.find((r) => r.path === '/../graphql')!.body as any).query), /gid:\/\/gitlab\/Note\/1"/)
-  assert.deepEqual(await read(reading(discussions).transport), Array(5).fill(undefined)) // the call failed: the merge request still opens
+  assert.deepEqual(await read(reading(discussions).transport), Array(6).fill(undefined)) // the call failed: the merge request still opens
 })
 
 test('approve names the head; its note is a comment beside it, posted only once GitLab took the approval', async () => {
