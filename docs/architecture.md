@@ -413,7 +413,17 @@ Both screens are built to the chosen look from the first task that touches them.
 
 Task 13, only on the CEO's word (publishing is public and under the owner's GitHub name): delete `spike/` and `looks/`; set `version` to `0.1.0`; write the README; `orca plugin validate . --json` exits 0 and `orca plugin inspect .` is shown to the CEO (what it contributes and the access it asks for); tag `v0.1.0` and push the tag; confirm the `orca-plugin` topic; install from the tag with `orca plugin install gusainhimanshu/tandem` and check the plugin page. If a nested manifest (`spike/`, `looks/`) stops `orca plugin validate .` before then, task 1 moves the deletion forward; `docs/platform.md` and `docs/looks/` stay, with only the Risk first pictures (the others were removed in task 13).
 
-## Differs from the brief
+### Live check before 0.1.0 (15 Dec 2026, pull request 25 at 0f4a9bb, dev-loaded, Orca 1.4.309 on Windows)
+
+Test accounts and test repositories only: GitHub `tandem-test` pull request 1, the gitlab.com test merge request !1, Bitbucket `tandem-test/tandem-test` pull request 2.
+
+- **Each host, through the worker the tab uses:** the list, the tab opened, every file read (a rename, an added image, a non-ASCII name, a deleted file), and one line comment posted as the person: pass on all three. Bitbucket signed in with a token typed into the panel, and Forget token removed it.
+- **Two AI reviews,** started with `review.run` (the button's call) after a push to each test branch: GitHub in under a minute, gitlab.com in about a minute and a half. Each agent started in its run's empty folder (`start.cmd` changes into it), the folder was removed at the end, and each summary was trusted, for the new head, with 3 risks.
+- **gitlab.com Free answered 429 to `pr.get`** while its review agent was reading: `pr.get` fails as a whole when one of its calls is refused, so a tab opened or refreshed during a review on gitlab.com Free shows an error instead of the merge request. Not fixed in 0.1.0; a later fix: retry once after `Retry-After`, or show what was read.
+- **Each run start logs `terminal.list: selector_not_found`** (from Orca): `guard.prune` asks about review terminals in workspaces that no longer exist. The error is caught and the terminal stays guarded, which is safe, but such entries are never forgotten. Not fixed in 0.1.0.
+- **One Connect to Bitbucket was refused** with "that does not look like a token" and the next one was taken: the field held a character a token cannot have. Not a defect.
+- **Not seen on screen:** the loaded tab and the "Decide on" step, because no shot captured a loaded screen (`docs/platform.md`, Screenshots). Rendered with made-up data in Chromium instead (task 13).
+
 
 All eleven lines were accepted by the Senior Manager on 14 Dec 2026 (docs/decisions.md); 1, 4, 5 and 8 are reworded here after review.
 
