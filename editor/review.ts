@@ -130,13 +130,19 @@ type Tab = {
   changed: boolean // a pr.changed arrived since the screen was drawn
   ready: boolean // the screen shows a pull request
   busy: number // comments and verdicts being sent: Refresh waits for them
+  refreshing: boolean // a Refresh is reading: no verdict control acts meanwhile
+  seen: number // counts what happened (a pr.changed, a send that went through): a Refresh reads again if it moved
+  gen: number // counts screens drawn: a background look at the head from before the last one is dropped
   ticks?: { key: string; set: Set<number> } // ticked checks, kept while the head and the checks are the same
+  approvedAt?: string // the head the host took this person's approval for
+  readable?: Set<string> // files whose diff is on screen
   note?: HTMLElement // the notice at the top
-  stale?: (head: string) => void // the bar's: a newer head exists
+  noteSig?: string // what the notice says now: it is not rebuilt (nor its focus lost) when nothing changed
+  gate?: () => void // the bar's one rule for its verdict controls, run again when anything it depends on changes
   asks?: { text: string; open: boolean } // the "Ask for changes" text while its box is open
 }
 const tabs = new WeakMap<Env, Tab>()
-const tabOf = (env: Env) => tabs.get(env) ?? (tabs.set(env, { changed: false, ready: false, busy: 0 }), tabs.get(env)!)
+const tabOf = (env: Env) => tabs.get(env) ?? (tabs.set(env, { changed: false, ready: false, busy: 0, refreshing: false, seen: 0, gen: 0 }), tabs.get(env)!)
 const waits = new WeakMap<Env, ReturnType<typeof setTimeout>>()
 export const PROBE_WAIT_MS = 300 // a review run posts several changes in a row: one look at the host for them
 const sameRef = (a: PullRequestRef | undefined, b: PullRequestRef) =>
@@ -148,6 +154,7 @@ export function changed(env: Env, ref: PullRequestRef): void {
   const t = tabOf(env)
   if (!sameRef(t.ref, ref)) return
   t.changed = true
+  t.seen++
   if (!t.ready) return // during the first load: the notice comes once the screen is drawn
   clearTimeout(waits.get(env))
   const w = setTimeout(() => void probe(env), PROBE_WAIT_MS) as ReturnType<typeof setTimeout> & { unref?: () => void }
@@ -156,12 +163,14 @@ export function changed(env: Env, ref: PullRequestRef): void {
 }
 async function probe(env: Env) {
   const t = tabOf(env)
+  const gen = t.gen
   drawNote(env)
   try {
     const head = ((await env.request('pr.get', { ref: t.ref })) as PrAnswer).pr.head.sha
+    if (gen !== t.gen) return // the screen was redrawn since this look began: its answer is old
     if (t.head && head !== t.head) {
       t.newer = head
-      t.stale?.(head)
+      t.gate?.()
     }
   } catch {
     // the notice already says it changed; the head is learnt at the next Refresh
@@ -172,6 +181,9 @@ function drawNote(env: Env, status?: string) {
   const t = tabOf(env)
   const n = t.note
   if (!n) return
+  const sig = `${t.head}|${t.newer}|${t.changed}|${status}`
+  if (sig === t.noteSig) return
+  t.noteSig = sig
   n.replaceChildren()
   if (t.newer && t.head)
     append(n, [h('strong', {}, 'New commits since you opened this: '), `${short(t.head)} → ${short(t.newer)}. Approve and Ask for changes wait until you refresh. `, refreshButton(env, n)])
@@ -179,7 +191,8 @@ function drawNote(env: Env, status?: string) {
   else if (status) append(n, [status])
   n.setAttribute('class', t.newer ? 'notice changed moved' : t.changed ? 'notice changed' : status ? 'notice changed done' : 'notice changed none')
 }
-// A Refresh button; what it says (busy, failed) appears in `at`, where the person pressed it.
+// A Refresh button; what it says (busy, failed) appears in `at`, where the person pressed it. While it works it is
+// aria-disabled, not disabled: a disabled button loses the keyboard focus.
 function refreshButton(env: Env, at: HTMLElement, label = 'Refresh'): HTMLElement {
   const b = h('button', { class: 'btn btn-secondary refresh', type: 'button', 'data-k': `refresh:${(at.getAttribute('class') ?? '').split(' ')[0]}`, onclick: () => void refresh(env, at, b as HTMLButtonElement) }, label)
   return b
@@ -399,6 +412,23 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
   // Your own pull request: the host decides whether you may, and its answer is shown as it comes.
   const own = pr.author === me ? h('p', { class: 'own muted' }, 'You opened this pull request; the host may refuse your verdict.') : null
 
+  // One rule for every verdict control (Approve, Ask for changes and its Send, the one-off allowance): none acts
+  // while a newer head is known, while a Refresh is reading, or while a verdict is on its way. Approve also stays
+  // off once the host took it at this head. `gate` applies it; each control also checks `blocked` when pressed.
+  let sending = false
+  const blocked = () =>
+    tab.newer ? `New commits (${short(tab.newer)}): refresh to see them before you decide.` : tab.refreshing ? 'Refreshing…' : ''
+  let onceBtn: HTMLElement | null = null
+  const gate = () => {
+    if (!approve) return // still being drawn
+    const reason = blocked()
+    setText(why, reason)
+    for (const b of [ask, sendBtn, onceBtn]) if (b) (b as HTMLButtonElement).disabled = !!reason || sending
+    ;(approve as HTMLButtonElement).disabled = !!reason || sending || tab.approvedAt === head
+  }
+  let approve: HTMLElement | undefined
+  let why: HTMLElement
+
   // The one-off allowance: an agent may approve this head once, for its time left.
   const once = h('span', { class: 'once' })
   let until = data.allowanceUntil ?? 0
@@ -413,44 +443,48 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
     }
     if (data.agentsMayApprove && !pr.fromFork) return append(once, [h('span', { class: 'muted' }, 'Agents may approve in this repository.')])
     const b = h('button', {
-      class: 'btn btn-ghost', type: 'button',
+      class: 'btn btn-ghost', type: 'button', 'data-k': 'once',
       onclick: async () => {
-        ;(b as HTMLButtonElement).disabled = true
+        if (blocked() || sending) return
+        sending = true
+        gate()
         try {
           until = ((await env.request('approval.allowOnce', { ref, headSha: head })) as { until: number }).until
+          onceBtn = null
           drawOnce()
         } catch (x) {
-          ;(b as HTMLButtonElement).disabled = false
           say(message(x), true)
+        } finally {
+          sending = false
+          gate()
         }
       },
     }, icon('agent'), 'Let an agent approve this head once')
+    onceBtn = b
     append(once, [b])
+    gate()
   }
   drawOnce()
 
-  let approved = false // Approve stays off once the host took it at this head
-  const busy = (on: boolean) => {
-    for (const b of [ask, sendBtn]) if (b) (b as HTMLButtonElement).disabled = on
-    ;(approve as HTMLButtonElement).disabled = on || approved
-  }
   const post = async (verdict: 'approve' | 'request_changes', body?: string) => {
-    if (tab.newer) return // the bar is stale: see staleness below
-    busy(true)
+    if (blocked() || sending) return // the one rule: see gate
+    sending = true
+    gate()
     tab.busy++
     say(verdict === 'approve' ? 'Approving…' : 'Asking for changes…')
     try {
       await env.request('verdict.post', { ref, verdict, headSha: head, ...(body !== undefined ? { body } : {}) })
       if (verdict === 'request_changes') tab.asks = undefined
-      if (verdict === 'approve') approved = true
+      if (verdict === 'approve') tab.approvedAt = head // kept across a Refresh at the same head
+      tab.seen++
       say(verdict === 'approve' ? `Approved at ${short(head)}.` : `Asked for changes at ${short(head)}.`)
       if (form) (form.parentNode?.removeChild(form), (form = sendBtn = null), ask.setAttribute('aria-expanded', 'false'))
     } catch (x) {
       say(message(x), true) // the host's refusal, as it is
     } finally {
       tab.busy--
-      busy(false)
-      if (tab.newer) stale(tab.newer)
+      sending = false
+      gate()
     }
   }
 
@@ -472,7 +506,7 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
       const err = h('p', { class: 'err', role: 'alert' })
       const send = async (e?: Event) => {
         e?.preventDefault()
-        if ((sendBtn as HTMLButtonElement | null)?.disabled) return // one request at a time, from the button or Ctrl+Enter
+        if ((sendBtn as HTMLButtonElement | null)?.disabled || blocked() || sending) return // one request at a time, from the button or Ctrl+Enter
         if (!area.value.trim()) return setText(err, 'Say what needs to change first.')
         err.replaceChildren()
         await post('request_changes', area.value)
@@ -493,20 +527,18 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
         h('div', { class: 'acts' }, sendBtn, h('button', { class: 'btn btn-ghost', type: 'button', onclick: close }, 'Cancel')))
       bar.insertBefore(form, bar.childNodes[0] ?? null)
       ask.setAttribute('aria-expanded', 'true')
+      sendBtn.setAttribute('data-k', 'ask-send')
+      gate()
       if (focus) area.focus()
   }
-  const approve = h('button', { class: 'btn btn-primary', type: 'button', 'data-k': 'approve', onclick: () => void post('approve') }, icon('check'), 'Approve')
+  why = h('span', { class: 'why' })
+  approve = h('button', { class: 'btn btn-primary', type: 'button', 'data-k': 'approve', onclick: () => void post('approve') }, icon('check'), 'Approve')
   ask.setAttribute('data-k', 'ask-open')
-  const why = h('span', { class: 'why' })
   append(acts, [own, once, h('span', { class: 'at muted' }, `On ${short(head)}`), why, ask, approve])
-  // A newer head on the host: nothing is sent for the head on screen until the person has refreshed to see it.
-  function stale(newer: string) {
-    for (const b of [ask, approve, sendBtn, ...once.childNodes]) if (b && (b as HTMLElement).tagName?.toLowerCase() === 'button') (b as HTMLButtonElement).disabled = true
-    if (!tab.busy) setText(why, `New commits (${short(newer)}): refresh to see them before you decide.`)
-  }
-  tab.stale = stale
+  tab.gate = gate
   if (tab.asks?.open) openAsk(false) // the box was open before the refresh: open it again with its text
-  if (tab.newer) stale(tab.newer)
+  if (tab.approvedAt === head) say(`Approved at ${short(head)}.`)
+  gate()
   return bar
 }
 
@@ -528,7 +560,9 @@ function draftBox(env: Env, d: Draft, why: string) {
   )
   return box
 }
-const draftKey = (d: Draft) => `${d.path}:${d.side}:${d.side === 'old' ? d.oldLine : d.newLine}`
+// Each draft's own key, so its box (on a row or listed apart) gets the focus and caret back, and never another's.
+const draftIds = new WeakMap<Draft, number>()
+const draftKey = (d: Draft) => draftIds.get(d) ?? (draftIds.set(d, ++uid), draftIds.get(d)!)
 // Drafts to draw: those with text, and every box that is open, empty or not (the person may be about to type).
 const keptOf = (env: Env) => [...draftsOf(env)].filter((d) => d.text.trim() || d.open)
 
@@ -593,52 +627,80 @@ export async function start(env: Env): Promise<void> {
 
 // Refresh, pressed by the person: everything is read first; the screen is swapped in one step only if that
 // worked, with every open box, its text and caret, the focus and the scroll kept. It waits for any send.
+// Verdict controls: after a Refresh that changed the head the focus never rests on them (nor does a key press
+// that began before the new head was drawn reach them): it goes to the notice that names the new head.
+const VERDICT_KEYS = new Set(['approve', 'ask-open', 'ask', 'ask-send', 'once'])
 async function refresh(env: Env, at: HTMLElement, button: HTMLButtonElement): Promise<void> {
   const tab = tabOf(env)
   const tell = (text: string, retry = false) => {
-    at.querySelector?.('.told')?.remove()
     for (const c of [...at.childNodes]) if ((c as HTMLElement).getAttribute?.('class') === 'told') at.removeChild(c)
     append(at, [h('span', { class: 'told', role: 'alert' }, ` ${text} `, retry ? refreshButton(env, at, 'Try again') : null)])
   }
   if (tab.busy) return tell('Refresh waits until your comment or verdict has been sent.')
-  if (button.disabled) return
-  button.disabled = true
+  if (tab.refreshing) return
+  // Where the person was when they pressed it: the verdict controls are about to be disabled, which drops their focus.
+  const pressedIn = (env.doc.activeElement as HTMLElement | null)?.getAttribute?.('data-k') ?? null
   const label = button.textContent ?? 'Refresh'
+  const done = () => {
+    tab.refreshing = false
+    button.removeAttribute('aria-disabled')
+    setText(button, label)
+    tab.gate?.()
+  }
+  tab.refreshing = true
+  button.setAttribute('aria-disabled', 'true')
   setText(button, 'Refreshing…')
+  tab.gate?.() // no verdict control acts while the new state is being read
   const runId = ++run
   let loaded: Loaded
   try {
+    // What happens meanwhile (a pr.changed, a send that went through) is read too: read again, a few times at most.
+    let seen = tab.seen
     loaded = await load(env, tab.ref!, () => runId === run)
+    for (let again = 0; again < 2 && tab.seen !== seen && runId === run; again++) {
+      seen = tab.seen
+      loaded = await load(env, tab.ref!, () => runId === run)
+    }
+    tab.changed = tab.seen !== seen // still moving: the notice stays after the swap
   } catch (e) {
     if (runId === run) tell(`Could not refresh: ${message(e)}`, true)
-    button.disabled = false
-    setText(button, label)
+    done()
     return
   }
-  button.disabled = false
-  setText(button, label)
-  if (runId !== run) return
-  if (tab.busy) return tell('Not refreshed: a comment or verdict was being sent. Press Refresh again.')
+  if (runId !== run) return done()
+  if (tab.busy) return (done(), tell('Not refreshed: a comment or verdict was being sent. Press Refresh again.'))
+  // A file whose diff is on screen but cannot be read now: keep the good screen.
+  const lost = [...loaded.files].find(([path, got]) => 'failed' in got && tab.readable?.has(path))
+  if (lost) return (done(), tell(`Could not refresh: ${lost[0]} could not be read (${(lost[1] as { failed: string }).failed}).`, true))
   // What the person is in: the focused element (by its key) and, in a text box, the caret.
   const active = env.doc.activeElement as (HTMLElement & Partial<HTMLTextAreaElement>) | null
-  const key = active?.getAttribute?.('data-k') ?? null
+  const key = active?.getAttribute?.('data-k') ?? pressedIn
   const caret = active && key && typeof active.selectionStart === 'number' ? [active.selectionStart, active.selectionEnd ?? active.selectionStart] : null
   const view = env.doc.defaultView
   const y = view?.scrollY ?? 0
-  const sameHead = loaded.data.pr.head.sha === tab.head
-  tab.changed = false
-  tab.newer = undefined
+  const newHead = loaded.data.pr.head.sha
+  const sameHead = newHead === tab.head
+  if (tab.newer === newHead || !tab.changed) tab.newer = undefined // a newer head learnt meanwhile is kept
+  tab.refreshing = false
+  tab.gen++
   const nodes = render(env, tab.ref!, loaded)
   env.root.replaceChildren()
   append(env.root, nodes)
   view?.scrollTo?.(0, y)
-  if (key) {
-    // A Refresh button that is gone after the swap (the notice's) hands the focus to the one in the header.
-    const again = (findKey(env.root, key) ?? (key.startsWith('refresh:') ? findKey(env.root, 'refresh:meta') : null)) as (HTMLElement & Partial<HTMLTextAreaElement>) | null
-    again?.focus()
-    if (again && caret) again.setSelectionRange?.(caret[0]!, caret[1]!)
+  if (!sameHead && key && VERDICT_KEYS.has(key)) {
+    drawNote(env, `Refreshed. Now showing ${short(newHead)}: look at it before you decide.`)
+    tab.note?.setAttribute('tabindex', '-1')
+    tab.note?.focus({ preventScroll: true })
+  } else {
+    if (key) {
+      // A Refresh button that is gone after the swap (the notice's) hands the focus to the one in the header.
+      const again = (findKey(env.root, key) ?? (key.startsWith('refresh:') ? findKey(env.root, 'refresh:meta') : null)) as (HTMLElement & Partial<HTMLTextAreaElement>) | null
+      again?.focus({ preventScroll: true })
+      if (again && caret) again.setSelectionRange?.(caret[0]!, caret[1]!)
+    }
+    drawNote(env, sameHead ? `Refreshed. Still at ${short(newHead)}.` : `Refreshed. Now showing ${short(newHead)}.`)
   }
-  drawNote(env, sameHead ? `Refreshed. Still at ${short(tab.head!)}.` : `Refreshed. Now showing ${short(tab.head!)}.`)
+  if (tab.changed) void probe(env) // something happened during the last read: the notice says so, and the head is looked at
 }
 function findKey(n: Node, key: string): Node | null {
   for (const c of n.childNodes) {
@@ -657,6 +719,7 @@ function render(env: Env, ref: PullRequestRef, loaded: Loaded): Node[] {
   const now = env.now ?? Date.now
   const { data } = loaded
   tab.head = data.pr.head.sha
+  tab.readable = new Set([...loaded.files].filter(([, got]) => !('failed' in got)).map(([path]) => path))
   const kept = () => keptOf(env)
   const { pr, files, threads, me } = data
   const hostUrl = safeUrl(pr.url, ref.host)
@@ -886,6 +949,7 @@ function render(env: Env, ref: PullRequestRef, loaded: Loaded): Node[] {
         err.replaceChildren()
         try {
           const c = (await env.request('comment.post', { ref, anchor: anchorFor(pr, f, r), body: d.text })) as Comment
+          tab.seen++ // a Refresh reading meanwhile reads again, so the comment is not lost from the screen
           drafts.delete(d)
           boxes.delete(tr)
           if (row.parentNode) body.replaceChild(h('tr', { class: 'cm' }, h('td', { colspan: 4 }, h('div', { class: 'thread' }, note({ ...c, agent: undefined, login: c.login || me })))), row)

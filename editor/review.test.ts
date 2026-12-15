@@ -70,11 +70,20 @@ class FEl extends FNode {
   attrs = new Map<string, string>()
   listeners: Record<string, ((e: unknown) => unknown)[]> = {}
   value = ''
-  disabled = false
   tagName: string
-  constructor(doc: FDoc, tagName: string) {
+  // Like a browser: HTML elements report an upper-case tagName, SVG elements keep theirs.
+  constructor(doc: FDoc, tagName: string, svg = false) {
     super(doc)
-    this.tagName = tagName
+    this.tagName = svg ? tagName : tagName.toUpperCase()
+  }
+  // Like a browser: a control that becomes disabled loses the keyboard focus.
+  #disabled = false
+  get disabled() {
+    return this.#disabled
+  }
+  set disabled(v: boolean) {
+    this.#disabled = v
+    if (v && this.doc.activeElement === this) this.doc.activeElement = null
   }
   setAttribute(k: string, v: string) {
     this.attrs.set(k, String(v))
@@ -98,7 +107,7 @@ class FEl extends FNode {
     this.selectionStart = a
     this.selectionEnd = b
   }
-  focus() {
+  focus(_options?: { preventScroll?: boolean }) {
     this.doc.activeElement = this
   }
   // A tiny tag parser: enough to turn markup into the elements and attributes a browser would make.
@@ -129,7 +138,7 @@ class FDoc {
     return e
   }
   createElementNS(_ns: string, tag: string) {
-    return new FEl(this, tag)
+    return new FEl(this, tag, true)
   }
   createTextNode(data: string) {
     return new FText(this, data)
@@ -139,7 +148,7 @@ class FDoc {
 const els = (n: FNode): FEl[] => n.childNodes.flatMap((c) => (c instanceof FEl ? [c, ...els(c)] : []))
 const texts = (n: FNode): string[] => n.childNodes.flatMap((c) => (c instanceof FText ? [c.data] : texts(c)))
 const byClass = (n: FNode, cls: string) => els(n).filter((e) => (e.getAttribute('class') ?? '').split(' ').includes(cls))
-const byTag = (n: FNode, tag: string) => els(n).filter((e) => e.tagName === tag)
+const byTag = (n: FNode, tag: string) => els(n).filter((e) => e.tagName.toLowerCase() === tag)
 const button = (n: FNode, text: string | RegExp) => {
   const b = byTag(n, 'button').find((e) => (typeof text === 'string' ? e.textContent === text : text.test(e.textContent)))
   assert.ok(b, `a button ${text}`)
@@ -156,9 +165,10 @@ const ALLOWED = new Set(['div', 'section', 'header', 'h1', 'h2', 'h3', 'p', 'spa
 function unsafe(root: FNode): string[] {
   const out: string[] = []
   for (const e of els(root)) {
-    if (!ALLOWED.has(e.tagName)) out.push(`<${e.tagName}>`)
-    if (e.tagName === 'svg' && e.getAttribute('class') !== 'ico') out.push('an svg that is not an icon')
-    for (const k of e.attrs.keys()) if (/^on|^href$|^src$|^style$|^srcdoc$/i.test(k)) out.push(`${k}= on <${e.tagName}>`)
+    const tag = e.tagName.toLowerCase()
+    if (!ALLOWED.has(tag)) out.push(`<${tag}>`)
+    if (tag === 'svg' && e.getAttribute('class') !== 'ico') out.push('an svg that is not an icon')
+    for (const k of e.attrs.keys()) if (/^on|^href$|^src$|^style$|^srcdoc$/i.test(k)) out.push(`${k}= on <${tag}>`)
   }
   return out
 }
@@ -814,7 +824,7 @@ test('the risk block: risks with their lines, risky file first and marked in wor
   assert.equal(items[0]!.getAttribute('class'), 'risky')
   assert.ok(items[0]!.textContent.includes('server/app.ts') && items[0]!.textContent.includes('risky, '))
   // The risky line: amber row with an icon and the words "Risky line".
-  const risky = byClass(t.root, 'risky').filter((e) => e.tagName === 'tr')
+  const risky = byClass(t.root, 'risky').filter((e) => e.tagName.toLowerCase() === 'tr')
   assert.equal(risky.length, 1)
   assert.ok(risky[0]!.textContent.includes('Risky line 15'))
   await button(field, 'server/app.ts:15').fire('click')
@@ -938,7 +948,7 @@ test('a risk at position 20 of 30 bullets is shown, and no green line is drawn',
   assert.ok(texts(t.root).includes('The only risk'))
   assert.ok(!texts(t.root).includes('Nothing risky found'))
   assert.equal(byTag(t.root, 'dd').length, 7, 'the other bullets are capped at 7')
-  assert.equal(byClass(t.root, 'risky').filter((e) => e.tagName === 'tr').length, 1, 'its line is marked')
+  assert.equal(byClass(t.root, 'risky').filter((e) => e.tagName.toLowerCase() === 'tr').length, 1, 'its line is marked')
   const r = readSummary(summary({ bullets }))!
   assert.equal(r.risks.length, 1)
   assert.equal(r.others.length, 7)
@@ -1050,18 +1060,18 @@ test("a risk's sentence is never squeezed by its link: the sentence is a block, 
   for (const [name, s, tag] of [['this head', risky(), 'button'], ['another head', risky({ headSha: 'a'.repeat(40) }), 'span']] as const) {
     const t = await open({ 'pr.get': get({ summary: s }) })
     const [first, second] = byTag(byClass(t.root, 'risks')[0]!, 'li')
-    assert.deepEqual(first!.childNodes.map((c) => (c as FEl).tagName), ['p', 'p'], `${name}: two blocks`)
+    assert.deepEqual(first!.childNodes.map((c) => (c as FEl).tagName.toLowerCase()), ['p', 'p'], `${name}: two blocks`)
     const [sentence, under] = first!.childNodes as FEl[]
     assert.equal(sentence!.getAttribute('class'), 'text')
     assert.equal(sentence!.textContent, 'Share routes now run before the session.', `${name}: the sentence alone in the first block`)
     assert.equal(under!.childNodes.length, 1)
     const link = under!.childNodes[0] as FEl
-    assert.equal(link.tagName, tag, name)
+    assert.equal(link.tagName.toLowerCase(), tag, name)
     assert.equal(link.getAttribute('class'), 'where mono')
     assert.equal(link.getAttribute('title'), `${path}:15`, `${name}: the whole path is in the title`)
     assert.equal(link.textContent, `${path.slice(0, 24)}…${path.slice(-35)}:15`, `${name}: shortened in the middle`)
     assert.ok(link.textContent.length <= 64 && link.textContent.endsWith('index.ts:15'))
-    assert.deepEqual(second!.childNodes.map((c) => (c as FEl).tagName), ['p'], `${name}: a risk with no link is its sentence only`)
+    assert.deepEqual(second!.childNodes.map((c) => (c as FEl).tagName.toLowerCase()), ['p'], `${name}: a risk with no link is its sentence only`)
   }
   // A short path is shown whole. An astral character is never cut in half.
   let t = await open({ 'pr.get': get({ summary: summary() }) })
@@ -1387,7 +1397,7 @@ test('rule 3: typing during a Refresh keeps every key, the caret and the focus; 
   area.focus()
   w.hold.get = true
   await button(header(t), 'Refresh').fire('click')
-  assert.equal(button(header(t), 'Refreshing…').disabled, true, 'it shows that it is working')
+  assert.equal(button(header(t), 'Refreshing…').getAttribute('aria-disabled'), 'true', 'it shows that it is working, and keeps the focus (not disabled)')
   await typeIn(area, 'hello world')
   area.setSelectionRange(5, 5) // the caret in the middle
   w.hold.get = false
@@ -1502,4 +1512,164 @@ test('rule 6: ticked checks survive a Refresh at the same head, and reset at a n
   await settle()
   assert.equal((boxes()[0] as any).checked, false)
   assert.equal(byClass(t.root, 'left')[0]!.textContent, '2 checks left')
+})
+
+// ---- Fix round 2: one rule for the verdict controls, and a Refresh that loses nothing. ----
+const notice = (t: { root: FNode }) => byClass(t.root, 'changed')[0]!
+const isVerdict = (e: unknown) => ['approve', 'ask-open', 'ask', 'ask-send', 'once'].includes((e as FEl | null)?.getAttribute?.('data-k') ?? '')
+
+test('must-fix 1: after a Refresh that changed the head, the focus is on the notice, never on a verdict control', async () => {
+  const w = live()
+  const t = await open(w.answers)
+  button(bar(t), 'Approve').focus()
+  w.hold.get = true
+  w.state.head = NEW
+  await button(header(t), 'Refresh').fire('click')
+  assert.equal(button(bar(t), 'Approve').disabled, true, 'no verdict control acts while the Refresh reads')
+  assert.ok(!isVerdict(t.doc.activeElement), 'and the focus is no longer on Approve')
+  w.hold.get = false
+  await w.release()
+  assert.ok(t.doc.activeElement === notice(t), 'the focus is on the notice')
+  assert.match(notice(t).textContent, new RegExp(`Now showing ${short(NEW)}: look at it before you decide`))
+  assert.equal(verdicts(t).length, 0)
+})
+
+test('must-fix 2: what happens while a Refresh reads is read too: a push, a comment that went through', async () => {
+  const w = live()
+  const t = await open(w.answers)
+  w.hold.get = true
+  await button(header(t), 'Refresh').fire('click')
+  w.state.head = NEW // a push while it reads
+  prChanged(t.env, ref)
+  w.hold.get = false
+  await w.release()
+  await settle()
+  assert.ok(texts(bar(t)).includes(`On ${short(NEW)}`), 'the screen shows the latest head, read again')
+  assert.ok(gets(t) >= 3, 'read again')
+  const reads = gets(t)
+  await byClass(t.root, 'line')[2]!.fire('click')
+  await typeIn(byTag(t.root, 'textarea')[0]!, 'posted while it reads')
+  w.hold.get = true
+  await button(header(t), 'Refresh').fire('click')
+  await byTag(t.root, 'form')[0]!.fire('submit') // comment.post is not held: it goes through meanwhile
+  await settle()
+  w.hold.get = false
+  await w.release()
+  await settle()
+  assert.ok(gets(t) >= reads + 2, 'read again after the comment went through')
+})
+
+test('must-fix 2: a newer head learnt during a Refresh that still differs after it keeps the bar off and the notice up', async () => {
+  let n = 0
+  const heads = [H, H, NEW, NEW, NEW] // first load, Refresh read, re-read, re-read, look
+  const t = await open({ 'pr.get': async () => get({ pr: pr({ head: { sha: heads[Math.min(n++, heads.length - 1)]!, branch: 'b' } }) }), 'pr.file': { rows } })
+  let release = () => {}
+  t.env.request = ((orig) => async (name: string, input: unknown) => {
+    if (name === 'pr.get' && n === 1) await new Promise<void>((r) => (release = r))
+    return orig(name, input)
+  })(t.env.request)
+  void button(header(t), 'Refresh').fire('click')
+  await settle()
+  prChanged(t.env, ref) // a pr.changed while the first read waits
+  release()
+  await settle()
+  assert.ok(texts(bar(t)).includes(`On ${short(NEW)}`), 'read again: the latest head is drawn, not the one the first read saw')
+})
+
+test('must-fix 3: the one-off allowance stays off while a newer head is known, also after a refusal', async () => {
+  const w = live()
+  const t = await open({ ...w.answers, 'approval.allowOnce': () => { throw new Error('refused: the head moved.') } })
+  const once = () => button(bar(t), 'Let an agent approve this head once')
+  w.state.head = NEW
+  prChanged(t.env, ref)
+  await probed()
+  assert.equal(once().disabled, true)
+  await once().fire('click')
+  await settle()
+  assert.equal(t.calls.filter((c) => c.name === 'approval.allowOnce').length, 0, 'a press does nothing')
+  w.state.refuse = true
+  ;(button(bar(t), 'Approve') as any).disabled = false // even if something turned it back on
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  assert.equal(verdicts(t).length, 0)
+  assert.equal(once().disabled, true, 'still off')
+})
+
+test('must-fix 4: Refresh pressed from the keyboard keeps the focus, while it works and after, also when it fails', async () => {
+  const w = live()
+  const t = await open(w.answers)
+  const first = button(header(t), 'Refresh')
+  first.focus()
+  w.hold.get = true
+  await first.fire('click')
+  assert.ok(t.doc.activeElement === first, 'still focused while it works (aria-disabled, not disabled)')
+  assert.equal(first.getAttribute('aria-disabled'), 'true')
+  w.hold.get = false
+  await w.release()
+  assert.ok(t.doc.activeElement === button(header(t), 'Refresh') && t.doc.activeElement !== first, 'on the new Refresh after the swap')
+  w.state.fail = true
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.ok(t.doc.activeElement === button(header(t), 'Refresh'), 'and after a failure')
+})
+
+test('should-fix: files that fail do not replace a good diff; "Approved" and its lock survive a Refresh; a late look is dropped; the reason shows during a send', async () => {
+  const w = live()
+  let fileFails = false
+  const t = await open({ ...w.answers, 'pr.file': () => { if (fileFails) throw new Error('timed out'); return { rows: w.state.rows } } })
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  fileFails = true // pr.get works, the file does not
+  const before = [...t.root.childNodes]
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.ok([...t.root.childNodes].every((n, i) => n === before[i]), 'the good screen stays')
+  assert.match(header(t).textContent, /Could not refresh: server\/app\.ts could not be read \(timed out\)/)
+  fileFails = false
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(byTag(byClass(bar(t), 'result')[0]!, 'span')[0]!.textContent, `Approved at ${short(H)}.`)
+  assert.equal(button(bar(t), 'Approve').disabled, true, 'no second approve at the same head')
+  // A look at the head that began before a Refresh and answers after it is dropped.
+  w.hold.get = true
+  prChanged(t.env, ref)
+  await new Promise((r) => setTimeout(r, PROBE_WAIT_MS + 30))
+  w.hold.get = false
+  w.state.head = NEW
+  const look = w.held.splice(0)
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  w.state.head = H // what the old look will say
+  look.forEach((r) => r())
+  await settle()
+  assert.equal(byClass(bar(t), 'why')[0]!.textContent, '', 'no backwards "new commits" from an old look')
+  // The reason shows beside the disabled buttons also when a comment was being sent as the push was learnt.
+  w.hold.post = true
+  await byClass(t.root, 'line')[2]!.fire('click')
+  await typeIn(byTag(t.root, 'textarea')[0]!, 'on its way')
+  void byTag(t.root, 'form')[0]!.fire('submit')
+  w.state.head = 'p'.repeat(40)
+  prChanged(t.env, ref)
+  await probed()
+  assert.equal(byClass(bar(t), 'why')[0]!.textContent, `New commits (${short('p'.repeat(40))}): refresh to see them before you decide.`)
+  await w.release()
+})
+
+test('should-fix: a draft listed apart and a new box on the same line number keep their own text and caret through a Refresh', async () => {
+  const w = live()
+  const t = await open(w.answers)
+  await byClass(t.root, 'line')[2]!.fire('click')
+  await typeIn(byTag(t.root, 'textarea')[0]!, 'about the old line 15')
+  w.state.rows = [rows[0]!, rows[1]!, { kind: '+', newLine: 15, text: 'changed()' }] as R[]
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  await byClass(t.root, 'line')[2]!.fire('click') // a new box on the new line 15
+  const fresh = byTag(t.root, 'textarea').find((a) => a.value === '')!
+  await typeIn(fresh, 'about the new line 15')
+  fresh.focus()
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  const focused = t.doc.activeElement as FEl
+  assert.equal(focused.value, 'about the new line 15', 'the focus went back to the right box')
+  assert.deepEqual(byTag(t.root, 'textarea').map((a) => a.value).sort(), ['about the new line 15', 'about the old line 15'])
 })

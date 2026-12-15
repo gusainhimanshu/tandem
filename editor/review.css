@@ -126,7 +126,10 @@ button.where { text-decoration: underline; text-underline-offset: 3px; }
 .notice.changed { position: sticky; top: 0; z-index: 3; margin: 0 0 12px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .notice.changed.none { display: none; }
 .notice.changed.moved { background: var(--risk-bg); color: var(--risk-ink); }
-.notice.changed.done { color: var(--orca-muted-foreground); }
+.notice.changed.done { color: var(--orca-muted-foreground); position: static; }
+/* A row reached with the arrow keys is not left under the sticky notice. */
+html:has(.notice.changed.moved, .notice.changed:not(.none):not(.done)) { scroll-padding-top: 96px; }
+.btn.refresh[aria-disabled="true"] { opacity: .6; cursor: progress; }
 .btn.refresh { height: 26px; padding: 0 10px; }
 .meta .btn.refresh { margin-left: 4px; vertical-align: middle; }
 .decide .why { color: var(--risk); font-weight: 600; }
