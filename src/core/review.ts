@@ -101,7 +101,7 @@ function unaltered(comment: Comment, entry: Pick<Entry, 'summaryHash'>): Summary
 // A summary another of the user's computers posted: by the user's own account, edited by nobody else, valid, and
 // exactly what Tandem renders from its data.
 function adoptable(comment: Comment, me: string): Summary | null {
-  if (comment.login !== me || comment.editedByOther) return null
+  if (comment.login !== me || comment.editedByOther !== false) return null
   const data = summaryData(comment.body)
   if (data === undefined || summaryProblem(data) !== null) return null
   try {

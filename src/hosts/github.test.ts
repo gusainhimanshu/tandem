@@ -239,6 +239,17 @@ test('threads: a comment with a summary marker says when anyone but its author e
     return { data: { repository: { pullRequest: { baseRefOid: B, comments: { totalCount: 6 }, reviewThreads: { pageInfo: {}, nodes: [] } } } } }
   })
   const { threads } = await github(transport).threads(ref)
-  assert.deepEqual(threads.map((t) => t.comments[0]!.editedByOther), [undefined, undefined, true, true, true, undefined])
+  assert.deepEqual(threads.map((t) => t.comments[0]!.editedByOther), [false, false, true, true, true, undefined])
   assert.deepEqual((sent.at(-1)!.body as any).variables.ids, ['n1', 'n2', 'n3', 'n4', 'n5'])
+
+  // That call failing clears nothing, and the pull request's comments are read all the same.
+  const failing: Transport = async (r) =>
+    !(r.body as any)?.variables?.ids ? transport(r)
+    : how === 'errors' ? { status: 200, headers: {}, body: JSON.stringify({ data: { nodes: [nodes[0], null] }, errors: [{ message: 'Could not resolve' }] }) }
+    : { status: 502, headers: {}, body: '' }
+  let how = ''
+  for (how of ['errors', '502']) {
+    const { threads } = await github(failing).threads(ref)
+    assert.deepEqual(threads.map((t) => t.comments[0]!.editedByOther), [true, true, true, true, true, undefined], how)
+  }
 })

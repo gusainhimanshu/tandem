@@ -282,17 +282,18 @@ export const github: MakeAdapter = (transport: Transport): HostAdapter => {
       const reviews = await some(`${path}/reviews?per_page=100`)
       const issues = await some(`${repoPath(ref)}/issues/${ref.number}/comments?per_page=100`)
       // Who edited the comments that carry a summary marker: a summary is adopted only if nobody but its author did.
-      // One more call, and only when there is such a comment; what it does not clear counts as edited by someone else.
+      // One more call, and only when there is such a comment; what it does not clear counts as edited by someone else, and
+      // if it fails nothing is cleared: a pull request must open without it.
       const marked = issues.items.filter((c) => str(c.body).includes('tandem:v1 summary'))
       const ids = marked.map((c) => str(c.node_id)).filter(Boolean).slice(-100)
       const clear = new Set<unknown>()
-      for (const n of ids.length > 0 ? ((await graphql(EDITS_QUERY, { ids })).nodes ?? []) : []) {
+      for (const n of ids.length > 0 ? ((await graphql(EDITS_QUERY, { ids }).catch(() => null))?.nodes ?? []) : []) {
         const edits = n?.userContentEdits
         if (Array.isArray(edits?.nodes) && edits.totalCount === edits.nodes.length && edits.nodes.every((e: any) => e?.editor?.login && e.editor.login === n.author?.login)) clear.add(n.databaseId)
       }
       // Pull-request-level comments and review bodies: one thread each, with no anchor.
       for (const c of issues.items) {
-        const comment = { ...toComment(c, c.id), ...(marked.includes(c) && !clear.has(c.id) ? { editedByOther: true } : {}) }
+        const comment = { ...toComment(c, c.id), ...(marked.includes(c) ? { editedByOther: !clear.has(c.id) } : {}) }
         threads.push({ id: `issuecomment-${c.id}`, outdated: false, resolved: false, comments: [comment] })
       }
       for (const r of reviews.items) {

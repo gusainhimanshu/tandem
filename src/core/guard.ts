@@ -9,8 +9,8 @@ import { TOOL_NAMES } from '../mcp/tools.ts'
 export const REVIEW_TOOLS: readonly string[] = ['get_pull_request', 'get_diff', 'get_context', 'submit_review'].map((t) => `mcp__tandem__tandem_${t}`)
 
 // A terminal Tandem launched for a review, for as long as that terminal exists. `pr` is the run's ledger key.
-// `session` is its agent's, once known: resumed in another terminal, it still holds the stranger's text.
-export type ReviewTerminal = { pr: string; runId: string; workspaceId: string; session?: string }
+// `sessions` are all its agent ever had there (/clear starts another): resumed elsewhere, one can still hold the stranger's text.
+export type ReviewTerminal = { pr: string; runId: string; workspaceId: string; sessions?: string[] }
 export const TERMINALS_KEY = 'reviewTerminals'
 export const LIST_MAX = 50 // terminal.list answers at most this many, so a full answer may leave some out
 
@@ -33,7 +33,7 @@ export async function load(deps: Deps): Promise<void> {
   const active = new Set<string>()
   for (const [id, t] of Object.entries(stored)) {
     if (!isRecord(t) || typeof t.pr !== 'string' || typeof t.runId !== 'string') throw new Error('a stored review terminal cannot be read')
-    list.set(id, { pr: t.pr, runId: t.runId, workspaceId: typeof t.workspaceId === 'string' ? t.workspaceId : '', ...(typeof t.session === 'string' ? { session: t.session } : {}) })
+    list.set(id, { pr: t.pr, runId: t.runId, workspaceId: typeof t.workspaceId === 'string' ? t.workspaceId : '', ...(Array.isArray(t.sessions) ? { sessions: t.sessions.filter((s) => typeof s === 'string') } : {}) })
     const run = await deps.storage.get(t.pr)
     if (isRecord(run) && run.state === 'running' && run.runId === t.runId && run.result === undefined) active.add(t.runId)
   }
@@ -129,15 +129,15 @@ export const end = (runId: string): void => void running.delete(runId)
 export const terminalOf = (terminalId: string | undefined): ReviewTerminal | undefined => (terminalId === undefined ? undefined : terminals.get(terminalId))
 export const isRunning = (runId: string): boolean => running.has(runId)
 
-// From agent.status.changed: learns a review terminal's session, and makes any other terminal that runs that session
+// From agent.status.changed: learns a review terminal's sessions, and makes any other terminal that runs one of them
 // (Orca restores and resumes sessions without the launch hook) a review terminal too.
 export function noteSession(event: StatusEvent & { sessionId?: string }, deps: Deps): void {
   const { terminalId, sessionId } = event
   if (terminalId === undefined || sessionId === undefined) return
   const known = terminals.get(terminalId)
-  const t = known ?? [...terminals.values()].find((x) => x.session === sessionId)
-  if (!t || known?.session === sessionId) return
-  terminals.set(terminalId, { ...t, session: sessionId })
+  const t = known ?? [...terminals.values()].find((x) => x.sessions?.includes(sessionId))
+  if (!t || known?.sessions?.includes(sessionId)) return
+  terminals.set(terminalId, { ...t, sessions: [...new Set([...(t.sessions ?? []), sessionId])] })
   save(deps).catch((error) => deps.log(`guard: the review terminals could not be stored: ${String(error)}`))
 }
 
@@ -145,7 +145,7 @@ const save = (deps: Deps) => deps.storage.set(TERMINALS_KEY, Object.fromEntries(
 
 // Forgets terminals Orca confirms are closed: its answer for their workspace holds other terminals, is not a full
 // page, and does not hold them. A failed or an empty listing proves nothing, so the terminal stays guarded. One whose
-// session is known is kept even then: the session can be resumed in another terminal (noteSession).
+// sessions are known is kept even then: a session can be resumed in another terminal (noteSession).
 // shortcut: so the list grows by one small entry a review; give entries an age if it ever gets large.
 export async function prune(deps: Deps): Promise<void> {
   let changed = false
@@ -153,7 +153,7 @@ export async function prune(deps: Deps): Promise<void> {
     const open = await deps.terminals(workspaceId).catch(() => [])
     if (open.length === 0 || open.length >= LIST_MAX) continue
     for (const [id, t] of terminals) {
-      if (t.workspaceId !== workspaceId || t.session !== undefined || running.has(t.runId) || open.some((o) => o.id === id)) continue
+      if (t.workspaceId !== workspaceId || t.sessions !== undefined || running.has(t.runId) || open.some((o) => o.id === id)) continue
       terminals.delete(id)
       changed = true
     }

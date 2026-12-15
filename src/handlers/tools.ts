@@ -24,12 +24,13 @@ declare module 'orca' {
   }
 }
 
+const STYLE = { github: 'pull', gitlab: '-/merge_requests', bitbucket: 'pull-requests' }
+
 // A pull request URL on a host Tandem knows: the repository part as a remote, then the number.
 export function refFromUrl(url: unknown, gitlabHosts: string[] = []): PullRequestRef {
   const m = typeof url === 'string' ? /^(https:\/\/[^?#]+?)\/(pull|-\/merge_requests|pull-requests)\/(\d{1,9})\/?(?:[?#].*)?$/.exec(url.trim()) : null
   const repo = m ? repoFromRemote(m[1]!, gitlabHosts) : null
-  const style = { github: 'pull', gitlab: '-/merge_requests', bitbucket: 'pull-requests' }
-  if (!m || !repo || style[repo.kind] !== m[2]) throw refused('url must be a pull request URL, such as https://github.com/owner/repo/pull/7')
+  if (!m || !repo || STYLE[repo.kind] !== m[2]) throw refused('url must be a pull request URL, such as https://github.com/owner/repo/pull/7')
   return checkRef({ ref: { ...repo, number: Number(m[3]) } })
 }
 
@@ -63,6 +64,8 @@ export function createTools(deps: Deps, adapterFor: (repo: Repo) => Promise<Host
       case 'tandem_get_pull_request': {
         // What a person allowed is not an agent's to read.
         const { agentsMayApprove: _, allowanceUntil: __, review: ___, ...read } = await pulls.get({ ref })
+        // A review's next calls are bound to the run's own ref, so its agent gets that address: the host gives the new one of a renamed repository.
+        if (i.run !== undefined) read.pr = { ...read.pr, url: `https://${ref.host}/${ref.path}/${STYLE[ref.kind]}/${ref.number}` }
         return text(DATA + JSON.stringify(read))
       }
       case 'tandem_get_diff':

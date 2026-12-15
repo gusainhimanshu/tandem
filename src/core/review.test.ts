@@ -319,7 +319,7 @@ test('with no ledger, a comment by me() is adopted only if it is exactly what it
   ]
   for (const [login, body, adopted] of cases) {
     const w = world()
-    w.comments.push({ id: '5', number: 7, login, body, createdAt: '', url: '' })
+    w.comments.push({ id: '5', number: 7, login, body, createdAt: '', url: '', editedByOther: false })
     const s = await worker(w)
     assert.equal((await s.pulls.get({ ref })).summary !== undefined, adopted)
     assert.deepEqual(await s.run(), adopted ? { state: 'done', risks: 3 } : { state: 'running' })
@@ -329,7 +329,7 @@ test('with no ledger, a comment by me() is adopted only if it is exactly what it
 
 test('an adopted summary for an older head is edited by the next review, not copied', async () => {
   const w = world()
-  w.comments.push({ id: '5', number: 7, login: 'me', body: renderSummary(summary({ headSha: H2 })), createdAt: '', url: '' })
+  w.comments.push({ id: '5', number: 7, login: 'me', body: renderSummary(summary({ headSha: H2 })), createdAt: '', url: '', editedByOther: false })
   const s = await worker(w)
   await s.run()
   await s.submit()
@@ -340,7 +340,7 @@ test('an adopted summary for an older head is edited by the next review, not cop
 test('a stored summary that summaryProblem refuses is not adopted and gives no risks', async () => {
   const bad = { ...summary(), moreRisks: -1 } as Summary
   const w = world()
-  w.comments.push({ id: '5', number: 7, login: 'me', body: renderSummary(bad), createdAt: '', url: '' })
+  w.comments.push({ id: '5', number: 7, login: 'me', body: renderSummary(bad), createdAt: '', url: '', editedByOther: false })
   const s = await worker(w)
   assert.deepEqual(await s.run(), { state: 'running' })
   assert.equal(s.entry().summaryCommentId, undefined)
@@ -426,12 +426,16 @@ test('a summary removed on the host can be asked for again', async () => {
   assert.equal(w.comments.length, 1)
 })
 
-test('with no ledger, an exact summary that someone else edited is not adopted', async () => {
-  const w = world()
-  w.comments.push({ id: '5', number: 7, login: 'me', body: renderSummary(summary()), createdAt: '', url: '', editedByOther: true })
-  const s = await worker(w)
-  assert.equal((await s.pulls.get({ ref })).summary, undefined)
-  assert.deepEqual(await s.run(), { state: 'running' })
+test('with no ledger, an exact summary is adopted only when the host showed that nobody else edited it', async () => {
+  for (const said of [{ editedByOther: true }, {}]) { // {}: an adapter that does not say
+    const w = world()
+    w.comments.push({ id: '5', number: 7, login: 'me', body: renderSummary(summary()), createdAt: '', url: '', ...said })
+    const s = await worker(w)
+    const read = await s.pulls.get({ ref })
+    assert.equal(read.summary, undefined)
+    assert.equal(read.threads.length, 1, 'it is still listed as a comment')
+    assert.deepEqual(await s.run(), { state: 'running' })
+  }
 })
 
 test("the trusted summary is not among the threads; any other comment with a summary marker stays, as an agent's", async () => {
@@ -711,6 +715,21 @@ test('the run id gives the pull request to its own terminal only, while the run 
   refusedWith(during[0]!, /this review has ended/)
 })
 
+test('a review of a renamed repository reads its own pull request: the address its agent gets is of the name the run has', async () => {
+  const w = world()
+  w.prs[7]!.url = 'https://github.com/new-owner/new-name/pull/7' // GitHub answers the old name with the new address
+  const s = await worker(w)
+  await s.run()
+  const first = await s.call('term_1', tandem('get_pull_request'), { run: s.entry().runId })
+  const given = JSON.parse(first.text.split('\n').slice(1).join('\n')).pr.url
+  assert.equal(given, url())
+  for (const [name, more] of [['get_context', {}], ['get_diff', { path: 'a.ts' }], ['get_pull_request', {}]] as const) {
+    const answer = await s.call('term_1', tandem(name), { url: given, ...more })
+    assert.equal(answer.isError, false, answer.text)
+  }
+  refusedWith(await s.call('term_1', tandem('get_context'), { url: w.prs[7]!.url }), /another pull request/)
+})
+
 test('a review terminal is bound to its pull request and its run, and only it can hand in', async () => {
   const w = world()
   const s = await worker(w)
@@ -875,6 +894,33 @@ test("a review agent's session stays boxed after its closed terminal would have 
   for (const name of ['approve', 'comment', 'review']) refusedWith(await t.call('term_again', tandem(name), { url: url(), headSha: H1, text: 'x' }), /a review terminal never uses/)
   refusedWith(await t.call('term_again', tandem('get_context'), { url: url() }), /this review has ended/)
   assert.equal(w.approvals, 0)
+})
+
+test('every session a review terminal ever had stays boxed: after /clear, the first one resumed elsewhere never approves, with the switch on', async () => {
+  const w = world()
+  const s = await worker(w, { noDeny: true })
+  const says = (x: typeof s, terminalId: string, sessionId: string) => x.events['agent.status.changed']!({ workspaceId: 'main', paneKey: 'p', terminalId, state: 'working', receivedAt: 0, sessionId })
+  await s.run()
+  says(s, 'term_1', 'first')
+  await s.submit()
+  says(s, 'term_1', 'after-clear')
+  w.open = ['x']
+  await guard.prune(s.deps)
+  let n = 0
+  for (const x of [s, await worker(w, { noDeny: true })]) {
+    for (const session of ['first', 'after-clear', 'first']) {
+      const terminalId = `term_again_${++n}`
+      says(x, terminalId, session)
+      refusedWith(await x.call(terminalId, tandem('approve'), { url: url(), headSha: H1 }), /a review terminal never uses/)
+    }
+  }
+  // Cleared in the terminal it was resumed in: that session, resumed once more, is boxed too.
+  says(s, 'term_again_1', 'third')
+  says(s, 'term_last', 'third')
+  refusedWith(await s.call('term_last', tandem('approve'), { url: url(), headSha: H1 }), /a review terminal never uses/)
+  assert.equal(w.approvals, 0)
+  says(s, 'term_user', 'unrelated')
+  assert.equal((await s.call('term_user', tandem('approve'), { url: url(), headSha: H1 })).isError, false, 'the switch is on')
 })
 
 test('a terminal is forgotten only when Orca lists others in its workspace and not it', async () => {
