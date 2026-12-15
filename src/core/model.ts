@@ -51,6 +51,7 @@ export type Summary = {
   bullets: Bullet[]
   recommendation: 'approve' | 'request_changes' | 'comment'
   notRead: string[]
+  moreRisks: number // risky parts found beyond the listed risks, left as line comments
 }
 
 // A review run's state as the screens show it (prs.list rows, pr.get, review.run).

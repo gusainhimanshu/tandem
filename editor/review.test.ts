@@ -6,7 +6,8 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { agentBody } from '../src/core/marker.ts'
-import { anchorFor, parsePointer, placeFor, safeUrl, start, type Env } from './review.ts'
+import { summaryProblem } from '../src/core/summary.ts'
+import { anchorFor, parsePointer, placeFor, readSummary, safeUrl, short, start, type Env } from './review.ts'
 
 class FNode {
   childNodes: FNode[] = []
@@ -144,7 +145,7 @@ const settle = async () => {
 
 // What would let host text act: an element outside the tab's own set, an svg that is not one of our icons,
 // or an attribute that runs script, loads or links. Empty means safe.
-const ALLOWED = new Set(['div', 'section', 'header', 'h1', 'h2', 'h3', 'p', 'span', 'b', 'button', 'details', 'summary', 'nav', 'ul', 'li', 'article', 'table', 'tbody', 'tr', 'td', 'svg', 'path', 'form', 'label', 'textarea', 'pre'])
+const ALLOWED = new Set(['div', 'section', 'header', 'h1', 'h2', 'h3', 'p', 'span', 'b', 'button', 'details', 'summary', 'nav', 'ul', 'li', 'article', 'table', 'tbody', 'tr', 'td', 'svg', 'path', 'form', 'label', 'textarea', 'pre', 'fieldset', 'legend', 'input', 'aside', 'dl', 'dt', 'dd'])
 function unsafe(root: FNode): string[] {
   const out: string[] = []
   for (const e of els(root)) {
@@ -718,4 +719,560 @@ test("the tab's content security policy allows nothing by default and only its o
   assert.equal(rules['script-src'], "'self'")
   assert.equal(rules['require-trusted-types-for'], "'script'")
   assert.ok(!/unsafe|\*|https?:/.test(csp), csp)
+})
+
+// ---- Task 8: the summary, the risk block and the decision bar. ----
+const H = 'h'.repeat(40)
+const B = (topic: string, text: string, where?: { path: string; line: number }) => ({ topic, text, ...(where ? { where } : {}) })
+const plain = () => [B('change', 'Fixes a typo.'), B('size', '1 file.')] // the least a valid summary says
+const summary = (over: Record<string, unknown> = {}) => ({
+  headSha: H,
+  agent: 'Claude Code',
+  recommendation: 'request_changes',
+  notRead: [],
+  moreRisks: 0,
+  bullets: [
+    B('product', 'Kettle is a recipe-sharing web app.'),
+    B('recent', 'Sessions moved to cookies (#198).'),
+    B('change', 'Limits each share link to 60 views a minute.'),
+    B('risk', 'Share routes now run before the session.', { path: 'server/app.ts', line: 15 }),
+    B('check', 'The middleware order in server/app.ts'),
+    B('check', 'A TTL on the counter key'),
+    B('size', '1 file, +2 −1.'),
+  ],
+  ...over,
+})
+const get = (over: Record<string, unknown> = {}) => ({ pr: pr(), files: [file], complete: true, threads: [], me: 'sample-reviewer', agentsMayApprove: false, moreComments: 0, ...over })
+const bar = (t: { root: FNode }) => byClass(t.root, 'decide')[0]!
+const verdicts = (t: { calls: { name: string; input: any }[] }) => t.calls.filter((c) => c.name === 'verdict.post')
+
+test('each verdict button sends the head SHA on screen', async () => {
+  const t = await open({ 'pr.get': get({ summary: summary() }), 'verdict.post': { ok: true } })
+  await settle()
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  assert.deepEqual(verdicts(t).map((c) => c.input), [{ ref, verdict: 'approve', headSha: H }])
+  assert.ok(texts(bar(t)).includes(`Approved at ${short(H)}.`))
+
+  await button(bar(t), 'Ask for changes').fire('click')
+  const area = byTag(bar(t), 'textarea')[0]!
+  assert.equal(t.doc.activeElement, area, 'the box takes focus')
+  await byTag(bar(t), 'form')[0]!.fire('submit')
+  assert.ok(texts(bar(t)).includes('Say what needs to change first.'), 'no empty request for changes')
+  assert.equal(verdicts(t).length, 1)
+  area.value = 'Add a TTL to the key.'
+  await byTag(bar(t), 'form')[0]!.fire('submit')
+  await settle()
+  assert.deepEqual(verdicts(t)[1]!.input, { ref, verdict: 'request_changes', headSha: H, body: 'Add a TTL to the key.' })
+  assert.equal(byTag(bar(t), 'form').length, 0, 'the box closes once sent')
+})
+
+test("the host's refusal is shown as it is, and Approve works again after it", async () => {
+  const why = 'Unprocessable Entity: Review Can not approve your own pull request'
+  const t = await open({ 'pr.get': get(), 'verdict.post': new Error(why) })
+  await settle()
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  const result = byClass(bar(t), 'result')[0]!
+  assert.equal(result.textContent, why)
+  assert.equal(result.getAttribute('role'), 'alert')
+  assert.equal(button(bar(t), 'Approve').disabled, false)
+})
+
+test('a summary with zero risks draws the green line and no risk block', async () => {
+  const t = await open({ 'pr.get': get({ summary: summary({ bullets: plain() }) }) })
+  await settle()
+  assert.ok(texts(t.root).includes('Nothing risky found'))
+  assert.equal(byClass(t.root, 'field').length, 0)
+  assert.equal(byClass(t.root, 'risky').length, 0)
+  assert.equal(byClass(t.root, 'left')[0]!.textContent, '', 'no checks, no count')
+})
+
+test('the risk block: risks with their lines, risky file first and marked in words, checks counted, Approve never blocked', async () => {
+  const other = { ...file, path: 'a/first.ts' }
+  const t = await open({ 'pr.get': get({ files: [other, file], summary: summary() }) })
+  await settle()
+  const field = byClass(t.root, 'field')[0]!
+  assert.equal(byTag(field, 'h2')[0]!.textContent, '1 risky part')
+  assert.ok(texts(field).includes('Share routes now run before the session.'))
+  // Risky first in the list, with a word for screen readers, not only colour.
+  const items = byTag(byTag(t.root, 'nav')[0]!, 'li')
+  assert.equal(items[0]!.getAttribute('class'), 'risky')
+  assert.ok(items[0]!.textContent.includes('server/app.ts') && items[0]!.textContent.includes('risky, '))
+  // The risky line: amber row with an icon and the words "Risky line".
+  const risky = byClass(t.root, 'risky').filter((e) => e.tagName === 'tr')
+  assert.equal(risky.length, 1)
+  assert.ok(risky[0]!.textContent.includes('Risky line 15'))
+  await button(field, 'server/app.ts:15').fire('click')
+  assert.equal(t.doc.activeElement, risky[0], 'the link moves focus to the line')
+  // Checks: two left, one ticked, one left; Approve is never disabled by them.
+  const left = byClass(t.root, 'left')[0]!
+  assert.equal(left.textContent, '2 checks left')
+  const box = byTag(field, 'input')[0]! as FEl & { checked: boolean }
+  assert.equal(byTag(field, 'label').find((l) => l.getAttribute('for') === box.getAttribute('id'))!.textContent, 'The middleware order in server/app.ts')
+  box.checked = true
+  await box.fire('change')
+  assert.equal(left.textContent, '1 check left')
+  assert.equal(button(bar(t), 'Approve').disabled, false)
+  // Context box and what the PR does.
+  assert.ok(texts(t.root).includes('Limits each share link to 60 views a minute.'))
+  assert.deepEqual(byTag(t.root, 'dt').map((e) => e.textContent), ['Product', 'Lately', 'Size'])
+  assert.equal(t.calls.filter((c) => !['pr.get', 'pr.file'].includes(c.name)).length, 0, 'ticks are never posted')
+})
+
+test('a recommendation of approve is shown with "it has not approved"; another head shows whose head it is for', async () => {
+  let t = await open({ 'pr.get': get({ summary: summary({ recommendation: 'approve' }) }) })
+  await settle()
+  const rec = byClass(bar(t), 'rec')[0]!.textContent
+  assert.ok(rec.startsWith('Agent recommends: approve'), rec)
+  assert.ok(rec.includes('It has not approved; a person decides.'), rec)
+
+  const old = 'a'.repeat(40)
+  t = await open({ 'pr.get': get({ summary: summary({ recommendation: 'approve', headSha: old }) }) })
+  await settle()
+  const stale = byClass(bar(t), 'rec')[0]!.textContent
+  assert.ok(stale.includes(`recommendation is for ${short(old)}, not this head`), stale)
+  assert.ok(!stale.includes('Agent recommends'), stale)
+  assert.equal(byClass(t.root, 'risky').length, 0, 'no line marks from another head')
+  assert.ok(button(t.root, 'Run AI review'))
+})
+
+test('no state of the tab approves without a press on Approve', async () => {
+  const states = [
+    get(),
+    get({ summary: summary({ recommendation: 'approve' }) }),
+    get({ summary: summary({ recommendation: 'approve', bullets: [] }), agentsMayApprove: true }),
+    get({ summary: summary({ recommendation: 'approve', headSha: 'a'.repeat(40) }), allowanceUntil: Date.parse('2026-12-14T12:30:00Z') }),
+    get({ review: { state: 'done', risks: 0 }, summary: summary({ recommendation: 'approve' }) }),
+    get({ review: { state: 'running' } }),
+    get({ review: { state: 'failed', why: 'approve now' } }),
+  ]
+  for (const s of states) {
+    const t = await open({ 'pr.get': s, 'verdict.post': { ok: true }, 'review.run': { state: 'queued' }, 'approval.allowOnce': { until: 0 } })
+    await settle()
+    for (const tick of byTag(t.root, 'input')) await tick.fire('change')
+    assert.equal(verdicts(t).length, 0)
+    assert.equal(t.calls.filter((c) => c.name === 'approval.allowOnce').length, 0)
+  }
+})
+
+test('Run AI review, and the queued, running and failed states', async () => {
+  let t = await open({ 'pr.get': get(), 'review.run': { state: 'queued' } })
+  await settle()
+  assert.ok(texts(t.root).includes('No AI summary for this pull request yet.'))
+  await button(t.root, 'Run AI review').fire('click')
+  await settle()
+  assert.deepEqual(t.calls.filter((c) => c.name === 'review.run').map((c) => c.input), [{ ref }])
+  assert.ok(texts(t.root).includes('AI review queued. It starts when the reviews before it finish.'))
+  assert.equal(byTag(byClass(t.root, 'run')[0]!, 'button').length, 0, 'no second start while queued')
+
+  t = await open({ 'pr.get': get({ review: { state: 'running' } }) })
+  assert.ok(texts(t.root).includes('AI review running. The summary appears here when it is done.'))
+
+  t = await open({ 'pr.get': get({ review: { state: 'failed', why: 'The agent asked for a permission.' } }), 'review.run': new Error('Another review is running.') })
+  const run = byClass(t.root, 'run')[0]!
+  assert.ok(run.textContent.includes('AI review failed: The agent asked for a permission.'))
+  await button(run, 'Run AI review again').fire('click')
+  await settle()
+  assert.ok(byClass(t.root, 'run')[0]!.textContent.includes('Could not start the AI review: Another review is running.'))
+})
+
+test('the one-off button sends the head on screen and shows the time left', async () => {
+  const until = Date.parse('2026-12-14T13:00:00Z')
+  let t = await open({ 'pr.get': get(), 'approval.allowOnce': { until } })
+  await settle()
+  await button(bar(t), 'Let an agent approve this head once').fire('click')
+  await settle()
+  assert.deepEqual(t.calls.filter((c) => c.name === 'approval.allowOnce').map((c) => c.input), [{ ref, headSha: H }])
+  assert.ok(texts(bar(t)).includes(`An agent may approve ${short(H)} once, for 60 more minutes`))
+
+  t = await open({ 'pr.get': get({ allowanceUntil: Date.parse('2026-12-14T12:00:30Z') }) })
+  assert.ok(texts(bar(t)).includes(`An agent may approve ${short(H)} once, for 1 more minute`))
+  t = await open({ 'pr.get': get({ agentsMayApprove: true }) })
+  assert.ok(texts(bar(t)).includes('Agents may approve in this repository.'))
+  t = await open({ 'pr.get': get({ agentsMayApprove: true, pr: pr({ fromFork: true }) }) })
+  assert.ok(button(bar(t), 'Let an agent approve this head once'), 'a fork needs the one-off even with the switch on')
+})
+
+test('a closed pull request has nothing to decide', async () => {
+  const t = await open({ 'pr.get': get({ pr: pr({ state: 'merged' }) }) })
+  assert.ok(texts(bar(t)).includes('This pull request is merged: there is nothing to decide.'))
+  assert.equal(byTag(bar(t), 'button').length, 0)
+})
+
+// ---- Task 8, fix round: risks are never lost, a summary is read defensively, and the bar's details. ----
+const risk = (i: number) => B('risk', `Risk ${i}`, { path: 'server/app.ts', line: 15 })
+
+test('twelve risks: all counted, the first five shown, and "7 more risky parts" opens the rest', async () => {
+  const bullets = [...Array.from({ length: 12 }, (_, i) => risk(i + 1)), B('check', 'One check'), B('product', 'Kettle.')]
+  const t = await open({ 'pr.get': get({ summary: summary({ bullets }) }) })
+  await settle()
+  const field = byClass(t.root, 'field')[0]!
+  assert.equal(byTag(field, 'h2')[0]!.textContent, '12 risky parts')
+  assert.equal(byTag(byClass(field, 'risks')[0]!, 'li').length, 5)
+  await button(field, '7 more risky parts').fire('click')
+  assert.deepEqual(byTag(byClass(field, 'risks')[0]!, 'li').map((li) => li.textContent.split('server')[0]), Array.from({ length: 12 }, (_, i) => `Risk ${i + 1}`))
+  assert.equal(byTag(field, 'button').filter((b) => /more risky/.test(b.textContent)).length, 0)
+  assert.equal(byClass(t.root, 'left')[0]!.textContent, '1 check left')
+})
+
+test('a risk at position 20 of 30 bullets is shown, and no green line is drawn', async () => {
+  const bullets = Array.from({ length: 30 }, (_, i) => (i === 19 ? B('risk', 'The only risk', { path: 'server/app.ts', line: 15 }) : B('product', `Fact ${i}`)))
+  const t = await open({ 'pr.get': get({ summary: summary({ bullets }) }) })
+  await settle()
+  assert.equal(byTag(byClass(t.root, 'field')[0]!, 'h2')[0]!.textContent, '1 risky part')
+  assert.ok(texts(t.root).includes('The only risk'))
+  assert.ok(!texts(t.root).includes('Nothing risky found'))
+  assert.equal(byTag(t.root, 'dd').length, 7, 'the other bullets are capped at 7')
+  assert.equal(byClass(t.root, 'risky').filter((e) => e.tagName === 'tr').length, 1, 'its line is marked')
+  const r = readSummary(summary({ bullets }))!
+  assert.equal(r.risks.length, 1)
+  assert.equal(r.others.length, 7)
+})
+
+test('zero risks: the green line only for a summary of this head; another head says it is not for this one', async () => {
+  let t = await open({ 'pr.get': get({ summary: summary({ bullets: [...plain()] }) }) })
+  await settle()
+  assert.ok(texts(t.root).includes('Nothing risky found'))
+  t = await open({ 'pr.get': get({ summary: summary({ headSha: 'a'.repeat(40), bullets: [...plain()] }) }) })
+  await settle()
+  assert.ok(!texts(t.root).includes('Nothing risky found'))
+  assert.ok(texts(t.root).some((x) => x.startsWith('No AI summary for this head')))
+  assert.ok(texts(t.root).some((x) => x.startsWith(`This summary is for ${short('a'.repeat(40))}, not this head`)))
+})
+
+test('each summary field missing or of the wrong type: the tab still draws the diff and says what is missing', async () => {
+  for (const key of ['headSha', 'agent', 'recommendation', 'notRead', 'bullets'])
+    for (const bad of [undefined, 42]) {
+      const s: Record<string, unknown> = summary()
+      if (bad === undefined) delete s[key]
+      else s[key] = bad
+      const t = await open({ 'pr.get': get({ summary: s }) })
+      await settle()
+      assert.equal(byClass(t.root, 'line').length, 3, `${key}=${bad}: the diff is drawn`)
+      assert.ok(texts(t.root).some((x) => x.startsWith('Part of the AI summary could not be read: ') && x.includes(key)), `${key}=${bad}: named`)
+      assert.ok(button(bar(t), 'Approve'))
+    }
+  // A bad bullet is not shown and the first one is named; a bad where only loses its link; the summary itself of a wrong type.
+  const r = readSummary(summary({ bullets: [null, { topic: 'risk' }, { topic: 'odd', text: 'x' }, B('risk', 'kept', { path: 'a', line: -1 } as never)] }))!
+  assert.deepEqual(r.risks, [{ topic: 'risk', text: 'kept' }])
+  assert.equal(r.problem, 'bullets[0] is not an object')
+  const t = await open({ 'pr.get': get({ summary: 'not a summary' }) })
+  await settle()
+  assert.equal(byClass(t.root, 'line').length, 3)
+})
+
+test('own pull request: Approve and Ask for changes stay, the host\'s refusal is shown in its words, Comment works', async () => {
+  const why = 'Unprocessable Entity: Review Can not approve your own pull request'
+  const t = await open({ 'pr.get': get({ pr: pr({ author: 'sample-reviewer' }) }), 'verdict.post': new Error(why) })
+  await settle()
+  assert.ok(texts(bar(t)).includes('You opened this pull request; the host may refuse your verdict.'))
+  assert.ok(button(bar(t), 'Ask for changes'))
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  assert.deepEqual(verdicts(t).map((c) => c.input), [{ ref, verdict: 'approve', headSha: H }])
+  assert.equal(byClass(bar(t), 'result')[0]!.textContent, why)
+  const anchor = await postFrom(t, byClass(t.root, 'line')[2]!, 'still commenting')
+  assert.deepEqual(anchor, { path: 'server/app.ts', side: 'new', newLine: 15, ...shas })
+})
+
+test('Ctrl+Enter pressed twice while asking for changes sends one request', async () => {
+  let release!: () => void
+  const t = await open({ 'pr.get': get(), 'verdict.post': () => new Promise((r) => (release = () => r({ ok: true }))) })
+  await settle()
+  await button(bar(t), 'Ask for changes').fire('click')
+  const area = byTag(bar(t), 'textarea')[0]!
+  area.value = 'Add a TTL.'
+  void area.fire('keydown', { key: 'Enter', ctrlKey: true })
+  await tick()
+  void area.fire('keydown', { key: 'Enter', ctrlKey: true })
+  await tick()
+  release()
+  await settle()
+  assert.equal(verdicts(t).length, 1)
+})
+
+test('the head the verdict goes on is shown beside the buttons before the press', async () => {
+  const t = await open({ 'pr.get': get() })
+  await settle()
+  assert.ok(texts(bar(t)).includes(`On ${short(H)}`))
+  assert.equal(verdicts(t).length, 0)
+})
+
+test('Approve stays disabled after the host takes it, with the result shown', async () => {
+  const t = await open({ 'pr.get': get(), 'verdict.post': { ok: true } })
+  await settle()
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  assert.equal(button(bar(t), 'Approve').disabled, true)
+  assert.ok(texts(bar(t)).includes(`Approved at ${short(H)}.`))
+  assert.equal(button(bar(t), 'Ask for changes').disabled, false)
+})
+
+test("the change bullets in the header are labelled as the agent's, and left out for another head", async () => {
+  let t = await open({ 'pr.get': get({ summary: summary() }) })
+  await settle()
+  const does = byClass(t.root, 'does')[0]!
+  assert.equal(does.textContent, "Agent's summary: Limits each share link to 60 views a minute.")
+  t = await open({ 'pr.get': get({ summary: summary({ headSha: 'a'.repeat(40) }) }) })
+  await settle()
+  assert.equal(byClass(t.root, 'does').length, 0)
+})
+
+const rules = () =>
+  [...readFileSync(new URL('./review.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .flatMap((m) => m[1]!.split(',').map((sel) => ({ sel: sel.trim(), body: m[2]! })))
+
+test("only a summary's own sentences are clipped, with room for the marks a script really uses", () => {
+  const clip = rules().filter((r) => /overflow:\s*clip/.test(r.body))
+  assert.deepEqual(clip.map((r) => r.sel).sort(), ['.check label', '.context dd', '.does', '.rec', '.risks li > .text'])
+  for (const r of clip) assert.match(r.body, /overflow-clip-margin:\s*0\.5em/, `${r.sel} leaves room for marks`)
+})
+
+test("a risk's sentence is never squeezed by its link: the sentence is a block, the link is in its own block after it", async () => {
+  const path = `a/${'deep/'.repeat(38)}index.ts` // 200 characters
+  assert.equal(path.length, 200)
+  const risky = (over: Record<string, unknown> = {}) => summary({ bullets: [B('risk', 'Share routes now run before the session.', { path, line: 15 }), B('risk', 'No link on this one.'), ...plain()], ...over })
+  for (const [name, s, tag] of [['this head', risky(), 'button'], ['another head', risky({ headSha: 'a'.repeat(40) }), 'span']] as const) {
+    const t = await open({ 'pr.get': get({ summary: s }) })
+    const [first, second] = byTag(byClass(t.root, 'risks')[0]!, 'li')
+    assert.deepEqual(first!.childNodes.map((c) => (c as FEl).tagName), ['p', 'p'], `${name}: two blocks`)
+    const [sentence, under] = first!.childNodes as FEl[]
+    assert.equal(sentence!.getAttribute('class'), 'text')
+    assert.equal(sentence!.textContent, 'Share routes now run before the session.', `${name}: the sentence alone in the first block`)
+    assert.equal(under!.childNodes.length, 1)
+    const link = under!.childNodes[0] as FEl
+    assert.equal(link.tagName, tag, name)
+    assert.equal(link.getAttribute('class'), 'where mono')
+    assert.equal(link.getAttribute('title'), `${path}:15`, `${name}: the whole path is in the title`)
+    assert.equal(link.textContent, `${path.slice(0, 24)}…${path.slice(-35)}:15`, `${name}: shortened in the middle`)
+    assert.ok(link.textContent.length <= 64 && link.textContent.endsWith('index.ts:15'))
+    assert.deepEqual(second!.childNodes.map((c) => (c as FEl).tagName), ['p'], `${name}: a risk with no link is its sentence only`)
+  }
+  // A short path is shown whole. An astral character is never cut in half.
+  let t = await open({ 'pr.get': get({ summary: summary() }) })
+  assert.equal(byClass(t.root, 'where')[0]!.textContent, 'server/app.ts:15')
+  t = await open({ 'pr.get': get({ summary: summary({ bullets: [B('risk', 'Emoji path.', { path: '😀'.repeat(100), line: 1 }), ...plain()] }) }) })
+  assert.equal(byClass(t.root, 'where')[0]!.textContent, `${'😀'.repeat(24)}…${'😀'.repeat(35)}:1`)
+  // The stylesheet lays the item out as blocks: no grid or flex row, at any width, and the link never wider than the item.
+  const li = rules().filter((r) => r.sel === '.risks li')
+  assert.equal(li.length, 1, 'one rule, none in a media query')
+  assert.doesNotMatch(li[0]!.body, /display|grid|flex|float/)
+  assert.match(rules().find((r) => r.sel === '.where')!.body, /max-width:\s*100%/)
+})
+
+test('an unknown key of a summary is never shown: the reason says where, in Tandem\'s words', async () => {
+  const key = 'a' + '\u0301'.repeat(39)
+  const t = await open({ 'pr.get': get({ summary: { ...summary({ bullets: plain() }), [key]: 1 } }) })
+  assert.ok(texts(t.root).includes('Part of the AI summary could not be read: the summary has an unknown field. The rest is shown.'))
+  assert.ok(!texts(t.root).some((x) => x.includes('\u0301')), 'none of the key reaches the page')
+  assert.ok(!green(t))
+})
+
+test('the decision bar never hides a row moved to by keyboard: scroll padding at least its height', () => {
+  const css = readFileSync(new URL('./review.css', import.meta.url), 'utf8')
+  const pads = [...css.matchAll(/scroll-padding-bottom:\s*(\d+)px/g)].map((m) => Number(m[1]))
+  assert.ok(pads.length >= 1 && Math.min(...pads) >= 96, String(pads))
+})
+
+test("an agent's summary is untrusted text: hostile bullets stay text, and no risk or check is cut", async () => {
+  const many = Array.from({ length: 9 }, (_, i) => B(i % 2 ? 'risk' : 'check', `${HOSTILE} ${i}`, i % 2 ? { path: HOSTILE, line: 1 } : undefined))
+  const t = await open({ 'pr.get': get({ summary: summary({ agent: HOSTILE, recommendation: 'approve', notRead: [HOSTILE], bullets: many }) }), 'verdict.post': { ok: true } })
+  await settle()
+  assert.deepEqual(unsafe(t.root), [])
+  const shown = texts(t.root)
+  for (let i = 0; i < 9; i++) assert.ok(shown.includes(`${HOSTILE} ${i}`), String(i))
+  assert.ok(shown.includes(HOSTILE))
+  assert.ok(byClass(t.root, 'where').length === 4 && byClass(t.root, 'where').every((w) => w.getAttribute('title') === `${HOSTILE}:1` && w.textContent.includes('…')), 'a long hostile path is shortened as text, whole in the title')
+  assert.equal(byTag(byClass(t.root, 'risks')[0]!, 'li').length, 4)
+  assert.equal(byClass(t.root, 'check').length, 5)
+  assert.equal(verdicts(t).length, 0)
+})
+
+// ---- Task 8, second fix round. ----
+test('a summary of this head that could not be read in full never draws the green line: it warns that risks may be missing', async () => {
+  const cases: Record<string, unknown> = {
+    'bullets not an array': summary({ bullets: 'Share routes run before the session.' }),
+    'a topic spelled "Risk"': summary({ bullets: [{ topic: 'Risk', text: 'Share routes run before the session.' }, ...plain()] }),
+    'a risk whose text is not a string': summary({ bullets: [{ topic: 'risk', text: 42 }, ...plain()] }),
+    'an unknown topic': summary({ bullets: [{ topic: 'danger', text: 'Share routes run before the session.' }, ...plain()] }),
+    'an empty object': {},
+    // The tester's open case at 36cc39e, and what the sweep found beside it.
+    'a number in notRead': summary({ notRead: [5], bullets: [...plain()] }),
+    'an unknown key': { ...summary({ bullets: [...plain()] }), risks: [] },
+    'eight bullets, none a risk': summary({ bullets: Array.from({ length: 8 }, (_, i) => B('check', `Check ${i}`)) }),
+    'a bullet with empty text': summary({ bullets: [B('check', ''), ...plain()] }),
+    'two change bullets': summary({ bullets: [B('change', 'Adds a route.'), ...plain()] }),
+    // The reviewer's and security's asks at 40bfffd.
+    'no bullets at all': summary({ bullets: [] }),
+    'no change bullet': summary({ bullets: [B('size', '1 file.'), B('check', 'The order.')] }),
+    'no size bullet': summary({ bullets: [B('change', 'Fixes a typo.'), B('check', 'The order.')] }),
+    'a bullet of spaces': summary({ bullets: [B('check', ' \t\n '), ...plain()] }),
+    'a bullet of invisible characters': summary({ bullets: [B('check', '\u200b\u2060'), ...plain()] }),
+    'a bullet of 241 characters': summary({ bullets: [B('check', 'x'.repeat(241)), ...plain()] }),
+    'five combining marks in a row': summary({ bullets: [B('check', 'Za\u0301\u0301\u0301\u0301\u0301lgo'), ...plain()] }),
+    "the tester's: five marks with a zero-width joiner between each": summary({ bullets: [B('check', 'e\u0301\u200d\u0301\u200d\u0301\u200d\u0301\u200d\u0301'), ...plain()] }),
+    "the reviewer's: 80 accents on one letter, split by joiners": summary({ bullets: [B('check', 'a' + '\u0301\u0301\u0301\u0301\u200d'.repeat(20)), ...plain()] }),
+    'stacked marks in a file not read': summary({ notRead: ['a' + '\u0336'.repeat(500)], bullets: plain() }),
+  }
+  for (const [name, s] of Object.entries(cases)) {
+    const t = await open({ 'pr.get': get({ summary: s }) })
+    await settle()
+    assert.ok(!texts(t.root).includes('Nothing risky found'), name)
+    assert.equal(byClass(t.root, 'clear').length, 0, name)
+    const warn = byClass(t.root, 'unread')[0]
+    assert.ok(warn, name)
+    assert.equal(warn!.textContent, 'The AI summary could not be read in full, so risks may be missing. Review the diff yourself.', name)
+    assert.equal(byClass(t.root, 'line').length, 3, `${name}: the diff is drawn`)
+  }
+})
+
+test('"N more risky parts" moves focus to the first risk it opens', async () => {
+  const bullets = Array.from({ length: 7 }, (_, i) => B('risk', `Risk ${i + 1}`))
+  const t = await open({ 'pr.get': get({ summary: summary({ bullets }) }) })
+  await settle()
+  const field = byClass(t.root, 'field')[0]!
+  const more = button(field, '2 more risky parts')
+  more.focus()
+  await more.fire('click')
+  const lis = byTag(byClass(field, 'risks')[0]!, 'li')
+  assert.equal(t.doc.activeElement, lis[5])
+  assert.equal(lis[5]!.getAttribute('tabindex'), '-1')
+})
+
+// ---- Task 8, the green line: only a summary that matches src/core/summary.ts exactly may draw it. ----
+// The sweep is generated from two valid summaries, so a field added later is swept without anyone thinking of it.
+// Every place in them (each field, each list item) is replaced with every wrong value, and each object gets an
+// unknown key. Only the changes named in STILL_VALID leave a valid summary; no other may ever draw the green line.
+const HUGE = 'x'.repeat(100_000)
+const WRONG: Record<string, (old: unknown) => unknown> = {
+  null: () => null,
+  'a number': () => 5,
+  zero: () => 0,
+  'a negative number': () => -1,
+  'a fraction': () => 1.5,
+  'a hundred': () => 100,
+  'a huge number': () => 1e308,
+  true: () => true,
+  'a string': () => 'x',
+  'an empty string': () => '',
+  'a huge string': () => HUGE,
+  spaces: () => ' \t\n ',
+  'a 241-character string': () => 'x'.repeat(241), // one past a bullet's limit
+  'five combining marks in a row': () => 'a' + '\u0301'.repeat(5),
+  'five marks split by joiners': () => 'e\u0301\u200d\u0301\u200d\u0301\u200d\u0301\u200d\u0301',
+  'an array': () => ['x'],
+  'an empty array': () => [],
+  'a huge array': (old) => Array.from({ length: 2000 }, () => (Array.isArray(old) && old.length ? old[0] : 'x')), // of its own valid items
+  'an object': () => ({ a: 1 }),
+  'an empty object': () => ({}),
+  'a huge object': () => Object.fromEntries(Array.from({ length: 2000 }, (_, i) => [`k${i}`, 'x'])),
+}
+const STILL_VALID = new Set([
+  'headSha: a string', // valid, but for another head: no green line either
+  'agent: a string', 'bullets.*.text: a string', 'notRead.*: a string', 'bullets.*.where.path: a string',
+  'notRead.*: a 241-character string', 'bullets.*.where.path: a 241-character string', // a path may be 300 long
+  'notRead: an array', 'notRead: an empty array', 'notRead.*: missing',
+  'bullets.*: missing', // unless it is the change or the size bullet: wrongSummaries says so
+  'bullets.*.where: missing', 'bullets.*.where.line: a number', 'bullets.*.where.line: a hundred',
+  'moreRisks: zero', 'moreRisks: a number', // 5 more risky parts: valid, and no green line
+])
+type Path = (string | number)[]
+const places = (v: unknown, at: Path = []): Path[] =>
+  v && typeof v === 'object' ? Object.keys(v).flatMap((k) => { const p = [...at, Array.isArray(v) ? Number(k) : k]; return [p, ...places((v as any)[k], p)] }) : []
+const objects = (v: unknown, at: Path = []): Path[] =>
+  v && typeof v === 'object' ? [...(Array.isArray(v) ? [] : [at]), ...Object.keys(v).flatMap((k) => objects((v as any)[k], [...at, Array.isArray(v) ? Number(k) : k]))] : []
+const changed = (base: unknown, at: Path, change: (parent: any, key: string | number) => void) => {
+  const copy = structuredClone(base) as any
+  const parent = at.slice(0, -1).reduce((o, k) => o[k], copy)
+  change(parent, at.at(-1)!)
+  return copy
+}
+function* wrongSummaries(base: Record<string, unknown>): Generator<{ name: string; s: unknown; stillValid: boolean }> {
+  for (const at of places(base)) {
+    const name = at.map((k) => (typeof k === 'number' ? '*' : k)).join('.')
+    const old = at.reduce((o: any, k) => o[k], base)
+    const all: [string, ((old: unknown) => unknown) | undefined][] = [['missing', undefined], ...Object.entries(WRONG)]
+    for (const [what, make] of all) {
+      const s = changed(base, at, (p, k) => (make ? (p[k] = make(old)) : Array.isArray(p) ? p.splice(k as number, 1) : delete p[k]))
+      const required = !make && at.length === 2 && at[0] === 'bullets' && ['change', 'size'].includes(old.topic) // every summary needs these two
+      yield { name: `${at.join('.')}: ${what}`, s, stillValid: !required && STILL_VALID.has(`${name}: ${what}`) }
+    }
+  }
+  for (const at of objects(base)) yield { name: `${at.join('.') || 'the summary'}: an unknown extra key`, s: changed(base, [...at, 'extra'], (p, k) => (p[k] = 1)), stillValid: false }
+  for (const [what, make] of Object.entries(WRONG)) yield { name: `the summary itself: ${what}`, s: make(base), stillValid: false }
+}
+const noRisk = () => summary({ notRead: ['docs/big.md'], bullets: summary().bullets.filter((b) => b.topic !== 'risk') })
+const SWEPT = 1226 // wrong summaries the sweep draws; a change to the fixtures or to WRONG changes it
+const green = (t: { root: FNode }) => texts(t.root).includes('Nothing risky found') || byClass(t.root, 'clear').length > 0
+
+test('the sweep: no wrong value in any field of a summary ever draws the green line', async () => {
+  assert.ok(green(await open({ 'pr.get': get({ summary: noRisk() }) })), 'a valid summary of this head with zero risks draws it')
+  assert.ok(!green(await open({ 'pr.get': get({ summary: summary() }) })), 'one with a risk does not')
+  let swept = 0
+  const drew: string[] = []
+  for (const [label, base] of [['no risk', noRisk()], ['one risk', summary()]] as const) {
+    assert.equal(summaryProblem(base), null, label)
+    for (const { name, s, stillValid } of wrongSummaries(base)) {
+      const t = await open({ 'pr.get': get({ summary: s }) })
+      assert.equal(summaryProblem(s) === null, stillValid, `${label}, ${name}: ${summaryProblem(s) ?? 'taken as valid'}`)
+      // A reason is Tandem's own words: no key and no value of the summary is in it (the sweep's are 'extra', 'k0'…, 'xxxxx').
+      if (!stillValid) assert.match(summaryProblem(s)!, /^(?!.*(extra|k\d|xxxxx))[a-zA-Z0-9 .,:_[\]]{1,120}$/, `${label}, ${name}`)
+      if (stillValid) {
+        // Still a valid summary, so the strict rule is not "never": it draws the line exactly when it is for this head, no risk is left and none is unlisted.
+        assert.equal(green(t), (s as { headSha: unknown }).headSha === H && readSummary(s)!.risks.length === 0 && (s as { moreRisks: unknown }).moreRisks === 0, `${label}, ${name}`)
+        continue
+      }
+      swept++
+      if (green(t)) drew.push(`${label}, ${name}`)
+      if (s !== null) assert.equal(byClass(t.root, 'line').length, 3, `${label}, ${name}: the diff is still drawn`)
+      if (s !== null && !byClass(t.root, 'field').length) assert.equal(byClass(t.root, 'unread').length, 1, `${label}, ${name}: the warning is drawn`)
+    }
+  }
+  const wrong = new Set([...wrongSummaries(noRisk())].filter((w) => !w.stillValid).map((w) => w.name))
+  for (const what of ['missing', 'a negative number', 'a fraction', 'a string', 'a hundred']) assert.ok(wrong.has(`moreRisks: ${what}`), `moreRisks ${what} is swept as wrong`)
+  // noRisk's bullets are product, recent, change, check, check, size: an empty list, and the change or the size bullet gone.
+  for (const name of ['bullets: an empty array', 'bullets.2: missing', 'bullets.5: missing']) assert.ok(wrong.has(name), `${name} is swept as wrong`)
+  for (const what of ['spaces', 'a 241-character string', 'five combining marks in a row', 'an empty string'])
+    for (const i of [0, 2, 3, 5]) assert.ok(wrong.has(`bullets.${i}.text: ${what}`), `bullets.${i}.text: ${what} is swept as wrong`)
+  for (const where of ['agent', 'headSha', 'notRead.0']) for (const what of ['spaces', 'five combining marks in a row']) assert.ok(wrong.has(`${where}: ${what}`), `${where}: ${what} is swept as wrong`)
+  assert.deepEqual(drew, [], 'these drew the green line')
+  assert.equal(swept, SWEPT)
+})
+
+test('moreRisks: risky parts the agent did not list are counted and said in the warning tone, and never leave a green line', async () => {
+  // Three listed and two more: the heading counts five, the line says where the other two are, the checks are as they were.
+  const three = [B('risk', 'One', { path: 'server/app.ts', line: 15 }), B('risk', 'Two'), B('risk', 'Three'), B('check', 'A'), B('check', 'B'), ...plain()]
+  let t = await open({ 'pr.get': get({ summary: summary({ bullets: three, moreRisks: 2 }) }) })
+  let field = byClass(t.root, 'field')[0]!
+  assert.equal(byTag(field, 'h2')[0]!.textContent, '5 risky parts')
+  assert.equal(byTag(byClass(field, 'risks')[0]!, 'li').length, 3)
+  assert.equal(byClass(field, 'unlisted')[0]!.textContent, 'and 2 more risky parts in the line comments')
+  assert.equal(byClass(t.root, 'left')[0]!.textContent, '2 checks left')
+  assert.ok(!green(t))
+  assert.equal(byClass(t.root, 'unread').length, 0, 'a valid summary: no "could not be read"')
+
+  // None listed and one more: still the risk block, never the green line.
+  t = await open({ 'pr.get': get({ summary: summary({ bullets: [B('check', 'A'), ...plain()], moreRisks: 1 }) }) })
+  field = byClass(t.root, 'field')[0]!
+  assert.equal(byTag(field, 'h2')[0]!.textContent, '1 risky part')
+  assert.equal(byClass(field, 'unlisted')[0]!.textContent, '1 risky part in the line comments')
+  assert.equal(byClass(field, 'risks').length, 0)
+  assert.equal(byClass(t.root, 'left')[0]!.textContent, '1 check left')
+  assert.ok(!green(t))
+
+  // Zero more: the block is as before, with no such line.
+  t = await open({ 'pr.get': get({ summary: summary({ bullets: three }) }) })
+  assert.equal(byTag(byClass(t.root, 'field')[0]!, 'h2')[0]!.textContent, '3 risky parts')
+  assert.equal(byClass(t.root, 'unlisted').length, 0)
+
+  // Not a count the definition allows: no green line, the warning instead.
+  for (const bad of [undefined, -1, 0.5, '0', 100, null]) {
+    const s: Record<string, unknown> = summary({ bullets: [...plain()], moreRisks: bad })
+    if (bad === undefined) delete s.moreRisks
+    t = await open({ 'pr.get': get({ summary: s }) })
+    assert.ok(!green(t), `moreRisks ${bad}`)
+    assert.ok(texts(t.root).some((x) => x.startsWith('Part of the AI summary could not be read: moreRisks ')), `moreRisks ${bad}: named`)
+    assert.equal(byClass(t.root, bad === 100 ? 'unlisted' : 'unread').length, 1, `moreRisks ${bad}: said in the warning tone`)
+  }
 })

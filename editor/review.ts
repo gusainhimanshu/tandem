@@ -3,7 +3,8 @@
 // page only as text nodes or ordinary attributes through h() below: never parsed as HTML, never an href,
 // never an event attribute (Threats, T8). Links open only https URLs on the pull request's own host.
 import type { PluginRequestOutput } from 'orca'
-import type { Anchor, ChangedFile, Comment, HostKind, PullRequestRef, Thread } from '../src/core/model.ts'
+import type { Anchor, Bullet, ChangedFile, Comment, HostKind, PullRequestRef, ReviewState, Summary, Thread } from '../src/core/model.ts'
+import { summaryProblem, TOPIC_MAX } from '../src/core/summary.ts'
 
 type PrAnswer = PluginRequestOutput<'pr.get'>
 type Row = PluginRequestOutput<'pr.file'>['rows'][number]
@@ -40,6 +41,7 @@ const ICONS = {
   agent: ['M12 8V4H8', 'M6 8h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2z', 'M2 14h2m16 0h2m-7-1v2m-6-2v2'],
   risk: ['m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3', 'M12 9v4m0 4h.01'],
   external: ['M15 3h6v6', 'M10 14 21 3', 'M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6'],
+  check: ['M20 6 9 17l-5-5'],
 }
 function icon(name: keyof typeof ICONS): Node {
   const NS = 'http://www.w3.org/2000/svg'
@@ -53,6 +55,7 @@ function icon(name: keyof typeof ICONS): Node {
   }
   return svg
 }
+const setText = (el: Node & ParentNode, text: string) => (el.replaceChildren(), append(el, [text]))
 const vh = (text: string) => h('span', { class: 'vh' }, text)
 
 // ---- Pure helpers, exported for the tests. ----
@@ -162,6 +165,262 @@ function ago(iso: string, now: number) {
   return 'just now'
 }
 
+export const short = (sha: string) => sha.slice(0, 7)
+const REC = { approve: 'approve', request_changes: 'ask for changes', comment: 'comment only' } as const
+
+// The summary as the tab shows it. Every field may be missing or of the wrong type: what can be shown is kept, so a
+// risk is never lost to a fault elsewhere. Risks and checks are never cut; the 7-bullet cap is for the other bullets.
+// Whether it is a valid summary is not decided here, field by field: problem is the one strict answer.
+export type Brief = {
+  headSha: string | null
+  agent: string | null
+  recommendation: Summary['recommendation'] | null
+  notRead: string[]
+  risks: Bullet[]
+  checks: Bullet[]
+  others: Bullet[]
+  moreRisks: number // risky parts the agent found and did not list; 0 when it gave no such count
+  problem: string | null // why it is not a valid summary (src/core/summary.ts), or null: the green line needs null
+}
+export function readSummary(raw: unknown): Brief | undefined {
+  if (raw === undefined || raw === null) return undefined
+  const o = (typeof raw === 'object' && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>
+  const str = (k: string) => (typeof o[k] === 'string' && o[k] !== '' ? (o[k] as string) : null)
+  const recommendation = typeof o.recommendation === 'string' && Object.hasOwn(REC, o.recommendation) ? (o.recommendation as Summary['recommendation']) : null
+  const notRead = Array.isArray(o.notRead) ? o.notRead.filter((x): x is string => typeof x === 'string') : []
+  const bullets: Bullet[] = []
+  for (const x of Array.isArray(o.bullets) ? o.bullets : []) {
+    const b = x as Record<string, unknown> | null
+    if (!b || typeof b !== 'object' || typeof b.topic !== 'string' || !Object.hasOwn(TOPIC_MAX, b.topic) || typeof b.text !== 'string') continue
+    const w = b.where as Record<string, unknown> | null | undefined
+    const where = w && typeof w === 'object' && typeof w.path === 'string' && Number.isSafeInteger(w.line) && (w.line as number) > 0 ? { path: w.path, line: w.line as number } : undefined
+    bullets.push({ topic: b.topic as Bullet['topic'], text: b.text, ...(where ? { where } : {}) })
+  }
+  const risks = bullets.filter((b) => b.topic === 'risk')
+  const checks = bullets.filter((b) => b.topic === 'check')
+  const others = bullets.filter((b) => b.topic !== 'risk' && b.topic !== 'check').slice(0, Math.max(0, 7 - checks.length))
+  const moreRisks = Number.isSafeInteger(o.moreRisks) && (o.moreRisks as number) > 0 ? (o.moreRisks as number) : 0
+  return { headSha: str('headSha'), agent: str('agent'), recommendation, notRead, risks, checks, others, moreRisks, problem: summaryProblem(raw) }
+}
+const RISKS_SHOWN = 5 // more open behind "N more risky parts"
+
+// The AI summary: the risk block (or the green line), the checks, the context box, and the review run's state.
+function briefBlock(
+  ref: PullRequestRef,
+  summary: Brief | undefined,
+  fresh: boolean,
+  head: string,
+  review: ReviewState | undefined,
+  io: { goTo: (path: string, line: number) => void; ticked: Set<number>; countLeft: () => void; request: Env['request'] },
+): HTMLElement {
+  const of = (t: Bullet['topic']) => summary!.others.filter((b) => b.topic === t)
+  const out = h('section', { class: 'brief', 'aria-label': 'AI summary' })
+
+  // The run: queued, running, failed (with why), or the button.
+  const run = h('div', { class: 'run', role: 'status' })
+  const drawRun = (r: ReviewState | undefined, err?: string) => {
+    const button = (label: string): HTMLElement => {
+      const b = h('button', {
+        class: 'btn btn-secondary', type: 'button',
+        onclick: async () => {
+          ;(b as HTMLButtonElement).disabled = true
+          try {
+            drawRun((await io.request('review.run', { ref })) as ReviewState)
+          } catch (x) {
+            drawRun(r, message(x))
+          }
+        },
+      }, label)
+      return b
+    }
+    const line =
+      r?.state === 'queued' ? h('p', {}, 'AI review queued. It starts when the reviews before it finish.')
+      : r?.state === 'running' ? h('p', {}, 'AI review running. The summary appears here when it is done.')
+      : r?.state === 'failed' ? h('p', { class: 'failed' }, h('b', {}, 'AI review failed: '), r.why || 'no reason was given.')
+      : !summary ? h('p', {}, 'No AI summary for this pull request yet.')
+      : null
+    const again = r?.state === 'queued' || r?.state === 'running' ? null
+      : r?.state === 'failed' ? button('Run AI review again')
+      : !summary || !fresh ? button('Run AI review')
+      : null
+    run.replaceChildren()
+    append(run, [line, err ? h('p', { class: 'failed' }, `Could not start the AI review: ${err}`) : null, again])
+  }
+  drawRun(review)
+  if (!summary) return (append(out, [run]), out)
+
+  if (summary.problem) append(out, [h('p', { class: 'notice', role: 'note' }, `Part of the AI summary could not be read: ${summary.problem}. The rest is shown.`)])
+  if (!fresh) append(out, [h('p', { class: 'notice', role: 'note' }, summary.headSha ? `This summary is for ${short(summary.headSha)}, not this head (${short(head)}). Its line links are off.` : 'This summary does not say which head it is for. Its line links are off.')])
+
+  const { risks, checks, moreRisks } = summary
+  const checkList = checks.length
+    ? h('fieldset', { class: 'checks' },
+        h('legend', {}, 'Check before you approve'),
+        ...checks.map((c, i) => {
+          const id = `k${++uid}`
+          const box = h('input', { type: 'checkbox', id, onchange: () => (box.checked ? io.ticked.add(i) : io.ticked.delete(i), io.countLeft()) }) as HTMLInputElement
+          return h('div', { class: 'check' }, box, h('label', { for: id }, c.text))
+        }))
+    : null
+  // A long path is shortened in the middle, so its start, its file name and the line stay readable; the title holds all of it.
+  const where = ({ path, line }: NonNullable<Bullet['where']>) => {
+    const chars = [...path]
+    const label = chars.length > 60 ? `${chars.slice(0, 24).join('')}…${chars.slice(-35).join('')}:${line}` : `${path}:${line}`
+    return fresh
+      ? h('button', { class: 'where mono', type: 'button', title: `${path}:${line}`, onclick: () => io.goTo(path, line) }, label)
+      : h('span', { class: 'where mono', title: `${path}:${line}` }, label)
+  }
+  // Two blocks, the sentence and then its link: a path beside the sentence would take the width and leave the sentence none.
+  const item = (b: Bullet) => h('li', {}, h('p', { class: 'text' }, b.text), b.where ? h('p', {}, where(b.where)) : null)
+  const list = h('ul', { class: 'risks' }, ...risks.slice(0, RISKS_SHOWN).map(item))
+  const rest = risks.length - RISKS_SHOWN
+  const more: HTMLElement | null = rest > 0
+    ? h('button', { class: 'btn btn-ghost more', type: 'button', onclick: () => {
+        const shown = risks.slice(RISKS_SHOWN).map(item)
+        append(list, shown)
+        more!.parentNode?.removeChild(more!)
+        shown[0]!.setAttribute('tabindex', '-1') // focus goes to the first risk it opened, not to the page
+        shown[0]!.focus()
+      } }, `${rest} more risky ${rest === 1 ? 'part' : 'parts'}`)
+    : null
+  // The green line claims an agent read this head and found nothing. It is drawn in one case only: a summary that is
+  // valid as a whole (problem is null), for the head on screen, with zero risks listed and zero more. Every other
+  // summary gets another line. The heading counts the listed risks and the ones left as line comments.
+  const nothingRisky = summary.problem === null && fresh && risks.length === 0 && moreRisks === 0
+  const parts = (n: number) => `${n} risky ${n === 1 ? 'part' : 'parts'}`
+  const unlisted = moreRisks ? h('p', { class: 'unlisted' }, icon('risk'), `${risks.length ? `and ${moreRisks} more` : moreRisks} risky ${moreRisks === 1 ? 'part' : 'parts'} in the line comments`) : null
+  const field = risks.length || moreRisks
+    ? h('section', { class: 'field', 'aria-labelledby': 'risk-h' },
+        h('h2', { id: 'risk-h' }, icon('risk'), parts(risks.length + moreRisks)), risks.length ? list : null, more, unlisted, checkList)
+    : nothingRisky
+      ? h('section', { class: 'clear-box', 'aria-label': 'Risks' }, h('p', { class: 'clear' }, icon('check'), 'Nothing risky found'), checkList)
+    : summary.problem !== null
+      ? h('section', { class: 'clear-box', 'aria-label': 'Risks' }, h('p', { class: 'unread' }, icon('risk'), 'The AI summary could not be read in full, so risks may be missing. Review the diff yourself.'), checkList)
+      : h('section', { class: 'clear-box', 'aria-label': 'Risks' }, h('p', {}, 'No AI summary for this head: the summary is for another head, so it says nothing about the risks of this one.'), checkList)
+  const facts = ([['product', 'Product'], ['recent', 'Lately'], ['size', 'Size']] as const).flatMap(([t, label]) =>
+    of(t).map((b) => h('div', {}, h('dt', {}, label), h('dd', { class: 'text' }, b.text))))
+  const notRead = summary.notRead.length ? h('div', {}, h('dt', {}, 'Not read by the agent'), h('dd', { class: 'mono text' }, summary.notRead.join('\n'))) : null
+  const context = facts.length || notRead ? h('aside', { class: 'context', 'aria-labelledby': 'ctx-h' }, h('h2', { id: 'ctx-h' }, 'Context'), h('dl', {}, ...facts, notRead)) : null
+  append(out, [h('div', { class: risks.length || moreRisks ? 'grid' : 'grid quiet' }, field, context), run])
+  return out
+}
+
+// The bar that stays on screen: the agent's recommendation (never a verdict), checks left, the one-off allowance,
+// Ask for changes and Approve. Approve is pressed only by a person: nothing here calls it on its own.
+function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Brief | undefined, fresh: boolean, left: HTMLElement, now: () => number): HTMLElement {
+  const { pr, me } = data
+  const head = pr.head.sha
+  const rec = !summary ? null
+    : !fresh ? h('p', { class: 'rec' }, icon('agent'), h('span', {}, `Agent's recommendation is for ${summary.headSha ? short(summary.headSha) : 'an unknown head'}, not this head.`, h('span', { class: 'sub' }, 'Run the AI review again for this head.')))
+    : h('p', { class: 'rec' }, icon('agent'), h('span', {}, 'Agent recommends: ', h('b', {}, summary.recommendation ? REC[summary.recommendation] : 'comment only'), h('span', { class: 'sub' }, `${summary.agent ?? 'The agent'}. It has not approved; a person decides.`)))
+  const bar = h('section', { class: 'decide', 'aria-label': 'Decision' })
+  const result = h('p', { class: 'result', role: 'status' })
+  const say = (text: string, failed = false) => {
+    result.setAttribute('role', failed ? 'alert' : 'status')
+    result.setAttribute('class', failed ? 'result failed' : 'result')
+    setText(result, text)
+  }
+  const acts = h('div', { class: 'acts' })
+  append(bar, [rec, left, acts, result])
+
+  if (pr.state !== 'open') {
+    append(acts, [h('p', { class: 'muted' }, `This pull request is ${pr.state}: there is nothing to decide.`)])
+    return bar
+  }
+  // Your own pull request: the host decides whether you may, and its answer is shown as it comes.
+  const own = pr.author === me ? h('p', { class: 'own muted' }, 'You opened this pull request; the host may refuse your verdict.') : null
+
+  // The one-off allowance: an agent may approve this head once, for its time left.
+  const once = h('span', { class: 'once' })
+  let until = data.allowanceUntil ?? 0
+  const drawOnce = () => {
+    once.replaceChildren()
+    const mins = Math.ceil((until - now()) / 60_000)
+    if (mins > 0) {
+      append(once, [h('span', { class: 'muted' }, icon('agent'), `An agent may approve ${short(head)} once, for ${mins} more ${mins === 1 ? 'minute' : 'minutes'}`)])
+      const t = setTimeout(() => once.isConnected !== false && drawOnce(), 30_000) as { unref?: () => void }
+      t.unref?.() // never keeps a test process alive
+      return
+    }
+    if (data.agentsMayApprove && !pr.fromFork) return append(once, [h('span', { class: 'muted' }, 'Agents may approve in this repository.')])
+    const b = h('button', {
+      class: 'btn btn-ghost', type: 'button',
+      onclick: async () => {
+        ;(b as HTMLButtonElement).disabled = true
+        try {
+          until = ((await env.request('approval.allowOnce', { ref, headSha: head })) as { until: number }).until
+          drawOnce()
+        } catch (x) {
+          ;(b as HTMLButtonElement).disabled = false
+          say(message(x), true)
+        }
+      },
+    }, icon('agent'), 'Let an agent approve this head once')
+    append(once, [b])
+  }
+  drawOnce()
+
+  let approved = false // Approve stays off once the host took it at this head
+  const busy = (on: boolean) => {
+    for (const b of [ask, sendBtn]) if (b) (b as HTMLButtonElement).disabled = on
+    ;(approve as HTMLButtonElement).disabled = on || approved
+  }
+  const post = async (verdict: 'approve' | 'request_changes', body?: string) => {
+    busy(true)
+    say(verdict === 'approve' ? 'Approving…' : 'Asking for changes…')
+    try {
+      await env.request('verdict.post', { ref, verdict, headSha: head, ...(body !== undefined ? { body } : {}) })
+      if (verdict === 'approve') approved = true
+      say(verdict === 'approve' ? `Approved at ${short(head)}.` : `Asked for changes at ${short(head)}.`)
+      if (form) (form.parentNode?.removeChild(form), (form = sendBtn = null), ask.setAttribute('aria-expanded', 'false'))
+    } catch (x) {
+      say(message(x), true) // the host's refusal, as it is
+    } finally {
+      busy(false)
+    }
+  }
+
+  // Ask for changes needs text: a box opens above the bar.
+  let form: HTMLElement | null = null
+  let sendBtn: HTMLElement | null = null
+  const ask = h('button', {
+    class: 'btn btn-secondary', type: 'button', 'aria-expanded': 'false',
+    onclick: () => {
+      if (form) return
+      const id = `v${++uid}`
+      const area = h('textarea', { id, rows: 3 }) as HTMLTextAreaElement
+      sendBtn = h('button', { class: 'btn btn-secondary', type: 'submit' }, 'Send: ask for changes')
+      const err = h('p', { class: 'err', role: 'alert' })
+      const send = async (e?: Event) => {
+        e?.preventDefault()
+        if ((sendBtn as HTMLButtonElement | null)?.disabled) return // one request at a time, from the button or Ctrl+Enter
+        if (!area.value.trim()) return setText(err, 'Say what needs to change first.')
+        err.replaceChildren()
+        await post('request_changes', area.value)
+      }
+      area.addEventListener('keydown', (e) => {
+        const k = e as KeyboardEvent
+        if (k.key === 'Enter' && (k.ctrlKey || k.metaKey) && !k.isComposing) void send(k)
+      })
+      const close = () => {
+        form?.parentNode?.removeChild(form)
+        form = sendBtn = null
+        ask.setAttribute('aria-expanded', 'false')
+        ask.focus()
+      }
+      form = h('form', { class: 'box ask', onsubmit: (e) => void send(e) },
+        h('label', { for: id }, `What needs to change in #${ref.number}`), area, err,
+        h('div', { class: 'acts' }, sendBtn, h('button', { class: 'btn btn-ghost', type: 'button', onclick: close }, 'Cancel')))
+      bar.insertBefore(form, bar.childNodes[0] ?? null)
+      ask.setAttribute('aria-expanded', 'true')
+      area.focus()
+    },
+  }, 'Ask for changes')
+  const approve = h('button', { class: 'btn btn-primary', type: 'button', onclick: () => void post('approve') }, icon('check'), 'Approve')
+  append(acts, [own, once, h('span', { class: 'at muted' }, `On ${short(head)}`), ask, approve])
+  return bar
+}
+
 // ---- The tab ----
 export async function start(env: Env): Promise<void> {
   D = env.doc
@@ -226,7 +485,10 @@ export async function start(env: Env): Promise<void> {
       : null
   const onHost = `Open on ${ref.host}`
 
-  const risks = (data.summary?.bullets ?? []).filter((b) => b.topic === 'risk' && b.where)
+  // The summary is the agent's: untrusted text, at most 7 bullets. Its line marks hold only at the head it was written for.
+  const summary = readSummary(data.summary)
+  const fresh = !!summary && summary.headSha === pr.head.sha
+  const risks = fresh ? summary.risks.filter((b) => b.where) : []
   const riskyLine = (path: string, line?: number) => line !== undefined && risks.some((b) => b.where!.path === path && b.where!.line === line)
   const riskyFile = (path: string) => risks.some((b) => b.where!.path === path)
   const ordered = [...files].sort((a, b) => Number(riskyFile(b.path)) - Number(riskyFile(a.path)))
@@ -265,9 +527,25 @@ export async function start(env: Env): Promise<void> {
     { class: 'head' },
     h('h1', {}, pr.title, ' ', h('span', { class: 'num' }, `#${ref.number}`)),
     h('p', { class: 'meta' }, `${ref.path} · ${pr.head.branch} into ${pr.base.branch} · by ${pr.author} · ${size}${state}`, ' ', toHost(onHost)),
+    ...(fresh ? summary.others.filter((b) => b.topic === 'change') : []).map((b) => h('p', { class: 'does' }, h('span', { class: 'by' }, icon('agent'), "Agent's summary: "), h('span', { class: 'text' }, b.text))),
     h('details', { class: 'desc' }, h('summary', {}, 'Description'), h('p', { class: 'text' }, pr.body.trim() || 'No description.')),
   )
-  const brief = h('section', { class: 'brief-slot', 'aria-label': 'AI summary' }, h('p', {}, 'No AI summary for this pull request yet.'))
+  const riskRows = new Map<string, HTMLElement>() // 'path:line' → its diff row, filled as each file loads
+  const goTo = (path: string, line: number) => {
+    const tr = riskRows.get(`${path}:${line}`)
+    tr?.scrollIntoView?.({ block: 'center' })
+    tr?.focus()
+  }
+  const checks = summary?.checks ?? []
+  const ticked = new Set<number>() // ticks live in this tab only: never stored, never posted, never block Approve
+  const left = h('p', { class: 'left', 'aria-live': 'polite' })
+  const countLeft = () => {
+    const n = checks.length - ticked.size
+    setText(left, checks.length ? (n ? `${n} ${n === 1 ? 'check' : 'checks'} left` : 'All checks done') : '')
+  }
+  countLeft()
+  const brief = briefBlock(ref, summary, fresh, pr.head.sha, data.review, { goTo, ticked, countLeft, request: env.request })
+  const bar = decisionBar(env, ref, data, summary, fresh, left, now)
   const loose = h('section', { class: 'loose', 'aria-labelledby': 'loose-h', hidden: true }, h('h2', { id: 'loose-h' }, 'Comments not on a shown line'))
   const more = data.moreComments
   const moreNote =
@@ -283,7 +561,7 @@ export async function start(env: Env): Promise<void> {
   if (!data.complete) append(nav, [h('p', { class: 'notice' }, 'The host listed only some files.', ' ', toHost(onHost))])
 
   const work = h('div', { class: 'work' }, nav, diffs)
-  show(header, brief, moreNote, loose, files.length ? work : h('div', { class: 'state' }, h('h2', {}, 'No changed files'), h('p', {}, 'This pull request changes no files.')))
+  show(header, brief, moreNote, loose, files.length ? work : h('div', { class: 'state' }, h('h2', {}, 'No changed files'), h('p', {}, 'This pull request changes no files.')), bar)
 
   const articles = ordered.map((f, i) => {
     const id = `f${i}`
@@ -299,7 +577,7 @@ export async function start(env: Env): Promise<void> {
           'button',
           { type: 'button', title: label, onclick: () => (art.scrollIntoView?.({ block: 'start' }), (art.querySelector?.('tr[tabindex="0"]') as HTMLElement | null)?.focus()) },
           h('span', { class: 'path' }, f.path),
-          h('span', { class: 'n' }, `+${f.additions} −${f.deletions}`),
+          h('span', { class: 'n' }, riskyFile(f.path) ? icon('risk') : null, riskyFile(f.path) ? vh('risky, ') : null, `+${f.additions} −${f.deletions}`),
           mark,
         ),
       ),
@@ -365,6 +643,7 @@ export async function start(env: Env): Promise<void> {
         h('td', { class: 'code' }, r.text),
       )
       trs.push(tr)
+      if (risky) riskRows.set(`${f.path}:${r.newLine}`, tr)
       body.appendChild(tr)
       for (const t of threads)
         if (t.anchor && !placed.has(t) && !t.outdated && onRow(t.anchor, f, r)) {

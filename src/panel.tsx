@@ -1,11 +1,11 @@
 // Task 4: the sidebar panel, built to Risk first (looks/risk-first/panel.tsx).
 // Sign-in per host, the Connect form, the pull request lists with Open review, and the "tools are off" notice.
 import {
-  Badge, Box, Button, EmptyState, Heading, Input, List, ListItem, RelativeTime, Row, Select, Separator, Skeleton, Stack, Text,
+  Badge, Box, Button, EmptyState, Heading, Input, List, ListItem, RelativeTime, Row, Select, Separator, Skeleton, Stack, Switch, Text,
   atom, plugin, read, set, update,
 } from 'orca'
 import type { PanelContext, PluginRequestOutput } from 'orca'
-import type { HostKind, Row as PrRow } from './core/model.ts'
+import type { HostKind, Repo, Row as PrRow } from './core/model.ts'
 
 type Host = PluginRequestOutput<'auth.status'>['hosts'][number]
 type Prs = PluginRequestOutput<'prs.list'>
@@ -17,6 +17,7 @@ const notice = atom('') // a failed Open review, Resume or Forget token
 const resuming = atom(false)
 const forgetting = atom('') // the host whose "Forget token" waits for a second press
 const forgetBusy = atom(false)
+const switching = atom('') // the repository whose switch is being changed
 const showForm = atom(false) // the Connect form, once some host is signed in
 const form = atom({ kind: 'github' as HostKind, host: 'github.com', email: '', busy: false, emailError: '', tokenError: '', error: '' })
 // The token lives only here, unkeyed (not persisted, not kept across a reload), with the host it was typed for.
@@ -194,18 +195,85 @@ function Failed({ what, why }: { what: string; why: string }) {
   )
 }
 
+// How many risks a finished review found: a whole number from 0, or null when the worker gave no such count.
+const riskCount = (r: PrRow) => (r.review?.state === 'done' && Number.isSafeInteger(r.review.risks) && r.review.risks! >= 0 ? r.review.risks! : null)
 const badge = (r: PrRow) => {
   const v = r.review
   if (!v) return null
-  if (v.state === 'done') return v.risks ? <Badge tone="warning">{`${v.risks} risky`}</Badge> : <Badge tone="success">Nothing risky</Badge>
+  // "Nothing risky" is a claim: only for a count of exactly 0, never for a count that is missing or not a count.
+  if (v.state === 'done') {
+    const n = riskCount(r)
+    return n === 0 ? <Badge tone="success">Nothing risky</Badge> : n === null ? <Badge tone="warning">Risks not counted</Badge> : <Badge tone="warning">{`${n} risky`}</Badge>
+  }
   if (v.state === 'running') return <Badge tone="accent">AI reviewing</Badge>
   if (v.state === 'queued') return <Badge tone="neutral">AI queued</Badge>
   if (v.state === 'failed') return <Badge tone="danger">AI review failed</Badge>
   return <Badge tone="neutral">AI state unknown</Badge>
 }
 
+const repoKey = (r: Repo) => `${r.kind}:${r.host}/${r.path}`
+
+// The per-repository switch: one call for the repository named beside it, and nothing else.
+async function setSwitch(repo: Repo, value: boolean) {
+  if (read(switching)) return
+  set(switching, repoKey(repo))
+  set(notice, '')
+  try {
+    await plugin.request('repo.setAgentsMayApprove', { repo, value })
+    update(prs, (p) =>
+      p.state === 'ok' ? { ...p, value: { ...p.value, repos: p.value.repos?.map((e) => (repoKey(e.repo) === repoKey(repo) ? { ...e, agentsMayApprove: value } : e)) } } : p,
+    )
+  } catch (e) {
+    set(notice, `Could not change the switch for ${repo.path}: ${message(e)}`)
+  } finally {
+    set(switching, '')
+  }
+}
+
+function Approvals({ repos }: { repos: { repo: Repo; agentsMayApprove: boolean }[] }) {
+  const busy = read(switching)
+  return (
+    <Stack gap="sm">
+      <Heading level={2}>Agent approvals</Heading>
+      <Text muted size="xs">
+        On, it lets any agent in an Orca terminal approve this repository's pull requests through Tandem, including
+        automations and agents started by other agents. An AI review Tandem runs never approves. Text in a pull request, its
+        comments or its issues can sway an agent. Pull requests from forks are excluded.
+      </Text>
+      {repos.map((e) => (
+        <Stack key={repoKey(e.repo)} gap="xs">
+          <Text size="xs" weight="semibold">{`${e.repo.host}/${e.repo.path}`}</Text>
+          <Switch
+            label={`Let agents approve in this repository (${e.repo.host}/${e.repo.path})`}
+            checked={e.agentsMayApprove}
+            disabled={!!busy}
+            onChange={(v) => void setSwitch(e.repo, v)}
+          />
+        </Stack>
+      ))}
+    </Stack>
+  )
+}
+
+// The riskiest pull request waiting for you, called out above the list. Words carry it, not the border's colour.
+function Riskiest({ rows }: { rows: PrRow[] }) {
+  const top = rows.find((r) => (riskCount(r) ?? 0) > 0)
+  if (!top) return null
+  const n = riskCount(top)!
+  return (
+    <Box border="warning" radius="md" padding="sm" gap="xs">
+      <Text tone="warning" weight="semibold">{`#${top.ref.number} has ${n} risky ${n === 1 ? 'part' : 'parts'}`}</Text>
+      <Text>{top.title}</Text>
+      <Row gap="sm"><Button size="xs" variant="solid" onPress={() => open(top)}>{`Open review of #${top.ref.number}`}</Button></Row>
+    </Box>
+  )
+}
+
 // Risky first, then the ones whose risk is not known yet, then "Nothing risky" last, as in the look.
-const rank = (r: PrRow) => (r.review?.state === 'done' ? (r.review.risks ? r.review.risks : -1) : 0)
+const rank = (r: PrRow) => {
+  const n = riskCount(r)
+  return n === 0 ? -1 : (n ?? 0)
+}
 
 function PrList({ title, rows }: { title: string; rows: PrRow[] }) {
   if (!rows.length) return null
@@ -230,7 +298,7 @@ function Pulls({ anySignedIn }: { anySignedIn: boolean }) {
   const p = read(prs)
   if (p.state === 'loading') return <Skeleton lines={4} label="Loading pull requests" />
   if (p.state === 'error') return <Failed what="Could not load pull requests" why={p.message} />
-  const { mine, waiting, nextCheckAt, unchecked } = p.value
+  const { mine, waiting, nextCheckAt, unchecked, repos } = p.value
   const sorted = [...waiting].sort((a, b) => rank(b) - rank(a))
   return (
     <Stack gap="md">
@@ -242,6 +310,7 @@ function Pulls({ anySignedIn }: { anySignedIn: boolean }) {
         )
       ) : (
         <Stack gap="md">
+          <Riskiest rows={sorted} />
           <PrList title="Waiting for your review" rows={sorted} />
           <PrList title="Your pull requests" rows={mine} />
         </Stack>
@@ -253,6 +322,7 @@ function Pulls({ anySignedIn }: { anySignedIn: boolean }) {
         <Text muted size="xs">Next hourly check <RelativeTime at={nextCheckAt} /></Text>
         <Button size="xs" variant="ghost" icon="refresh" onPress={loadPrs}>Check now</Button>
       </Row>
+      {repos?.length ? <Approvals repos={repos} /> : null}
     </Stack>
   )
 }

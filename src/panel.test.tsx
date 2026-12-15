@@ -135,6 +135,16 @@ test('risky first, then not yet known, then "Nothing risky" last', async () => {
   assert.deepEqual(order, ['#214', '#212', '#207', '#209'].map((n) => `github.com/acme-kitchen/kettle${n}`))
 })
 
+test('"Nothing risky" only for a count of exactly 0: a finished review with no count, or one that is not a count, says so and is not sorted last', async () => {
+  const bad = [null, '0', '', -1, 0.5, 1e308, [], {}, false] // an answer is JSON, so no NaN and no undefined: a missing count is the first row
+  const waiting = [pr(299, 'no count', { state: 'done' }), pr(300, 'safe', { state: 'done', risks: 0 }), ...bad.map((risks, i) => pr(301 + i, `odd ${i}`, { state: 'done', risks }))]
+  panel = await mount(panelModule, { host: host({ 'auth.status': signedIn, 'prs.list': { ...list, waiting } }, []) })
+  assert.equal(panel.findAll({ text: 'Nothing risky' }).length, 1)
+  assert.equal(panel.findAll({ text: 'Risks not counted' }).length, bad.length + 1)
+  const order = panel.findAll({ type: 'ListItem' }).map((n) => n.key).filter((k) => k?.startsWith('github.com/'))
+  assert.equal(order.at(-1), 'github.com/acme-kitchen/kettle#300', 'only the real zero is sorted last')
+})
+
 test('Resume calls tools.resume and nothing else, once even on a double press', async () => {
   const calls: Call[] = []
   panel = await mount(panelModule, {
@@ -229,7 +239,7 @@ const focusables = (n: TreeSnapshot | string | null, out: string[] = []): string
   if (!n || typeof n === 'string') return out
   const p = (n.props ?? {}) as Record<string, unknown>
   const name = (p.label ?? p.title ?? n.children?.find((c) => typeof c === 'string')) as string | undefined
-  if (['Button', 'IconButton', 'Input', 'Select'].includes(n.type) || (n.type === 'ListItem' && p.onPress)) out.push(`${n.type} ${name}`)
+  if (['Button', 'IconButton', 'Input', 'Select', 'Switch'].includes(n.type) || (n.type === 'ListItem' && p.onPress)) out.push(`${n.type} ${name}`)
   for (const c of n.children ?? []) focusables(c, out)
   return out
 }
@@ -283,4 +293,71 @@ test('when prs.list could not check every workspace, one line under the list say
   await panel.press({ role: 'button', text: 'Check now' })
   assert.equal(sent(calls, 'prs.list').length, 2)
   assert.equal(panel.find({ text: /not checked in time/ }), null)
+})
+
+// ---- Task 8: the per-repository switch and the riskiest pull request waiting. ----
+const docs = { ...repo, path: 'acme-kitchen/kettle-docs' }
+const repos = [{ repo, agentsMayApprove: false }, { repo: docs, agentsMayApprove: true }]
+const SWITCH = (path: string) => `Let agents approve in this repository (github.com/${path})`
+
+test('each switch calls repo.setAgentsMayApprove for the repository named beside it and nothing else', async () => {
+  const calls: Call[] = []
+  panel = await mount(panelModule, { host: host({ 'auth.status': signedIn, 'prs.list': { ...list, repos }, 'repo.setAgentsMayApprove': { ok: true } }, calls) })
+  assert.equal(panel.valueOf({ label: SWITCH('acme-kitchen/kettle') }), false)
+  assert.equal(panel.valueOf({ label: SWITCH('acme-kitchen/kettle-docs') }), true)
+  assert.ok(panel.find({ text: 'github.com/acme-kitchen/kettle-docs' }), 'the repository is named beside its switch')
+  const before = calls.length
+  await panel.toggle({ label: SWITCH('acme-kitchen/kettle-docs') })
+  assert.deepEqual(calls.slice(before), [{ name: 'repo.setAgentsMayApprove', input: { repo: docs, value: false } }])
+  assert.equal(panel.valueOf({ label: SWITCH('acme-kitchen/kettle-docs') }), false)
+  assert.equal(panel.valueOf({ label: SWITCH('acme-kitchen/kettle') }), false, 'the other repository is untouched')
+  assert.deepEqual(panel.refusals, [])
+})
+
+test('the switch says what it lets agents do', async () => {
+  panel = await mount(panelModule, { host: host({ 'auth.status': signedIn, 'prs.list': { ...list, repos } }, []) })
+  const text = JSON.stringify(panel.tree())
+  for (const part of [
+    'any agent in an Orca terminal',
+    'including\\s+automations and agents started by other agents',
+    'An AI review Tandem runs never approves.',
+    'Text in a pull request, its\\s+comments or its issues can sway an agent.',
+    'Pull requests from forks are excluded.',
+  ])
+    assert.match(text, new RegExp(part.replace(/[.()]/g, '\\$&')), part)
+})
+
+test('a refused switch keeps its value and says why; no repos, no switch', async () => {
+  panel = await mount(panelModule, { host: host({ 'auth.status': signedIn, 'prs.list': { ...list, repos }, 'repo.setAgentsMayApprove': new Error('storage is full') }, []) })
+  await panel.toggle({ label: SWITCH('acme-kitchen/kettle') })
+  assert.equal(panel.valueOf({ label: SWITCH('acme-kitchen/kettle') }), false)
+  assert.ok(panel.find({ text: 'Could not change the switch for acme-kitchen/kettle: storage is full' }))
+  panel.unmount()
+  panel = await mount(panelModule, { host: host({ 'auth.status': signedIn }, []) })
+  assert.equal(panel.find({ type: 'Switch' }), null)
+})
+
+test('the riskiest pull request waiting is called out in words, and its button opens it', async () => {
+  const calls: Call[] = []
+  const waiting = [pr(209, 'safe', { state: 'done', risks: 0 }), pr(214, 'Rate-limit public share links', { state: 'done', risks: 2 }), pr(215, 'one', { state: 'done', risks: 1 })]
+  panel = await mount(panelModule, { host: host({ 'auth.status': signedIn, 'prs.list': { ...list, waiting }, 'review.open': { opened: true } }, calls) })
+  assert.ok(panel.summary().includes('Text warning "#214 has 2 risky parts"'), JSON.stringify(panel.summary()))
+  await panel.press({ role: 'button', text: 'Open review of #214' })
+  assert.deepEqual(sent(calls, 'review.open'), [{ ref: { ...repo, number: 214 } }])
+  panel.unmount()
+  panel = await mount(panelModule, { host: host({ 'auth.status': signedIn, 'prs.list': { ...list, waiting: [waiting[0]!] } }, []) })
+  assert.equal(panel.find({ text: /risky parts?$/ }), null, 'nothing risky, no box')
+})
+
+test('keyboard order with the riskiest box and the switches', async () => {
+  const waiting = [pr(214, 'Rate-limit public share links', { state: 'done', risks: 2 })]
+  panel = await mount(panelModule, { host: host({ 'auth.status': signedIn, 'prs.list': { ...list, waiting, repos } }, []) })
+  assert.deepEqual(focusables(panel.tree()), [
+    'Button Open review of #214',
+    'ListItem #214 Rate-limit public share links',
+    'Button Check now',
+    `Switch ${SWITCH('acme-kitchen/kettle')}`,
+    `Switch ${SWITCH('acme-kitchen/kettle-docs')}`,
+    'Button Connect another host',
+  ])
 })
