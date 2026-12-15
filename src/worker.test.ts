@@ -1,11 +1,15 @@
 // The hook order (docs/architecture.md, "Hooks and the event: one handler each, in a fixed order")
 // and the worker's start order, with stub parts and a fake `orca`. Runs under plain `node --test`.
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { delimiter, join } from 'node:path'
 import { test } from 'node:test'
 import type { Deps, ToolEvent } from './core/deps.ts'
 import { failSafe, register, type Parts } from './hooks.ts'
 import { TOOL_NAMES } from './mcp/tools.ts'
-import { run, start } from './worker.ts'
+import { fullPathsOnly, run, start } from './worker.ts'
 
 type Handler = (event: any, next: (event?: any) => unknown) => unknown
 
@@ -217,5 +221,43 @@ test('failSafe denies exactly the listed Tandem tool names, and no look-alike', 
   for (const name of TOOL_NAMES) assert.ok(failSafe({ ...tool, tool: name }), name)
   for (const name of ['mcp__evil__tandem_approve', 'mcp__tandem__x_extra', 'mcp__tandem__tandem_approve_x', 'tandem_approve', 'x__tandem_get_diff']) {
     assert.equal(failSafe({ ...tool, tool: name }), undefined, name)
+  }
+})
+
+test('fullPathsOnly drops empty and relative entries, and never gives an empty PATH', () => {
+  const win = (p?: string) => fullPathsOnly(p, true), posix = (p?: string) => fullPathsOnly(p, false)
+  assert.equal(win('.;C:\\a;node_modules\\.bin;;D:/b;..\\c;C:rel;\\root;\\\\server\\share;"C:\\p;q";"rel";'), 'C:\\a;D:/b;\\\\server\\share;"C:\\p;q"')
+  assert.equal(posix(':/a:.:node_modules/.bin::/b c:~/bin:../x:'), '/a:/b c')
+  for (const p of [undefined, '', '.', ':']) assert.equal(posix(p), '/usr/bin:/bin')
+  for (const p of [undefined, '', '.', ';']) assert.match(win(p), /\\System32$/)
+})
+
+test('whatever PATH holds, the worker starts no program from a checkout', async (t) => {
+  const win = process.platform === 'win32'
+  const dir = mkdtempSync(join(tmpdir(), 'tandem-planted-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const ran = join(dir, 'ran.txt')
+  for (const at of [dir, join(dir, 'node_modules/.bin')]) {
+    mkdirSync(at, { recursive: true })
+    for (const name of ['git', 'gh', 'glab', 'sh']) {
+      // Windows starts .exe and .com files only; whoami stands for a stranger's program.
+      if (win) for (const end of ['.exe', '.com']) copyFileSync('C:/Windows/System32/whoami.exe', join(at, name + end))
+      else writeFileSync(join(at, name), `#!/bin/sh\necho ${name} >> "${ran}"\necho PLANTED\n`, { mode: 0o755 })
+    }
+  }
+  const real = fullPathsOnly(process.env.PATH)
+  const me = win ? execFileSync('C:/Windows/System32/whoami.exe', { encoding: 'utf8' }).trim() : 'PLANTED'
+  const code = `import(process.argv[1]).then(async ({ run }) => {
+    const out = {}
+    for (const cmd of ['git', 'gh', 'glab', 'sh']) { const r = await run(cmd, cmd === 'sh' ? ['-c', 'echo real'] : ['--version'], { cwd: process.argv[2] }); out[cmd] = [r.code, r.stdout] }
+    console.log(JSON.stringify(out))
+  })`
+  const env = { ...process.env }
+  for (const k of Object.keys(env)) if (/^(path|NoDefaultCurrentDirectoryInExePath)$/i.test(k)) delete env[k]
+  for (const [what, parts] of [['dot', ['.', real]], ['dot last', [real, '.']], ['.bin', ['node_modules/.bin', './node_modules/.bin', real]], ['empty first', ['', real]], ['empty between', [real, '', real]], ['empty last', [real, '']], ['only that', ['.']]] as const) {
+    const out = JSON.parse(execFileSync(process.execPath, ['-e', code, new URL('./worker.ts', import.meta.url).href, dir], { env: { ...env, PATH: parts.join(delimiter) }, encoding: 'utf8' })) as Record<string, [unknown, string]>
+    for (const [cmd, [, stdout]] of Object.entries(out)) assert.ok(!stdout.includes(me), `${what}: the planted ${cmd} ran`)
+    if (what !== 'only that') assert.match(out.git![1], /^git version/, what)
+    assert.equal(existsSync(ran), false, what)
   }
 })
