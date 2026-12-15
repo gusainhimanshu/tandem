@@ -1,0 +1,20 @@
+{
+  "id": 802,
+  "type": null,
+  "body": "A note for the whole change.",
+  "author": {
+    "id": 1013,
+    "username": "alice-fixture",
+    "state": "active"
+  },
+  "created_at": "2026-01-04T08:01:00Z",
+  "updated_at": "2026-01-04T08:01:00Z",
+  "system": false,
+  "noteable_id": 7007,
+  "noteable_type": "MergeRequest",
+  "noteable_iid": 7,
+  "project_id": 500,
+  "resolvable": false,
+  "confidential": false,
+  "internal": false
+}

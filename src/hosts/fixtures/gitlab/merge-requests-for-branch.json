@@ -1,0 +1,36 @@
+[
+  {
+    "id": 7008,
+    "iid": 8,
+    "project_id": 500,
+    "source_project_id": 500,
+    "target_project_id": 500,
+    "web_url": "https://gitlab.com/fixture-group/sub/fixture-repo/-/merge_requests/8",
+    "references": {
+      "short": "!8",
+      "relative": "!8",
+      "full": "fixture-group/sub/fixture-repo!8"
+    },
+    "state": "opened",
+    "draft": false,
+    "sha": "3333333333333333333333333333333333333333",
+    "source_branch": "feature/widgets"
+  },
+  {
+    "id": 7007,
+    "iid": 7,
+    "project_id": 500,
+    "source_project_id": 500,
+    "target_project_id": 500,
+    "web_url": "https://gitlab.com/fixture-group/sub/fixture-repo/-/merge_requests/7",
+    "references": {
+      "short": "!7",
+      "relative": "!7",
+      "full": "fixture-group/sub/fixture-repo!7"
+    },
+    "state": "opened",
+    "draft": false,
+    "sha": "1111111111111111111111111111111111111111",
+    "source_branch": "feature/widgets"
+  }
+]

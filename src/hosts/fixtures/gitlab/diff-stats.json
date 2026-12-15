@@ -1,0 +1,25 @@
+{
+  "data": {
+    "project": {
+      "mergeRequest": {
+        "diffStats": [
+          {
+            "path": "src/sort.ts",
+            "additions": 10,
+            "deletions": 2
+          },
+          {
+            "path": "assets/logo.png",
+            "additions": 0,
+            "deletions": 0
+          },
+          {
+            "path": "docs/new.md",
+            "additions": 2,
+            "deletions": 2
+          }
+        ]
+      }
+    }
+  }
+}

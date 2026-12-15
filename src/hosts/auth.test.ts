@@ -53,7 +53,7 @@ function fakeDeps(o: Options = {}) {
     fetch: (async (input: URL, init: RequestInit) => {
       const headers = init.headers as Record<string, string>
       fetches.push({ url: String(input), headers })
-      return headers.Authorization === `Bearer ${TOKEN}` ? new Response('{"login":"token-fixture"}') : new Response('{"message":"Bad credentials"}', { status: 401 })
+      return headers.Authorization === `Bearer ${TOKEN}` ? new Response('{"login":"token-fixture","username":"token-fixture"}') : new Response('{"message":"Bad credentials"}', { status: 401 })
     }) as typeof fetch,
     workspaces: async () => [
       // As a live workspace.list sends them: a local worktree is hostId 'local', a project-group folder null.
@@ -94,7 +94,7 @@ test('GitLab: a signed-in glab first, then a stored token, then none', async () 
   const f = fakeDeps({ glab: 'missing', secrets: { [key]: JSON.stringify({ token: TOKEN }) } })
   const r = await row(f.deps, 'gitlab.com')
   assert.equal(r.source, 'token')
-  assert.equal(r.problem, 'GitLab is not supported yet') // the adapter is task 11's
+  assert.equal(r.login, 'token-fixture')
   assert.equal((await row(fakeDeps({ glab: 'out' }).deps, 'gitlab.com')).source, 'none')
   assert.ok(fakeDeps().runs.every((x) => x.cmd !== 'glab' || x.args.includes('gitlab.com')))
 })
@@ -118,10 +118,11 @@ test('a token is refused for a host the user did not add, or of another kind; no
   await assert.rejects(auth.setToken({ host: 'github.com', kind: 'github', token: 'has space' }), /does not look like a token/)
   assert.equal(f.fetches.length, 0)
   assert.equal(f.secretSets.length, 0)
-  // Once added, the host is known (and the GitLab adapter, not built yet, refuses).
+  // Once added, the host is known, and its token goes there and nowhere else.
   assert.deepEqual(await auth.addHost({ webUrl: 'https://git.fixture.test/' }), { host: 'git.fixture.test' })
-  await assert.rejects(auth.setToken({ host: 'git.fixture.test', kind: 'gitlab', token: TOKEN }), /GitLab is not supported yet/)
-  assert.equal(f.secretSets.length, 0)
+  await auth.setToken({ host: 'git.fixture.test', kind: 'gitlab', token: TOKEN })
+  assert.deepEqual(f.fetches.map((x) => x.url), ['https://git.fixture.test/api/v4/user'])
+  assert.deepEqual(f.secretSets, [tokenKey('https://git.fixture.test')])
 })
 
 test('hosts.add takes only an https web address that is not a built-in host', async () => {

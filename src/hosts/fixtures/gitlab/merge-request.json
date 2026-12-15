@@ -1,0 +1,31 @@
+{
+  "id": 7007,
+  "iid": 7,
+  "project_id": 500,
+  "source_project_id": 500,
+  "target_project_id": 500,
+  "web_url": "https://gitlab.com/fixture-group/sub/fixture-repo/-/merge_requests/7",
+  "references": {
+    "short": "!7",
+    "relative": "!7",
+    "full": "fixture-group/sub/fixture-repo!7"
+  },
+  "state": "opened",
+  "draft": false,
+  "title": "Add widget sorting",
+  "description": "Sorts widgets by name.\n\nFixes nothing real.",
+  "author": {
+    "id": 1011,
+    "username": "bob-fixture",
+    "state": "active"
+  },
+  "sha": "1111111111111111111111111111111111111111",
+  "source_branch": "feature/widgets",
+  "target_branch": "main",
+  "changes_count": "3",
+  "diff_refs": {
+    "base_sha": "2222222222222222222222222222222222222222",
+    "head_sha": "1111111111111111111111111111111111111111",
+    "start_sha": "5555555555555555555555555555555555555555"
+  }
+}

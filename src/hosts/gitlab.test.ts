@@ -1,0 +1,504 @@
+// GitLab-only rules: what the adapter sends, and GitLab's quirks the contract suite cannot see.
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { micromark } from 'micromark'
+import { gfm, gfmHtml } from 'micromark-extension-gfm'
+import { agentBody, personBody, type AgentText } from '../core/marker.ts'
+import type { Anchor, Summary } from '../core/model.ts'
+import { renderSummary } from '../core/review.ts'
+import { THREAD_PAGES } from './github.ts'
+import { gitlab } from './gitlab.ts'
+import { HostError, httpsTransport, type Request, type Response as Answer, type Transport } from './transport.ts'
+
+const H = '1'.repeat(40)
+const B = '2'.repeat(40)
+const S = '5'.repeat(40)
+const ref = { kind: 'gitlab' as const, host: 'gitlab.com', path: 'fixture-group/sub/fixture-repo', number: 7 }
+const P = '/projects/fixture-group%2Fsub%2Ffixture-repo'
+const M = `${P}/merge_requests/7`
+const ME = { username: 'alice-fixture' }
+
+// Answers by a function of the request: a value is a 200, `answer(...)` any other, undefined a 404. Records what was sent.
+const answer = (status: number, json: unknown = {}, headers: Record<string, string> = {}): Answer => ({ status, headers, body: json === null ? '' : JSON.stringify(json) })
+function fake(reply: (r: Request, path: string) => unknown): { transport: Transport; sent: Request[] } {
+  const sent: Request[] = []
+  return {
+    sent,
+    transport: async (request) => {
+      sent.push(request)
+      const said = reply(request, request.path.split('?')[0]!)
+      return said === undefined ? answer(404) : typeof (said as Answer)?.headers === 'object' ? (said as Answer) : answer(200, said)
+    }
+  }
+}
+
+// What GitLab gets for a body, and what Tandem reads back from a GitLab that stores it as GitLab does.
+async function roundTrip(body: string): Promise<{ stored: string; read: string }> {
+  let stored = ''
+  const { transport } = fake((r) => {
+    stored = (r.body as { body: string }).body
+    return answer(201, { id: 5, author: ME, body: stored.replace(/\r/g, '').trimEnd(), created_at: '2026-01-04T08:00:00Z' })
+  })
+  const { body: read } = await gitlab(transport).comment(ref, null, body)
+  return { stored, read }
+}
+const sentFor = async (body: string) => (await roundTrip(body)).stored
+
+// The lines GitLab could read a quick action from: stricter than its own rule, which is a `/` in the first column.
+const commands = (body: string) => body.split(/[\n\r\u2028\u2029]/).filter((line) => /^[\p{C}\p{Z}]*\//u.test(line))
+
+test('quick actions: no line of a body starts one: on line 3, after spaces, a tab, a Unicode space, a lone CR, U+2028', async () => {
+  const bodies = [
+    'one\ntwo\n/approve',
+    '  /merge',
+    '\t/merge',
+    '\u00A0/merge',
+    '\u3000 \u2003/merge',
+    'x\r/merge',
+    'x\r\n/merge',
+    'x\u2028/merge',
+    'x\u2029/approve',
+    '\u200B/merge',
+    '\uFEFF/merge',
+    '/approve\n/merge\n/close',
+    '```\n/approve\n```' // a person's own fence is not one Tandem built
+  ]
+  for (const body of bodies) {
+    const stored = await sentFor(personBody(body))
+    assert.deepEqual(commands(stored), [], JSON.stringify(stored))
+    assert.equal(stored.replace(/\\\//g, '/'), body.replace(/\r\n|[\r\u2028\u2029]/g, '\n')) // and nothing else changed
+  }
+  assert.equal(await sentFor('one\ntwo\n/approve'), 'one\ntwo\n\\/approve')
+  assert.equal(await sentFor('src/a.ts and 1/2 stay, 100% !12 [a](b) too'), 'src/a.ts and 1/2 stay, 100% !12 [a](b) too') // a person's text is sent as typed
+})
+
+test('quick actions: every door is covered: comment, line comment, edit, the note beside an approval, asking for changes', async () => {
+  const { transport, sent } = fake((_r, path) => {
+    if (path === '/version') return { version: '19.8.0-pre' }
+    if (path === '/user') return ME
+    if (path === `${M}/reviewers`) return [{ user: ME, state: 'requested_changes' }]
+    if (path === `${M}/discussions`) return answer(201, { id: 'd', notes: [{ id: 6, author: ME, body: 'x' }] })
+    if (path.endsWith('bulk_publish')) return answer(204, null)
+    return { id: 5, author: ME, body: 'x' }
+  })
+  const adapter = gitlab(transport)
+  const body = 'a\n /merge'
+  await adapter.comment(ref, null, body)
+  await adapter.comment(ref, { path: 'a.ts', side: 'new', newLine: 1, headSha: H, baseSha: B, startSha: S }, body)
+  await adapter.editComment(ref, '5', body)
+  await adapter.approve(ref, H, body)
+  await adapter.requestChanges(ref, H, body)
+  const texts = sent.map((r) => (r.body as any)?.body ?? (r.body as any)?.note).filter((t) => t !== undefined)
+  assert.deepEqual(texts, Array(5).fill('a\n \\/merge'))
+})
+
+test("agent code and suggestions are sent unchanged inside Tandem's fence, while a /merge line of the same comment's text gets its backslash", async () => {
+  const code = '// a comment\n/approve\n  /merge\nconst u = "a\u2028b"\n\u2028/x\n100% !12 [a](//b) >>>\n>>>\n---\n```\n/approve\n```'
+  for (const input of [{ text: 'Try:\n/merge', code, lang: 'ts' }, { text: '/merge', suggestion: code }, { text: '/merge', code, suggestion: code }, { suggestion: code }] as AgentText[]) {
+    const body = agentBody(input, 'claude')
+    const { stored, read } = await roundTrip(body)
+    const fence = `\n${code}\n\`\`\`\`` // the code holds three backticks, so Tandem's fence has four
+    assert.equal(stored.split(fence).length, body.split(fence).length, stored)
+    assert.ok(stored.includes(fence), stored)
+    if (input.text) assert.match(stored, /^(?:Try:\n)?\\\/merge\n/)
+    assert.equal(read, body)
+  }
+})
+
+// A stand-in for what GitLab does on top of GFM, from its source (master, December 2026). Its own renderer has the last word: the live check of task 11.
+const FRONT_MATTER = /^(?:[^\r\n]*coding:[^\r\n]*\n)?\s*(?:---|\+\+\+|;;;)[ \t]*\S*\n/ // Gitlab::FrontMatter
+const SPACED_LINK = /!?\[.+?\]\(.+?(?: ".+?")?\)/ // SpacedLinkFilter, on the rendered text
+const EXTRAS = [SPACED_LINK, /%[\w"]/, /![0-9]/, /[a-z][a-z0-9+.-]*:\/\//i, /(?<![A-Za-z0-9:]):[\w+-]+:/, /::include\{/, />>>/]
+const proseOf = (stored: string) => stored.split(/(?:^|\n)`{3,}/)[0]! // the backticks of the text are escaped, so the first fence is Tandem's
+function gitlabExtras(stored: string): string[] {
+  const html = micromark(proseOf(stored), { allowDangerousHtml: true, extensions: [gfm()], htmlExtensions: [gfmHtml()] })
+  const texts = html.split(/<[^>]*>/).map((t) => t.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&'))
+  const found = texts.flatMap((t) => EXTRAS.filter((re) => re.test(t)).map((re) => `${re} in ${JSON.stringify(t)}`))
+  return FRONT_MATTER.test(stored) ? [...found, 'front matter'] : found
+}
+
+const PROBES = [
+  '[click](//evil.example/leak)',
+  '![a](/x.png) and ![b](evil.example/x.png "t")',
+  '[click](evil.example/a b)',
+  'x1://evil.example/leak and web+x://evil.example',
+  '::include{file=https://evil.example/x.md}',
+  '[[_TOC_]] and [TOC]',
+  '!12, group/project!12 and %12, %release, %"next one", group/project%1',
+  ':evil_emoji: and (:a:b:)',
+  '>>>\nquote',
+  '>>>>> quote',
+  '---\na: b',
+  '+++\na = 1',
+  ';;;\n{}',
+  '# coding: utf-8\n---\na: b',
+  '---yaml\n/approve\n---',
+  '!\u200B12 %\u200Bx >\u200B>> ]\u200B(x) :\u200B//', // escapes already there
+  '/approve\n\n/merge'
+]
+
+test('what GitLab reads on top of GFM is inert in agent text, and the comment reads back exactly as Tandem sent it', async () => {
+  for (const text of PROBES) {
+    for (const input of [{ text }, { text, code: `${text}\n---\n>>>`, lang: 'ts' }, { text: `Hi.\n\n${text}`, suggestion: text }] as AgentText[]) {
+      const body = agentBody(input, 'claude')
+      const { stored, read } = await roundTrip(body)
+      const say = JSON.stringify(stored)
+      assert.deepEqual(gitlabExtras(stored), [], say)
+      assert.deepEqual(commands(proseOf(stored)), [], say)
+      assert.equal(read, body, say)
+      for (const given of [input.code, input.suggestion]) if (given !== undefined) assert.ok(stored.includes(`\n${given}\n\`\`\``), say)
+    }
+  }
+  // The stand-in itself finds them when they get through.
+  assert.equal(gitlabExtras('\\[click\\](//evil.example)').length, 1)
+  assert.deepEqual(gitlabExtras('---\na: b\n---'), ['front matter'])
+  assert.equal(gitlabExtras('!12').length, 1)
+})
+
+test('escaping and reading back are exact opposites, for any agent text', async () => {
+  const bits = ['%', '!', ':', '>', '>>>', ']', '(', '[', '\\', '/', '//', '1', 'a', ' ', '\n', '\n/', '\n\\/', '\t', '\u200B', '---', '+++', 'coding:', 'include', '`', '```', '\n```\n']
+  let seed = 7
+  const next = (n: number) => (seed = (seed * 48271) % 2147483647) % n // the same texts on every run
+  for (let i = 0; i < 3000; i++) {
+    const text = Array.from({ length: 1 + next(12) }, () => bits[next(bits.length)]).join('')
+    const body = agentBody({ text, ...(next(2) || !text.trim() ? { code: text } : {}) }, 'claude')
+    const { stored, read } = await roundTrip(body)
+    assert.equal(read, body, `${JSON.stringify(body)} -> ${JSON.stringify(stored)}`)
+  }
+})
+
+test('a summary comes back as the very body Tandem rendered, whatever its bullets hold: it is trusted by that alone', async () => {
+  const summary: Summary = {
+    headSha: H,
+    agent: 'claude',
+    bullets: [
+      { topic: 'change', text: 'Covers 40%, see !12 and [x](//evil.example) %"next"' },
+      { topic: 'risk', text: '/merge is >>> run for :all: of x1://a', where: { path: '/lib/%1.ts', line: 3 } },
+      { topic: 'size', text: '3 files' }
+    ],
+    recommendation: 'comment',
+    notRead: ['/approve', '---'],
+    moreRisks: 0
+  }
+  const body = renderSummary(summary)
+  const { stored, read } = await roundTrip(body)
+  assert.notEqual(stored, body)
+  assert.deepEqual(gitlabExtras(stored), [])
+  assert.deepEqual(commands(stored), [])
+  assert.equal(read, body)
+})
+
+test('a line comment sends both paths and the three SHAs; an added line has the new number, a removed one the old, an unchanged one both', async () => {
+  const { transport, sent } = fake(() => answer(201, { id: 'd', notes: [{ id: 1, author: ME, body: 'x' }] }))
+  const base = { path: 'src/sort.ts', headSha: H, baseSha: B, startSha: S }
+  const cases: [Anchor, object][] = [
+    [{ ...base, side: 'new', newLine: 2 }, { new_line: 2 }],
+    [{ ...base, side: 'old', oldLine: 2 }, { old_line: 2 }],
+    [{ ...base, side: 'new', oldLine: 3, newLine: 4 }, { old_line: 3, new_line: 4 }],
+    [{ ...base, oldPath: 'src/old.ts', side: 'new', newLine: 2 }, { old_path: 'src/old.ts', new_line: 2 }]
+  ]
+  for (const [anchor] of cases) await gitlab(transport).comment(ref, anchor, 'Nit.')
+  assert.deepEqual(
+    sent.map((r) => [r.method, r.path, r.body]),
+    cases.map(([, where]) => [
+      'POST',
+      `${M}/discussions`,
+      { body: 'Nit.', position: { position_type: 'text', base_sha: B, start_sha: S, head_sha: H, old_path: 'src/sort.ts', new_path: 'src/sort.ts', ...where } }
+    ])
+  )
+})
+
+test('a line comment with no start SHA takes it from the latest version, and is refused when that is another head', async () => {
+  let head = H
+  const { transport, sent } = fake((_r, path) =>
+    path === `${M}/versions` ? [{ head_commit_sha: head, base_commit_sha: B, start_commit_sha: S }] : answer(201, { id: 'd', notes: [{ id: 1, author: ME, body: 'x' }] })
+  )
+  const anchor: Anchor = { path: 'a.ts', side: 'new', newLine: 1, headSha: H, baseSha: H }
+  await gitlab(transport).comment(ref, anchor, 'x')
+  const { position } = sent[1]!.body as { position: Record<string, unknown> }
+  assert.deepEqual([position.base_sha, position.start_sha, position.head_sha], [B, S, H])
+  head = '9'.repeat(40)
+  sent.length = 0
+  await assert.rejects(gitlab(transport).comment(ref, anchor, 'x'), /changed since it was read/)
+  assert.deepEqual(sent.map((r) => r.method), ['GET'])
+})
+
+// A merge request with nothing around it; `extra` answers first.
+const MR = { iid: 7, web_url: 'https://gitlab.com/x', state: 'opened', sha: H, source_project_id: 500, target_project_id: 500, diff_refs: { base_sha: B, head_sha: H, start_sha: S }, changes_count: '1', target_branch: 'release/1' }
+const one = (over: Record<string, unknown> = {}, extra: (r: Request, path: string) => unknown = () => undefined) =>
+  fake((r, path) => {
+    const said = extra(r, path)
+    if (said !== undefined) return said
+    if (path === M) return { ...MR, ...over }
+    if (path === `${M}/reviewers`) return []
+    if (path === `${M}/approvals`) return { approved_by: [] }
+    if (path === '/../graphql') return { data: { project: { mergeRequest: { diffStats: [] } } } }
+  })
+
+test('fromFork: a source project that differs, is missing or is not an id counts as a fork', async () => {
+  const cases: [Record<string, unknown>, boolean][] = [
+    [{}, false],
+    [{ source_project_id: 501 }, true],
+    [{ source_project_id: null }, true],
+    [{ source_project_id: undefined, target_project_id: undefined }, true],
+    [{ source_project_id: '500', target_project_id: '500' }, true]
+  ]
+  for (const [over, fork] of cases) assert.equal((await gitlab(one(over).transport).pullRequest(ref)).fromFork, fork, JSON.stringify(over))
+})
+
+test("pullRequestForBranch: a fork's merge request from a branch of the same name is not this branch's", async () => {
+  const mr = (iid: number, source: unknown, sha = H) => ({ iid, sha, source_project_id: source, target_project_id: 500 })
+  const find = (list: unknown[]) => gitlab(fake(() => list).transport).pullRequestForBranch(ref, 'feature', H)
+  assert.equal(await find([mr(8, 501)]), null)
+  assert.equal(await find([mr(8, null)]), null)
+  assert.equal((await find([mr(8, 501), mr(7, 500, B)]))?.number, 7)
+  assert.equal(await find([mr(8, 500, B), mr(7, 500, S)]), null)
+})
+
+test("verdicts: GitLab's approvals and change requests, an approver who is no reviewer too; an approval a push took back is none", async () => {
+  const reviewer = (username: string, state: string) => ({ user: { username }, state })
+  const { transport } = one({}, (_r, path) =>
+    path === `${M}/reviewers` ? [reviewer('a', 'requested_changes'), reviewer('b', 'approved'), reviewer('c', 'unapproved'), reviewer('d', 'reviewed')]
+    : path === `${M}/approvals` ? { approved_by: [{ user: { username: 'e' } }] }
+    : undefined
+  )
+  const { reviewers } = await gitlab(transport).pullRequest(ref)
+  assert.deepEqual(reviewers.map((r) => `${r.login} ${r.verdict}`), ['a changes_requested', 'b none', 'c none', 'd none', 'e approved'])
+})
+
+const diff = (new_path: string, over = {}) => ({ old_path: new_path, new_path, diff: '@@ -1 +1,2 @@\n-a\n+b\n+c\n', ...over })
+
+test('files: collapsed, too large, binary and empty diffs are "not shown"; a diff GitLab cut short is never complete', async () => {
+  const list = [
+    diff('ok.ts'),
+    diff('collapsed.ts', { collapsed: true, diff: '' }),
+    diff('large.ts', { too_large: true }),
+    diff('logo.png', { diff: 'Binary files a/x and b/x differ\n' }),
+    diff('moved.ts', { renamed_file: true, old_path: 'old.ts', diff: '' })
+  ]
+  const read = async (changes_count: unknown) => gitlab(one({ changes_count }, (_r, path) => (path === `${M}/diffs` ? list : undefined)).transport).files(ref)
+  const { files, complete } = await read('5')
+  assert.equal(complete, true)
+  assert.deepEqual(files.map((f) => 'patch' in f), [true, false, false, false, false])
+  assert.equal(files[4]!.oldPath, 'old.ts')
+  for (const count of ['1000+', '6', null, undefined]) assert.equal((await read(count)).complete, false, String(count))
+})
+
+test("files and size: without GitLab's own line counts (no GraphQL) the lines of the diff are counted", async () => {
+  const { transport } = one({}, (_r, path) => (path === '/../graphql' ? answer(404) : path === `${M}/diffs` ? [diff('ok.ts')] : undefined))
+  const { files } = await gitlab(transport).files(ref)
+  assert.deepEqual([files[0]!.additions, files[0]!.deletions], [2, 1])
+  assert.deepEqual((await gitlab(transport).pullRequest(ref)).size, { files: 1, additions: 2, deletions: 1 })
+})
+
+test('pages: a full page with no next-page header is not taken for the last one', async () => {
+  const { transport, sent } = one({ changes_count: '101' }, (r, path) =>
+    path !== `${M}/diffs` ? undefined : r.path.endsWith('&page=1') ? Array.from({ length: 100 }, (_, i) => diff(`f${i}`)) : [diff('last')]
+  )
+  assert.equal((await gitlab(transport).files(ref)).files.length, 101)
+  assert.equal(sent.filter((r) => r.path.startsWith(`${M}/diffs`)).length, 2)
+})
+
+const note = (id: number, over = {}) => ({ id, body: `note ${id}`, author: ME, created_at: '2026-01-01T00:00:00Z', system: false, resolvable: false, ...over })
+const reading = (discussions: unknown[], graph: unknown = answer(500)) =>
+  one({}, (_r, path) => (path === `${M}/discussions` ? discussions : path === '/../graphql' ? graph : undefined))
+
+test(`threads: at most ${THREAD_PAGES} pages; past that the number not read is unknown (null)`, async () => {
+  const { transport, sent } = one({}, (_r, path) => (path === `${M}/discussions` ? answer(200, [{ id: 'd', notes: [note(1)] }], { 'x-next-page': '2' }) : undefined))
+  const { threads, more } = await gitlab(transport).threads(ref)
+  assert.equal(threads.length, THREAD_PAGES)
+  assert.equal(more, null)
+  assert.equal(sent.filter((r) => r.path.startsWith(`${M}/discussions`)).length, THREAD_PAGES)
+})
+
+test('threads: system notes are left out, an unchanged line keeps both numbers, an image has no line, an internal note is not repeated', async () => {
+  const at = { position_type: 'text', base_sha: B, start_sha: S, head_sha: H, old_path: 'old.ts', new_path: 'new.ts', old_line: 3, new_line: 4 }
+  const { transport } = reading([
+    { id: 'a', notes: [note(1, { system: true })] },
+    { id: 'b', notes: [note(2, { position: { ...at, position_type: 'image', old_line: null, new_line: null } })] },
+    { id: 'c', notes: [note(3, { position: at, resolvable: true, resolved: false })] },
+    { id: 'd', notes: [note(4, { body: 'SECRET plan', internal: true })] }
+  ])
+  const { threads } = await gitlab(transport).threads(ref)
+  assert.deepEqual(threads.map((t) => t.id), ['c', 'b', 'd'])
+  assert.deepEqual(threads[0]!.anchor, { path: 'new.ts', oldPath: 'old.ts', side: 'new', oldLine: 3, newLine: 4, headSha: H, baseSha: B, startSha: S })
+  assert.equal(threads[1]!.anchor, undefined)
+  assert.equal(JSON.stringify(threads).includes('SECRET'), false)
+})
+
+test('editedByOther: false only for a summary nobody ever edited, true when someone else did, unset when GitLab cannot tell', async () => {
+  const body = 'x\n\n[//]: # (tandem:v1 summary head=... )'
+  const discussions = [note(1, { body }), note(2, { body }), note(3, { body }), note(4, { body }), note(5)].map((n) => ({ id: `d${n.id}`, notes: [n] }))
+  const told = (last: string | null) => ({ author: ME, lastEditedAt: last && '2026-01-02T00:00:00Z', lastEditedBy: last && { username: last } })
+  const graph = { data: { n1: told(null), n2: told('mallory-fixture'), n3: told('alice-fixture'), n4: null } }
+  const read = async (t: Transport) => (await gitlab(t).threads(ref)).threads.map((x) => x.comments[0]!.editedByOther)
+  const { transport, sent } = reading(discussions, graph)
+  assert.deepEqual(await read(transport), [false, true, undefined, undefined, undefined])
+  assert.match(String((sent.find((r) => r.path === '/../graphql')!.body as any).query), /gid:\/\/gitlab\/Note\/1"/)
+  assert.deepEqual(await read(reading(discussions).transport), Array(5).fill(undefined)) // the call failed: the merge request still opens
+})
+
+test('approve names the head; its note is a comment beside it, posted only once GitLab took the approval', async () => {
+  const ok = fake((_r, path) => (path === `${M}/approve` ? answer(201, {}) : answer(201, note(5))))
+  await gitlab(ok.transport).approve(ref, H, 'Approved at x.')
+  assert.deepEqual(ok.sent.map((r) => [r.method, r.path, r.body]), [['POST', `${M}/approve`, { sha: H }], ['POST', `${M}/notes`, { body: 'Approved at x.' }]])
+  await assert.rejects(gitlab(ok.transport).approve(ref, 'main'), /not a commit SHA/)
+
+  const moved = fake(() => answer(409, { message: 'SHA does not match HEAD of source branch: abc' }))
+  await assert.rejects(gitlab(moved.transport).approve(ref, H, 'x'), /409: SHA does not match HEAD/)
+  assert.equal(moved.sent.length, 1)
+
+  const lost = fake((_r, path) => (path === `${M}/approve` ? answer(201, {}) : answer(500)))
+  await assert.rejects(gitlab(lost.transport).approve(ref, H, 'x'), /Approved on GitLab, but the comment that goes with it was not posted/)
+})
+
+test('approve refused: the approval-password case is sent to the browser, and no password is asked for or sent', async () => {
+  const refusedWith = async (approvals: unknown) => {
+    const { transport, sent } = fake((r) => (r.method === 'POST' ? answer(401, { message: '401 Unauthorized' }) : approvals))
+    const error = (await gitlab(transport).approve(ref, H, 'x').catch((e) => e)) as HostError
+    assert.deepEqual(sent.map((r) => r.path), [`${M}/approve`, `${M}/approvals`])
+    assert.equal(JSON.stringify(sent).includes('password'), false)
+    return error
+  }
+  const password = await refusedWith({ user_can_approve: true, user_has_approved: false })
+  assert.match(password.message, /approve this one in the browser/)
+  assert.equal(password.status, 403) // not a lost sign-in
+  assert.match((await refusedWith({ user_can_approve: false, user_has_approved: true })).message, /already approved/)
+  assert.match((await refusedWith({ user_can_approve: false, user_has_approved: false })).message, /does not let this account approve/)
+  assert.equal((await refusedWith(answer(401, {}))).status, 401) // the sign-in itself
+})
+
+const changes = (version: string, state = 'requested_changes', drafts: unknown[] = []) =>
+  fake((_r, path) =>
+    path === '/version' ? { version }
+    : path === '/user' ? ME
+    : path === `${M}/draft_notes` ? drafts
+    : path === `${M}/reviewers` ? [{ user: { username: 'bob-fixture' }, state: 'requested_changes' }, { user: ME, state }]
+    : path === `${M}/draft_notes/bulk_publish` ? answer(204, null)
+    : undefined
+  )
+const posts = (sent: Request[]) => sent.filter((r) => r.method === 'POST').map((r) => [r.path, r.body])
+
+test('change requests: text and state in one call that publishes no draft, and the state is read back', async () => {
+  const { transport, sent } = changes('19.8.0-pre')
+  await gitlab(transport).requestChanges(ref, H, 'Please bound it.')
+  assert.deepEqual(posts(sent), [[`${M}/draft_notes/bulk_publish`, { note: 'Please bound it.', reviewer_state: 'requested_changes', ids: [] }]])
+  await assert.rejects(gitlab(changes('19.8.0', 'reviewed').transport).requestChanges(ref, H, 'x'), /did not record that you ask for changes/)
+  await assert.rejects(gitlab(transport).requestChanges(ref, H, ' '), /needs text/)
+})
+
+test("change requests: a GitLab that would publish the person's drafts, or knows no such state, is told nothing", async () => {
+  const run = async (version: string, drafts: unknown[] = []) => {
+    const { transport, sent } = changes(version, 'requested_changes', drafts)
+    const error = await gitlab(transport).requestChanges(ref, H, 'x').then(() => null, (e) => e as HostError)
+    return { why: error?.message ?? 'ok', posts: posts(sent).length }
+  }
+  assert.deepEqual(await run('19.5.1-ee'), { why: 'ok', posts: 1 })
+  for (const [version, drafts, why] of [['19.5.1-ee', [{ id: 1 }], /draft comments/], ['18.11.0', [], /older than 19\.3/], ['', [], /older than 19\.3/]] as const) {
+    const ran = await run(version, [...drafts])
+    assert.match(ran.why, why)
+    assert.equal(ran.posts, 0)
+  }
+})
+
+test('editComment edits one note by its id, and refuses anything else as an id', async () => {
+  const { transport, sent } = fake(() => note(5))
+  await gitlab(transport).editComment(ref, '801', 'new')
+  assert.deepEqual(sent, [{ method: 'PUT', path: `${M}/notes/801`, body: { body: 'new' } }])
+  for (const id of ['../1', '1/2', '', 'x']) await assert.rejects(gitlab(transport).editComment(ref, id, 'x'), /not a comment id/)
+  assert.equal(sent.length, 1)
+})
+
+test('context: from the target branch, within the caps; no confidential issue and none of another project', async () => {
+  const file = (text: string) => ({ encoding: 'base64', content: Buffer.from(text).toString('base64') })
+  const blob = (path: string) => ({ type: 'blob', path })
+  const issue = (title: string, over = {}) => ({ title, description: 'd'.repeat(5000), web_url: 'https://gitlab.com/i', project_id: 500, confidential: false, ...over })
+  const { transport, sent } = one({}, (r, path) => {
+    if (path === `${P}/repository/tree`) {
+      return r.path.includes('path=docs') ? [{ type: 'tree', path: 'docs/x.md' }, ...Array.from({ length: 7 }, (_, i) => blob(`docs/${i}.md`)), blob('docs/a.png')] : [blob('README.md'), blob('package.json')]
+    }
+    if (path === `${P}/repository/files/README.md`) return file('\u00E9'.repeat(9000))
+    if (path.startsWith(`${P}/repository/files/docs%2F`)) return file('y'.repeat(3000))
+    if (path === `${P}/merge_requests`) return [{ iid: 3, title: 'Earlier' }]
+    if (path === `${M}/closes_issues`) return [issue('ours'), issue('secret', { confidential: true }), issue('theirs', { project_id: 501 }), { id: 'JIRA-1', title: 'outside' }]
+  })
+  const context = await gitlab(transport).context(ref)
+  assert.equal(Buffer.byteLength(context.readme), 8 * 1024)
+  assert.deepEqual(context.docs.map((d) => [d.path, d.text.length]), [['docs/0.md', 3000], ['docs/1.md', 3000], ['docs/2.md', 2192]])
+  assert.deepEqual(context.merged, [{ number: 3, title: 'Earlier' }])
+  assert.deepEqual(context.issues.map((i) => [i.title, i.body.length]), [['ours', 4096]])
+  for (const r of sent.filter((r) => r.path.includes('/repository/'))) assert.ok(r.path.includes('ref=release%2F1'), r.path)
+})
+
+test('context: a project with no README and no docs gives none; any other error is not hidden', async () => {
+  const empty = one({}, (_r, path) => (path === `${P}/merge_requests` || path === `${M}/closes_issues` ? [] : undefined))
+  assert.deepEqual(await gitlab(empty.transport).context(ref), { readme: '', docs: [], merged: [], issues: [] })
+  const broken = one({}, (_r, path) => (path === `${P}/repository/tree` ? answer(500) : undefined))
+  await assert.rejects(gitlab(broken.transport).context(ref), HostError)
+})
+
+test('awaitingMyReview: one page; my own and what names no project are left out; a self-hosted row has its own host; more pages say so', async () => {
+  const mr = (iid: unknown, full: string, over = {}) => ({ iid, title: `t${iid}`, updated_at: '2026-01-01T00:00:00Z', author: { username: 'bob-fixture' }, web_url: 'https://git.example.org:8443/gl/g/p/-/merge_requests/1', references: { full }, ...over })
+  const list = [mr(1, 'g/p!1'), mr(2, 'g/p!2', { author: ME }), mr(3, 'nogroup!3'), mr('4', 'g/p!4'), mr(5, 'g/../p!5'), mr(6, 'g/p!6', { web_url: '' })]
+  const { transport, sent } = fake((_r, path) => (path === '/user' ? ME : answer(200, list, { 'x-next-page': '2' })))
+  assert.deepEqual(await gitlab(transport).awaitingMyReview([]), {
+    rows: [{ ref: { kind: 'gitlab', host: 'git.example.org:8443', path: 'g/p', number: 1 }, title: 't1', updatedAt: 1767225600000 }],
+    complete: false
+  })
+  assert.equal(sent.length, 2)
+  await assert.rejects(gitlab(fake((_r, path) => (path === '/user' ? ME : answer(500))).transport).awaitingMyReview([]), HostError) // never "none waiting"
+})
+
+test('ids that would leave the project are refused before anything is sent', async () => {
+  const { transport, sent } = fake(() => ({}))
+  const adapter = gitlab(transport)
+  for (const path of ['repo', 'a/../b', 'a/b?x', 'a//b', 'a/b%2Fc', './a']) await assert.rejects(adapter.files({ ...ref, path }), /not a GitLab project/, path)
+  await assert.rejects(adapter.files({ ...ref, kind: 'github' }), /not a GitLab project/)
+  for (const number of [0, -1, 1.5]) await assert.rejects(adapter.threads({ ...ref, number }), /not a merge request number/)
+  await assert.rejects(adapter.pullRequestForBranch(ref, 'a b', H), /not a branch name/)
+  assert.equal(sent.length, 0)
+})
+
+test("rate limits: retry-after, else the reset against the answer's own clock, else 60 s; a 403 is no rate limit", async () => {
+  const wait = async (status: number, headers: Record<string, string>) => ((await gitlab(async () => answer(status, {}, headers)).me().catch((e) => e)) as HostError).retryAfter
+  const date = 'Thu, 01 Jan 2026 00:00:00 GMT'
+  assert.equal(await wait(429, { 'retry-after': '12' }), 12)
+  assert.equal(await wait(429, { date, 'ratelimit-reset': String(Date.parse(date) / 1000 + 40) }), 40)
+  assert.equal(await wait(429, {}), 60)
+  assert.equal(await wait(403, { 'retry-after': '12' }), undefined)
+})
+
+// Through the real HTTPS transport: which address each call goes to, and where the token is.
+const TOKEN = 'fixture-token-not-real'
+function web(reply: (url: URL) => globalThis.Response) {
+  const calls: { url: string; headers: Record<string, string> }[] = []
+  const fetchFn = (async (url: URL, init: RequestInit) => {
+    calls.push({ url: String(url), headers: init.headers as Record<string, string> })
+    return reply(url)
+  }) as unknown as typeof fetch
+  return { calls, fetchFn }
+}
+
+test('an API base with a path: every call, GraphQL included, stays under it, with the token in Authorization only', async () => {
+  const { calls, fetchFn } = web(({ pathname: path }) =>
+    Response.json(path.endsWith('/graphql') ? { data: { project: { mergeRequest: { diffStats: [] } } } } : path.endsWith('/7') ? MR : path.endsWith('/approvals') ? { approved_by: [] } : [])
+  )
+  await gitlab(httpsTransport(fetchFn, 'https://git.example.org/gl/api/v4', `Bearer ${TOKEN}`)).pullRequest({ ...ref, host: 'git.example.org' })
+  const base = 'https://git.example.org/gl/api'
+  assert.deepEqual(calls.map((c) => c.url).sort(), [`${base}/graphql`, `${base}/v4${M}`, `${base}/v4${M}/approvals`, `${base}/v4${M}/reviewers?per_page=100&page=1`])
+  for (const { url, headers } of calls) {
+    assert.equal(headers.Authorization, `Bearer ${TOKEN}`)
+    assert.deepEqual(Object.entries(headers).filter(([k, v]) => k !== 'Authorization' && v.includes(TOKEN)), [])
+    assert.equal(url.includes(TOKEN), false)
+  }
+})
+
+test('a redirect to object storage is not followed, so it gets no token', async () => {
+  const { calls, fetchFn } = web(({ pathname: path }) =>
+    path.includes('/repository/files/') ? new Response(null, { status: 302, headers: { location: 'https://storage.example.net/blob?sig=1' } })
+    : Response.json(path.endsWith('/7') ? MR : path.endsWith('/tree') ? [{ type: 'blob', path: 'README.md' }] : [])
+  )
+  await assert.rejects(gitlab(httpsTransport(fetchFn, 'https://gitlab.com/api/v4', `Bearer ${TOKEN}`)).context(ref), /redirect to another origin not followed/)
+  assert.ok(calls.some((c) => c.url.includes('/repository/files/')))
+  assert.deepEqual([...new Set(calls.map((c) => new URL(c.url).host))], ['gitlab.com'])
+})
