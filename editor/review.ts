@@ -881,9 +881,9 @@ function render(env: Env, ref: PullRequestRef, loaded: Loaded): Node[] {
   const placed = new Set<Thread>()
 
   // Header, then the summary's place (batch 3), then any comments not on a shown line.
-  const size = `${pr.size.files} ${pr.size.files === 1 ? 'file' : 'files'}, +${pr.size.additions} −${pr.size.deletions}`
+  const size = pr.size ? ` · ${pr.size.files} ${pr.size.files === 1 ? 'file' : 'files'}, +${pr.size.additions} −${pr.size.deletions}` : '' // unknown is not 0
   const state = pr.state !== 'open' ? ` · ${pr.state}` : pr.draft ? ' · draft' : ''
-  const meta = h('p', { class: 'meta' }, `${ref.path} · ${pr.head.branch} into ${pr.base.branch} · by ${pr.author} · ${size}${state}`, ' ', toHost(onHost), ' ')
+  const meta = h('p', { class: 'meta' }, `${ref.path} · ${pr.head.branch} into ${pr.base.branch} · by ${pr.author}${size}${state}`, ' ', toHost(onHost), ' ')
   meta.appendChild(refreshButton(env, meta))
   const header = h(
     'header',

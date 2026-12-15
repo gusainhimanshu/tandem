@@ -96,7 +96,7 @@ type PullRequest = {
   state: 'open' | 'merged' | 'closed'; draft: boolean; fromFork: boolean   // true also when the source repository cannot be read
   head: { sha: string; branch: string }; base: { sha: string; branch: string }; startSha?: string
   reviewers: { login: string; verdict: Verdict }[]
-  size: { files: number; additions: number; deletions: number }
+  size?: { files: number; additions: number; deletions: number }   // absent = the host could not give all of it, never 0
 }
 type Verdict = 'approved' | 'changes_requested' | 'none'
 type ChangedFile = { path: string; oldPath?: string; status: 'added' | 'modified' | 'deleted' | 'renamed'
@@ -105,7 +105,8 @@ type Anchor = { path: string; oldPath?: string; side: 'new' | 'old'; newLine?: n
   headSha: string; baseSha: string; startSha?: string }
 type Actor = { kind: 'person'; login: string } | { kind: 'agent'; name: string; login: string }
 type Comment = { id: string; login: string; agent?: string; body: string; createdAt: string; url: string
-  editedByOther?: boolean }                                   // false only when the host showed that nobody but its author ever edited it
+  editedByOther?: boolean                                     // false only when the host showed that nobody but its author ever edited it
+  notice?: string }                                           // on the answer to a post only: what was posted otherwise than asked
 type Thread = { id: string; anchor?: Anchor; outdated: boolean; resolved: boolean; comments: Comment[] }
 type Bullet = { topic: 'product' | 'recent' | 'change' | 'risk' | 'check' | 'size'; text: string
   where?: { path: string; line: number } }                    // risks point at a line of the diff
@@ -384,6 +385,7 @@ Both screens are built to the chosen look from the first task that touches them.
 | T11 | Text from a pull request becomes a command-line argument or a command | CLI arguments are built only from checked ids; bodies go on stdin; no shell; a hooked command is matched as text and never run. | Nothing known. |
 | T12 | A hostile repository ships a `*.tandem-review` file, or a `.tandem` that is a link to somewhere else | The file is only a pointer to a pull request on a host the user has connected; it carries no data and no command. The worker writes only into a real `.tandem` folder (checked with `lstat`) and only file names made of `[a-z0-9._-]`. | Nothing known. |
 | T13 | Automatic reviews spend the user's agent tokens without limit; a stranger starts them by getting the user's review requested (CODEOWNERS does this for any fork pull request) | 3 per hourly check, one run at a time, never twice for a head, failed runs not retried automatically, no automatic run on fork pull requests until task 9's proof, and the `autoReview` switch. | Reviews after a push are not capped. Once fork pull requests are allowed, a stranger can use up the 3 per hour. |
+| T14 | Someone between Tandem and a host pretends to be the host and reads the token (HTTPS path; gh and glab check for themselves) | Every connection's certificate is checked: its issuer must be on Node's list or the operating system's, and its name must be the host's. Anything else is refused before the request, so no token is sent. No check can be switched off, for any host. A test shows a self-signed server, and a trusted issuer with another host name, refused. | **Whatever the computer's owner or administrator trusts.** A security program or company proxy installed there that inspects HTTPS can read this traffic, the token included, as it can a browser's. This is deliberate (decided 15 Dec 2026): without it Tandem fails on such computers. A program that can add an authority to the operating system's list can do the same. On Windows Node also trusts the user's and the machine's Intermediate stores, which any program running as the user can add to without a prompt, and it ignores the Disallowed store. No new privilege: such a program can already read the token. |
 
 ## Tests and CI
 
@@ -402,7 +404,7 @@ All eleven lines were accepted by the Senior Manager on 14 Dec 2026 (docs/decisi
 
 1. On Bitbucket Cloud the hourly check covers only repositories you have as projects in Orca (Bitbucket has no "waiting for me" list across repositories). GitHub and GitLab cover every repository.
 2. On the git host an agent's comment is posted from your own account; "agent" is a line Tandem adds to the comment, so a comment an agent makes outside Tandem looks like yours.
-3. You cannot approve or ask for changes on a pull request opened from your own account, which is how Orca agents open them: GitHub refuses it, GitLab does by default, Bitbucket is unchecked. Tandem shows the refusal and you can still comment. The optional bot account (above) is the way round it.
+3. You cannot approve or ask for changes on a pull request opened from your own account, which is how Orca agents open them: GitHub refuses it, GitLab does by default; Bitbucket allows both (task 12), so there only Tandem's own rule stands between an agent and an approval of its own work. Tandem shows the refusal and you can still comment. The optional bot account (above) is the way round it.
 4. "Only people approve" holds for Tandem's own buttons and agent tools; an agent with a terminal can still approve with gh, glab or the host's API, or by driving Orca's own command line, and Tandem cannot block that.
 5. On Linux without a system keychain a token cannot be saved: Tandem keeps it only until Orca restarts and then asks again. GitHub and GitLab avoid this through gh or glab.
 6. On Bitbucket Cloud the summary has no linked issue (Bitbucket removed its issue API); it uses a Jira key from the title if there is one.
@@ -443,6 +445,9 @@ Settled by the re-probe and no longer here: Codex fires the tool hooks; a stdio 
 | No keychain on some Linux: `secrets.set` fails | docs | task 2, with a fake `secrets` | The token is kept in memory until Orca restarts (Differs 5). |
 | `gh` / `glab` on `PATH` when Orca starts from a launcher (macOS, Linux) | unchecked | task 2 | Token path. |
 | `glab` transport | untested (not installed here) | task 11 | Token path, which domain.md says needs nothing from the CLI. |
+| Bitbucket tells who edited a comment | **settled, no** (task 12, Bitbucket's API description: a comment has `created_on` and `updated_on` and no editor). `editedByOther` is therefore `false` only on a summary never edited at all, and unset once it was, by anyone, Tandem included | task 12 | In force: on another computer a Bitbucket summary is adopted only while it is in its first version. After a second review has edited it, that computer posts one of its own. The computer that posted it is not affected: it knows the comment by its id and hash. |
+| What Bitbucket adds on top of GFM | **settled** (task 12, live: the whole corpus of `marker.test.ts` posted as agent comments, 134 bodies, read back in Bitbucket's own HTML: no link, image or mention, and the marker line does not show. `bitbucket.ts` sends `\&`, `\<` and `\~` as entities, and a suggestion its Apply button would change as plain code with no button, which the comment says in one line and the tool's answer tells the agent; all of it is undone on reading) | task 12 | — |
+| A workspace's Bitbucket pull request shows under "Your pull requests" | **not seen live**: the query finds it, but on a computer with 151 workspaces `prs.list` answered at its 10 s limit with about 30 not checked, ours among them each time | a computer with fewer workspaces | The list says how many were not checked; the focused workspace goes first. |
 | Items marked **[?]** in domain.md | unconfirmed | tasks 11, 12 | Fix the adapter from what the live host answers; task 13 writes the answers into domain.md. |
 | Publish by tag and topic from the repository root | docs | task 13 | None needed before release. |
 

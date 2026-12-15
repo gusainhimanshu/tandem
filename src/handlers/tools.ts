@@ -85,7 +85,7 @@ export function createTools(deps: Deps, adapterFor: (repo: Repo) => Promise<Host
         for (const k of ['text', 'code', 'lang', 'suggestion'] as const) if (i[k] !== undefined) agentText[k] = i[k] as string
         const login = await (await adapterFor(ref)).me()
         const posted = await actions.comment({ kind: 'agent', name: ticket.agent, login }, ref, anchor, agentText)
-        return text({ posted: posted.url })
+        return text({ posted: posted.url, ...(posted.notice ? { notice: posted.notice } : {}) })
       }
       case 'tandem_approve': {
         const unknown = Object.keys(i).filter((k) => k !== 'url' && k !== 'headSha')

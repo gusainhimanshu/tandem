@@ -119,6 +119,26 @@ export function createAuth(deps: Deps) {
     return p
   }
 
+  // The token is checked with me() before it is kept.
+  async function connect(input: unknown): Promise<{ ok: true }> {
+    const { host, kind, token, email } = (input ?? {}) as Record<string, unknown>
+    if (typeof kind !== 'string' || !KINDS.includes(kind as HostKind)) throw new HostError('refused: not a host kind')
+    const entry = await find(host)
+    if (!entry || entry.kind !== kind) throw new HostError(`refused: ${typeof host === 'string' ? host : 'that host'} is not a ${NAMES[kind as HostKind]} host you added`)
+    if (typeof token !== 'string' || !/^[\x21-\x7e]{1,1024}$/.test(token)) throw new HostError('refused: that does not look like a token')
+    if (kind === 'bitbucket' && (typeof email !== 'string' || !/^[^\s:@]+@[^\s:@]+$/.test(email))) throw new HostError('refused: Bitbucket needs your Atlassian account email')
+    const value = JSON.stringify(kind === 'bitbucket' ? { token, email } : { token })
+    await makeAdapter(entry.kind, httpsTransport(deps.fetch, entry.api, authorization(entry.kind, token, email as string))).me()
+    const key = tokenKey(entry.web)
+    if ((await deps.secrets.protection()) === 'unavailable') memory.set(key, value)
+    else {
+      await deps.secrets.set(key, value)
+      memory.delete(key)
+    }
+    resolved.delete(entry.host)
+    return { ok: true }
+  }
+
   return {
     async status(): Promise<HostStatus[]> {
       const out: HostStatus[] = []
@@ -145,24 +165,19 @@ export function createAuth(deps: Deps) {
       return out
     },
 
-    // The token is checked with me() before it is kept.
+    // A failed connect leaves one log line with the reason: the panel's message is gone once it is closed. Only a host
+    // Tandem knows is named, since a token can be pasted into the wrong field.
     async setToken(input: unknown): Promise<{ ok: true }> {
-      const { host, kind, token, email } = (input ?? {}) as Record<string, unknown>
-      if (typeof kind !== 'string' || !KINDS.includes(kind as HostKind)) throw new HostError('refused: not a host kind')
-      const entry = await find(host)
-      if (!entry || entry.kind !== kind) throw new HostError(`refused: ${typeof host === 'string' ? host : 'that host'} is not a ${NAMES[kind as HostKind]} host you added`)
-      if (typeof token !== 'string' || !/^[\x21-\x7e]{1,1024}$/.test(token)) throw new HostError('refused: that does not look like a token')
-      if (kind === 'bitbucket' && (typeof email !== 'string' || !/^[^\s:@]+@[^\s:@]+$/.test(email))) throw new HostError('refused: Bitbucket needs your Atlassian account email')
-      const value = JSON.stringify(kind === 'bitbucket' ? { token, email } : { token })
-      await makeAdapter(entry.kind, httpsTransport(deps.fetch, entry.api, authorization(entry.kind, token, email as string))).me()
-      const key = tokenKey(entry.web)
-      if ((await deps.secrets.protection()) === 'unavailable') memory.set(key, value)
-      else {
-        await deps.secrets.set(key, value)
-        memory.delete(key)
+      try {
+        return await connect(input)
+      } catch (error) {
+        const { host, token, email } = (input ?? {}) as Record<string, unknown>
+        const entry = await find(host).catch(() => undefined)
+        let why = !entry ? 'not a host the user added' : error instanceof HostError ? error.message : 'the answer could not be read or the token could not be kept'
+        for (const secret of [token, email]) if (typeof secret === 'string' && secret !== '') why = why.split(secret).join('•••')
+        deps.log(`connect to ${entry?.host ?? 'a host'} failed: ${why}`)
+        throw error
       }
-      resolved.delete(entry.host)
-      return { ok: true }
     },
 
     async clearToken(input: unknown): Promise<{ ok: true }> {

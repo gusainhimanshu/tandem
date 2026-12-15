@@ -1,0 +1,9 @@
+{
+  "repo": {
+    "kind": "bitbucket",
+    "host": "bitbucket.org",
+    "path": "fixture-owner/fixture-repo"
+  },
+  "number": 7,
+  "branch": "feature/widgets"
+}

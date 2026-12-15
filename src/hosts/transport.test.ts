@@ -184,3 +184,12 @@ test('a 429 or a secondary rate limit keeps the retry-after value on the HostErr
   const plain = (await github(async () => ({ status: 404, headers: {}, body: '{}' })).me().catch((e) => e)) as HostError
   assert.equal(plain.retryAfter, undefined)
 })
+
+test('a refused certificate is named, in Node\'s own fixed word; any other failure stays "no answer"', async () => {
+  const failing = (code: unknown) => httpsTransport((async () => { throw Object.assign(new TypeError('fetch failed'), { cause: { code, message: '<b>their text</b>' } }) }) as typeof fetch, 'https://a.test', 'Bearer made-up')
+  const said = (code: unknown) => failing(code)({ method: 'GET', path: '/x' }).then(() => assert.fail('not refused'), (e: Error) => e.message)
+  for (const code of ['SELF_SIGNED_CERT_IN_CHAIN', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'CERT_HAS_EXPIRED', 'ERR_TLS_CERT_ALTNAME_INVALID', 'INVALID_CA']) {
+    assert.ok((await said(code)).startsWith(`GET a.test failed: its certificate was refused (${code})`), code)
+  }
+  for (const code of ['ECONNREFUSED', 'ENOTFOUND', 'UND_ERR_CONNECT_TIMEOUT', undefined, 5, '<img src=x> CERT', 'CERT '.repeat(50)]) assert.equal(await said(code), 'GET a.test failed: no answer')
+})

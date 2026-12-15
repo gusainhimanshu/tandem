@@ -57,6 +57,12 @@ export function parseIncluded(stdout: string): Response | null {
 
 const MAX_REDIRECTS = 5
 
+// Node's own words for a certificate it refused, or '': a fixed word in capitals, never text from the other side.
+function refusedCertificate(error: unknown): string {
+  const code = (error as { cause?: { code?: unknown } } | null)?.cause?.code
+  return typeof code === 'string' && /^[A-Z_]{1,60}$/.test(code) && /CERT|_CA$|VERIFY_LEAF|HOSTNAME_MISMATCH/.test(code) ? code : ''
+}
+
 // `fetch` with the stored credential in `Authorization` only. `base` is the API root, https only. A
 // redirect is followed only to the same scheme, host and port; any other is refused unfollowed, so
 // the credential never leaves that origin.
@@ -75,8 +81,9 @@ export function httpsTransport(fetchFn: typeof fetch, base: string, authorizatio
       let response: globalThis.Response
       try {
         response = await fetchFn(url, { method, headers, body, redirect: 'manual' })
-      } catch {
-        throw new HostError(`${request.method} ${url.host} failed: no answer`)
+      } catch (error) {
+        const code = refusedCertificate(error)
+        throw new HostError(`${request.method} ${url.host} failed: ${code ? `its certificate was refused (${code}), so nothing was sent. A security program or proxy may be inspecting HTTPS` : 'no answer'}`)
       }
       const location = response.headers.get('location')
       if (response.status >= 300 && response.status < 400 && location !== null) {

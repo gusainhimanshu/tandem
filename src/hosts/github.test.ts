@@ -291,3 +291,9 @@ test('awaitingMyReview: one page of 100; a list that is cut short, or that GitHu
   assert.deepEqual(await ask(search(0, true)), [0, false, 1])
   await assert.rejects(github(fake(() => undefined).transport).awaitingMyReview([]), /404/)
 })
+
+test('a comment on the whole pull request is posted with no head check, by design (docs/domain.md)', async () => {
+  const { transport, sent } = fake(() => ({ id: 1, user: { login: 'me' }, body: 'All.' }))
+  await github(transport).comment(ref, null, 'All.')
+  assert.deepEqual(sent.map((r) => [r.method, r.path]), [['POST', '/repos/fixture-owner/fixture-repo/issues/7/comments']])
+})

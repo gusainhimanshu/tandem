@@ -65,6 +65,29 @@ test('a refused token is cleared too, and its error never echoes it', async () =
   assert.ok(panel.find({ text: /bad token/ }))
 })
 
+test('Bitbucket: after a Connect, taken or refused, no text on screen holds the token, or the account id that looks like one', async () => {
+  const ID = '712020:00000000-0000-4000-8000-000000000001'
+  const EMAIL = 'a@fixture.test'
+  for (const [answer, row] of [[{ ok: true }, 'Signed in with a token'], [new Error(`refused ${TOKEN}`), 'Not signed in. Press to connect.']] as const) {
+    const taken = !(answer instanceof Error)
+    const bitbucket = { host: 'bitbucket.org', kind: 'bitbucket' as const, needed: true, ...(taken ? { source: 'token' as Source, tokenStored: true, login: ID } : { source: 'none' as Source, tokenStored: false }) }
+    const after = { hosts: [...signedOut.hosts.slice(0, 2), bitbucket] }
+    const calls: Call[] = []
+    panel = await mount(panelModule, { host: host({ 'auth.setToken': answer, 'auth.status': (n: number) => (n === 1 && taken ? signedOut : after) }, calls) })
+    await panel.select({ label: 'Host kind' }, 'bitbucket')
+    assert.equal((panel.find({ label: 'API token' })?.props as { type?: string }).type, 'password')
+    await panel.type({ label: 'Atlassian account email' }, EMAIL)
+    await panel.type({ label: 'API token' }, TOKEN)
+    await panel.press({ role: 'button', text: 'Connect' })
+    await panel.settled()
+    assert.deepEqual(sent(calls, 'auth.setToken'), [{ host: 'bitbucket.org', kind: 'bitbucket', token: TOKEN, email: EMAIL }])
+    const screen = JSON.stringify([panel.tree(), panel.persisted, panel.host.data()])
+    for (const secret of [TOKEN, ID, Buffer.from(`${EMAIL}:${TOKEN}`).toString('base64')]) assert.ok(!screen.includes(secret), secret)
+    assert.ok(screen.includes(`"${row}"`), row)
+    await panel.unmount()
+  }
+})
+
 test('a token typed for one host is cleared when the host kind or host changes, and never sent elsewhere', async () => {
   const calls: Call[] = []
   panel = await mount(panelModule, { host: host({ 'auth.setToken': { ok: true }, 'hosts.add': { host: 'gitlab.example.com' } }, calls) })

@@ -1,0 +1,94 @@
+{
+  "type": "pullrequest",
+  "id": 7,
+  "title": "Add widget sorting",
+  "state": "OPEN",
+  "draft": false,
+  "summary": {
+    "type": "rendered",
+    "raw": "Sorts widgets by name.\n\nFixes nothing real.",
+    "markup": "markdown"
+  },
+  "author": {
+    "type": "user",
+    "display_name": "Bob Fixture",
+    "nickname": "bob",
+    "uuid": "{00000000-0000-4000-8000-000000000002}",
+    "account_id": "bob-fixture"
+  },
+  "source": {
+    "branch": {
+      "name": "feature/widgets"
+    },
+    "commit": {
+      "type": "commit",
+      "hash": "111111111111"
+    },
+    "repository": {
+      "type": "repository",
+      "full_name": "fixture-owner/fixture-repo"
+    }
+  },
+  "destination": {
+    "branch": {
+      "name": "main"
+    },
+    "commit": {
+      "type": "commit",
+      "hash": "222222222222"
+    },
+    "repository": {
+      "type": "repository",
+      "full_name": "fixture-owner/fixture-repo"
+    }
+  },
+  "reviewers": [
+    {
+      "type": "user",
+      "display_name": "Carol Fixture",
+      "nickname": "carol",
+      "uuid": "{00000000-0000-4000-8000-000000000003}",
+      "account_id": "carol-fixture"
+    },
+    {
+      "type": "user",
+      "display_name": "Dave Fixture",
+      "nickname": "dave",
+      "uuid": "{00000000-0000-4000-8000-000000000004}",
+      "account_id": "dave-fixture"
+    }
+  ],
+  "participants": [
+    {
+      "type": "participant",
+      "user": {
+        "type": "user",
+        "display_name": "Carol Fixture",
+        "nickname": "carol",
+        "uuid": "{00000000-0000-4000-8000-000000000003}",
+        "account_id": "carol-fixture"
+      },
+      "role": "REVIEWER",
+      "approved": false,
+      "state": null
+    },
+    {
+      "type": "participant",
+      "user": {
+        "type": "user",
+        "display_name": "Dave Fixture",
+        "nickname": "dave",
+        "uuid": "{00000000-0000-4000-8000-000000000004}",
+        "account_id": "dave-fixture"
+      },
+      "role": "REVIEWER",
+      "approved": true,
+      "state": "approved"
+    }
+  ],
+  "links": {
+    "html": {
+      "href": "https://bitbucket.org/fixture-owner/fixture-repo/pull-requests/7"
+    }
+  }
+}
