@@ -52,6 +52,7 @@ button { cursor: pointer; }
 #app > * { min-width: 0; } /* wide diff lines scroll in their box, never widen the page */
 .state { padding: 48px 0; display: grid; gap: 8px; justify-items: start; max-width: 60ch; }
 .state h1, .state h2 { font-size: 18px; font-weight: 600; }
+.state p { overflow-wrap: anywhere; max-width: 100%; }
 
 .head h1 { font-size: 20px; line-height: 1.3; font-weight: 600; letter-spacing: -0.01em; overflow-wrap: anywhere; }
 .head .num { color: var(--orca-muted-foreground); font-weight: 400; }

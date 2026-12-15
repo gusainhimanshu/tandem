@@ -139,6 +139,7 @@ export type Tab = {
   ticks?: { key: string; set: Set<number> } // ticked checks, kept while the head and the checks are the same
   verdict?: { head: string; kind: 'approve' | 'request_changes' } // the last verdict the host took from this person
   readable?: Set<string> // files whose diff is on screen
+  unread?: boolean // the host could not list the changed files of the head on screen: nothing was drawn to approve
   note?: HTMLElement // the notice at the top
   noteSig?: string // what the notice says now: it is not rebuilt (nor its focus lost) when nothing changed
   gate?: () => void // draws the phase onto the bar's verdict controls; run again when the phase may have changed
@@ -163,9 +164,13 @@ export function holdTyping(area: HTMLTextAreaElement, sending: boolean) {
   if (sending) area.setAttribute('aria-busy', 'true')
   else area.removeAttribute('aria-busy')
 }
+// Approve and the one-off allowance also need a diff on screen: with the files unread there is nothing to approve.
+// Ask for changes and comments stay on ("too large, split it" is a fair answer). Read by gate and checked on the press.
+export const mayApprove = (t: PhaseOf & Pick<Tab, 'unread'>) => phaseOf(t) === 'fresh' && !t.unread
 const whyNot = (t: Tab): string => {
   const phase = phaseOf(t)
-  return phase === 'refreshing' ? 'Refreshing…'
+  return phase === 'fresh' && t.unread ? 'The changed files could not be read, so there is nothing to approve yet.'
+    : phase === 'refreshing' ? 'Refreshing…'
     : phase === 'stale' ? `New commits (${short(newerOf(t)!)}): refresh to see them before you decide.`
     : phase === 'look' ? `Now showing ${short(t.head!)}: look at it, then press "Decide on ${short(t.head!)}" at the top.`
     : ''
@@ -519,13 +524,14 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
     if (!approve) return // still being drawn
     const off = phaseOf(tab) !== 'fresh'
     setText(why, whyNot(tab))
-    for (const b of [ask, sendBtn, onceBtn]) if (b) (b as HTMLButtonElement).disabled = off
+    for (const b of [ask, sendBtn]) if (b) (b as HTMLButtonElement).disabled = off
+    if (onceBtn) (onceBtn as HTMLButtonElement).disabled = !mayApprove(tab)
     if (askArea) holdTyping(askArea, tab.sending)
-    ;(approve as HTMLButtonElement).disabled = off || (tab.verdict?.kind === 'approve' && tab.verdict.head === head)
+    ;(approve as HTMLButtonElement).disabled = !mayApprove(tab) || (tab.verdict?.kind === 'approve' && tab.verdict.head === head)
   }
   // Every send from the bar: in the fresh phase only, one at a time, and a Refresh waits for it and reads what it changed.
-  const act = async (send: () => Promise<void>) => {
-    if (phaseOf(tab) !== 'fresh') return
+  const act = async (send: () => Promise<void>, approving = false) => {
+    if (approving ? !mayApprove(tab) : phaseOf(tab) !== 'fresh') return
     tab.sending = true
     tab.busy++
     gate()
@@ -563,7 +569,7 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
           until = ((await env.request('approval.allowOnce', { ref, headSha: head })) as { until: number }).until
           onceBtn = null
           drawOnce()
-        }),
+        }, true),
     }, icon('agent'), 'Let an agent approve this head once')
     onceBtn = b
     append(once, [b])
@@ -581,7 +587,7 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
       if (verdict === 'request_changes') tab.asks = undefined
       sayVerdict()
       if (form) (form.parentNode?.removeChild(form), (form = sendBtn = null), ask.setAttribute('aria-expanded', 'false'))
-    })
+    }, verdict === 'approve')
 
   // Ask for changes needs text: a box opens above the bar.
   let form: HTMLElement | null = null
@@ -767,6 +773,11 @@ async function refresh(env: Env, at: HTMLElement, button: HTMLButtonElement, any
   }
   if (runId !== run) return done()
   if (tab.busy) return (done(), tell('Not refreshed: a comment or verdict was being sent. Press Refresh again.'))
+  // The file list cannot be read now, for the head on screen: keep the good screen. (A new head whose files cannot be
+  // read is drawn as such: there is no diff of it to keep.)
+  const listGone = !loaded.data.files.length && !loaded.data.complete
+  if (!anyway && listGone && tab.readable?.size && loaded.data.pr.head.sha === tab.head)
+    return (done(), tell(`Could not refresh: the changed files could not be read (${loaded.data.filesProblem ?? 'the host did not list them'}).`, true, true))
   // A file whose diff is on screen but cannot be read now: keep the good screen.
   const lost = anyway ? undefined : [...loaded.files].find(([path, got]) => 'failed' in got && tab.readable?.has(path))
   if (lost) return (done(), tell(`Could not refresh: ${lost[0]} could not be read (${(lost[1] as { failed: string }).failed}).`, true, true))
@@ -820,6 +831,7 @@ function render(env: Env, ref: PullRequestRef, loaded: Loaded): Node[] {
   tab.open = data.pr.state === 'open'
   heard(tab, tab.head, loaded.seq) // a look that began after this read and named another head still stands: 'stale'
   tab.readable = new Set([...loaded.files].filter(([, got]) => !('failed' in got)).map(([path]) => path))
+  tab.unread = !data.files.length && !data.complete
   const kept = () => keptOf(env)
   const { pr, files, threads, me } = data
   const hostUrl = safeUrl(pr.url, ref.host)
@@ -970,7 +982,7 @@ function render(env: Env, ref: PullRequestRef, loaded: Loaded): Node[] {
   for (const t of threads) if (!placed.has(t)) loose.appendChild(h('div', { class: 'loose-item' }, t.anchor ? h('p', { class: 'mono muted' }, `${t.anchor.path}:${t.anchor.newLine ?? t.anchor.oldLine ?? ''}${t.outdated ? ' (outdated)' : ''}`) : null, thread(t)))
   const apart = kept().filter((d) => !placedDrafts.has(d))
   const unread = (path: string) => { const got = loaded.files.get(path); return !!got && 'failed' in got }
-  for (const d of apart) loose.appendChild(draftBox(env, d, unread(d.path) ? 'its file could not be read, so its line could not be found' : 'that line changed or is gone since you wrote this'))
+  for (const d of apart) loose.appendChild(draftBox(env, d, unread(d.path) || tab.unread ? 'its file could not be read, so its line could not be found' : 'that line changed or is gone since you wrote this'))
   if (threads.some((t) => !placed.has(t)) || apart.length) loose.removeAttribute('hidden')
   return screen
 
@@ -1075,7 +1087,7 @@ function render(env: Env, ref: PullRequestRef, loaded: Loaded): Node[] {
       }
       area.addEventListener('keydown', (e) => {
         const k = e as KeyboardEvent
-        if (k.key === 'Enter' && (k.ctrlKey || k.metaKey) && !k.isComposing) void submit(k)
+        if (k.key === 'Enter' && (k.ctrlKey || k.metaKey) && !k.isComposing && !k.repeat) void submit(k) // a held key sends once
         else if (k.key === 'Escape' && !k.isComposing && !area.value.trim()) close() // Escape never throws away typed text
       })
       const form = h('form', { class: 'box', onsubmit: (e) => void submit(e) }, h('label', { for: id }, `Comment on ${where}`), area, err, h('div', { class: 'acts' }, send, cancel))

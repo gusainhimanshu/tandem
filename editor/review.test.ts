@@ -2171,7 +2171,7 @@ test('a line comment box takes no typing while its comment is on its way; editab
   assert.equal(t.calls.filter((c) => c.name === 'comment.post').length, 2)
 })
 
-test('files the host could not list: said with its reason and Try again; the description, comments and the bar still work', async () => {
+test('files the host could not list: said with its reason and Try again; the description, comments and Ask for changes still work; Approve is off', async () => {
   const why = 'Bitbucket could not list the changed files in time (555): the pull request is too large. Open it on the host.'
   let unread = true
   const t = await open({
@@ -2188,9 +2188,15 @@ test('files the host could not list: said with its reason and Try again; the des
   assert.ok(!texts(t.root).includes('This pull request changes no files.'))
   assert.ok(texts(t.root).includes('Looks big.'), 'comments not on a line are shown')
   assert.ok(texts(t.root).includes('Limits each share link to 60 views a minute.'), 'the description is there')
+  // Nothing was drawn to approve: Approve and the allowance are off with the reason; Ask for changes is on.
+  assert.equal(button(bar(t), 'Approve').disabled, true)
+  assert.equal(button(bar(t), 'Let an agent approve this head once').disabled, true)
+  assert.equal(button(bar(t), 'Ask for changes').disabled, false)
+  assert.equal(byClass(bar(t), 'why')[0]!.textContent, 'The changed files could not be read, so there is nothing to approve yet.')
+  ;(button(bar(t), 'Approve') as any).disabled = false // even if something turned it back on, the press is checked
   await button(bar(t), 'Approve').fire('click')
   await settle()
-  assert.deepEqual(verdicts(t).map((c) => c.input.headSha), [H], 'the bar works under the usual rules')
+  assert.equal(verdicts(t).length, 0)
   unread = false
   await button(box, 'Try again').fire('click')
   await settle()
@@ -2201,4 +2207,44 @@ test('files the host could not list: said with its reason and Try again; the des
 test('the tab names the head on screen when it asks for a file, so the worker can reuse the list it read for that head', async () => {
   const t = await open()
   assert.deepEqual(t.calls.filter((c) => c.name === 'pr.file').map((c) => c.input.head), [H])
+})
+
+test('a Refresh whose file list fails at the same head keeps the diff and the draft; a new head whose files cannot be read is drawn as such, Approve off after Decide', async () => {
+  const w = live(() => (unreadable ? { files: [], complete: false, filesProblem: 'github.com answered 502' } : {}))
+  let unreadable = false
+  const t = await open(w.answers)
+  await byClass(t.root, 'line')[2]!.fire('click')
+  await typeIn(byTag(t.root, 'textarea')[0]!, 'a draft on its line')
+  const before = [...t.root.childNodes]
+  unreadable = true
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.ok([...t.root.childNodes].every((n, i) => n === before[i]), 'the good screen stays, exactly')
+  assert.match(header(t).textContent, /Could not refresh: the changed files could not be read \(github\.com answered 502\)/)
+  assert.equal(byTag(t.root, 'textarea')[0]!.value, 'a draft on its line')
+  assert.equal(byClass(t.root, 'draft').length, 0, 'not told its line changed')
+  w.state.head = NEW
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(byClass(t.root, 'files-unread').length, 1, 'a new head: its files could not be read, said as such')
+  assert.match(byTag(byClass(t.root, 'draft')[0]!, 'label')[0]!.textContent, /its file could not be read/)
+  await button(noteOf(t), `Decide on ${short(NEW)}`).fire('click')
+  await settle()
+  assert.equal(button(bar(t), 'Approve').disabled, true, 'still nothing to approve after Decide')
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  assert.equal(verdicts(t).length, 0)
+})
+
+test('a held Ctrl+Enter in a line comment box sends once, also after a refusal', async () => {
+  const t = await open({ 'comment.post': () => { throw new Error('refused: no.') } })
+  await byClass(t.root, 'line')[2]!.fire('click')
+  const area = byTag(t.root, 'textarea')[0]!
+  area.value = 'held'
+  await area.fire('input')
+  await area.fire('keydown', { key: 'Enter', ctrlKey: true })
+  await settle()
+  for (let i = 0; i < 5; i++) await area.fire('keydown', { key: 'Enter', ctrlKey: true, repeat: true })
+  await settle()
+  assert.equal(t.calls.filter((c) => c.name === 'comment.post').length, 1)
 })

@@ -545,3 +545,38 @@ test('pr.get with a file list the host cannot give: no files, incomplete, the ho
   assert.equal(out.pr.title, 'Fix it')
   assert.equal(out.me, 'me')
 })
+
+test('pr.get reads the head, then the list, then the head again: a push between them makes the list unreadable, never the old list under the new head', async () => {
+  const order: string[] = []
+  let head = HEAD
+  const adapter = fakeAdapter({
+    pullRequest: async (r) => (order.push(`head ${head.slice(0, 1)}`), { ref: r, title: 'T', head: { sha: head, branch: 'b' }, base: { sha: 'd'.repeat(40), branch: 'main' } }) as never,
+    files: async () => {
+      order.push('list')
+      head = 'e'.repeat(40) // a push lands while the list is read
+      return { files: [{ path: 'a.ts', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1,0 +1,1 @@\n+x' }], complete: true }
+    },
+  })
+  const pulls = createPulls(fakeDeps([]).deps, async () => adapter)
+  const out = await pulls.get({ ref })
+  assert.deepEqual(order, ['head c', 'list', 'head e'], 'the list is read after the head, and the head again after it')
+  assert.deepEqual([out.files, out.complete, out.filesProblem], [[], false, 'The pull request changed while its files were read. Try again.'])
+  order.length = 0
+  await pulls.file({ ref, path: 'a.ts', head: HEAD })
+  assert.deepEqual(order, ['list'], 'nothing was kept for that head: the file reads the list')
+})
+
+test('the kept file lists are bounded by size as well as by count, and the agent tools keep none', async () => {
+  const patch = '@@ -1,0 +1,1 @@\n+' + 'x'.repeat(1000)
+  let reads = 0
+  const adapter = fakeAdapter({ files: async () => (reads++, { files: [{ path: 'a.ts', status: 'modified', additions: 1, deletions: 0, patch }], complete: true }) })
+  const small = createPulls(fakeDeps([]).deps, async () => adapter, undefined, { LIST_BYTES: 1000 })
+  await small.get({ ref })
+  await small.file({ ref, path: 'a.ts', head: HEAD })
+  assert.equal(reads, 2, 'a list larger than the bound is not kept')
+  reads = 0
+  const none = createPulls(fakeDeps([]).deps, async () => adapter, undefined, { LISTS: 0 })
+  await none.get({ ref })
+  await none.file({ ref, path: 'a.ts', head: HEAD })
+  assert.equal(reads, 2, 'LISTS 0 keeps nothing (the agent tools)')
+})

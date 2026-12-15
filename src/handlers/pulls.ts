@@ -77,7 +77,8 @@ export function pointerName(ref: PullRequestRef): string {
 // prs.list answers within ALL_MS (Orca gives a panel request 30 s): at most LOOKUPS workspaces at once, each
 // given EACH_MS, the focused workspace first.
 // The waiting list is asked for at the same time: each host has EACH_MS for its list, then the rows' reviews ALL_MS.
-export const LIST_LIMITS = { LOOKUPS: 8, EACH_MS: 6_000, ALL_MS: 10_000 }
+// LISTS and LIST_BYTES bound the file lists kept for pr.file: pull requests, and the size of their patches.
+export const LIST_LIMITS = { LOOKUPS: 8, EACH_MS: 6_000, ALL_MS: 10_000, LISTS: 20, LIST_BYTES: 32 * 1024 * 1024 }
 // The self-hosted GitLabs the user added.
 export async function gitlabHosts(deps: Pick<Deps, 'storage'>): Promise<string[]> {
   const added = await deps.storage.get('hosts')
@@ -95,8 +96,9 @@ export function createPulls(
   deps: Deps,
   adapterFor: (repo: Repo) => Promise<HostAdapter>,
   focused: () => Promise<string | undefined> = async () => undefined,
-  limits = LIST_LIMITS
+  given: Partial<typeof LIST_LIMITS> = LIST_LIMITS
 ) {
+  const limits = { ...LIST_LIMITS, ...given }
   // Local workspaces with the repository their origin remote points at.
   async function localRepos(): Promise<{ ws: Workspace; repo: Repo | null }[]> {
     const added = await gitlabHosts(deps)
@@ -115,9 +117,20 @@ export function createPulls(
   }
   // The file list pr.get read, per pull request and for its head only: pr.file reuses it for that head, so a screen
   // costs one list read and not one per file. pr.get (a first load or a Refresh) always reads it again; a failed
-  // read leaves nothing to reuse. shortcut: at most LISTS pull requests kept; raise it if several tabs are open.
-  const LISTS = 20
-  const lists = new Map<string, { head: string; files: ChangedFile[] }>()
+  // read leaves nothing to reuse. At most limits.LISTS pull requests and limits.LIST_BYTES of patches are kept, the
+  // oldest dropped first.
+  const lists = new Map<string, { head: string; files: ChangedFile[]; bytes: number }>()
+  const keep = (key: string, head: string, files: ChangedFile[]) => {
+    const bytes = files.reduce((n, f) => n + (f.patch?.length ?? 0) * 2, 0) // UTF-16: two bytes a unit
+    if (bytes > limits.LIST_BYTES || limits.LISTS < 1) return
+    lists.set(key, { head, files, bytes })
+    let total = [...lists.values()].reduce((n, l) => n + l.bytes, 0)
+    for (const [k, l] of lists) {
+      if (lists.size <= limits.LISTS && total <= limits.LIST_BYTES) break
+      lists.delete(k)
+      total -= l.bytes
+    }
+  }
   const listKey = (ref: PullRequestRef) => `${ref.kind}:${ref.host}/${ref.path}#${ref.number}`.toLowerCase()
 
   // At most LOOKUPS at once, each within its own limit. Each item ends in exactly one state: an answer, or undefined: a
@@ -239,21 +252,19 @@ export function createPulls(
       const ref = checkRef(input)
       const adapter = await adapterFor(ref)
       lists.delete(listKey(ref))
-      const [pr, { files, complete, problem }, { threads, more }, me, agentsMayApprove] = await Promise.all([
-        adapter.pullRequest(ref),
-        // A list the host cannot give (too large, a deleted fork) is said, not taken as "no files", and the rest is still read.
-        adapter.files(ref).then(
-          (l): { files: ChangedFile[]; complete: boolean; problem?: string } => l,
-          (e) => ({ files: [], complete: false, problem: e instanceof HostError ? e.message : 'The host gave no reason.' })
-        ),
-        adapter.threads(ref),
-        adapter.me(),
-        switchOn(deps, ref)
-      ])
+      const [pr, { threads, more }, me, agentsMayApprove] = await Promise.all([adapter.pullRequest(ref), adapter.threads(ref), adapter.me(), switchOn(deps, ref)])
+      // The list is that head's only: read after the head, then the head again. A list the host cannot give (too large,
+      // a deleted fork), or one read while the head moved, is said, not taken as "no files"; the rest is still shown.
+      const unreadable = (problem: string) => ({ files: [] as ChangedFile[], complete: false, problem })
+      let { files, complete, problem }: { files: ChangedFile[]; complete: boolean; problem?: string } = await adapter.files(ref).then(
+        (l) => l,
+        (e) => unreadable(e instanceof HostError ? e.message : 'The host gave no reason.')
+      )
       if (problem === undefined) {
-        lists.set(listKey(ref), { head: pr.head.sha, files })
-        if (lists.size > LISTS) lists.delete(lists.keys().next().value!)
+        const now = await adapter.pullRequest(ref).then((p) => p.head.sha, () => null)
+        if (now !== pr.head.sha) ({ files, complete, problem } = unreadable('The pull request changed while its files were read. Try again.'))
       }
+      if (problem === undefined) keep(listKey(ref), pr.head.sha, files)
       const until = await allowanceUntil(deps, ref, pr.head.sha)
       const { summary, commentId, review } = await reviewsOf(deps, adapterFor).view(ref, pr.head.sha, threads, more, me)
       for (const thread of threads) {
