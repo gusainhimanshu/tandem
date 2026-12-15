@@ -1,7 +1,8 @@
 // The HostAdapter interface (docs/architecture.md, "One model, three hosts"). Every call is the one
 // named for that host in docs/domain.md; host quirks stay inside the adapter that has them.
-import type { Anchor, ChangedFile, Comment, PullRequest, PullRequestRef, Repo, Row, Thread } from '../core/model.ts'
-import type { Transport } from './transport.ts'
+import type { Anchor, ChangedFile, Comment, Merging, MergeOutcome, PullRequest, PullRequestRef, Repo, Row, Thread } from '../core/model.ts'
+import { STATUS_CODES } from 'node:http'
+import { HostError, type Transport } from './transport.ts'
 
 // headSha as the host's list gives it: Bitbucket's has 12 characters.
 export type OpenPull = Row & { headSha: string }
@@ -33,6 +34,12 @@ export interface HostAdapter {
   editComment(ref: PullRequestRef, id: string, body: string): Promise<void>
   approve(ref: PullRequestRef, headSha: string, note?: string): Promise<void> // called only by actions.approve, right after it re-read the head
   requestChanges(ref: PullRequestRef, headSha: string, body: string): Promise<void>
+  // How this pull request may be merged, as the host says now: read for your own open pull request by pr.get, and again by
+  // actions.merge. `pr` is the pull request just read, for its target branch and head.
+  merging(ref: PullRequestRef, pr: PullRequest): Promise<Merging>
+  // Called only by actions.merge, right after it re-read everything. The host is given the head where it takes one. Never
+  // sends anything about the branch, waiting for checks or an override. A write with no answer is { outcome: 'pending' }.
+  merge(ref: PullRequestRef, headSha: string, way: string): Promise<MergeOutcome>
   // Throws the refusal every write would meet on this host, so that a review is not run for nothing. Absent: nothing to ask.
   canWrite?(): Promise<void>
   context(ref: PullRequestRef): Promise<{
@@ -44,3 +51,31 @@ export interface HostAdapter {
 }
 
 export type MakeAdapter = (transport: Transport) => HostAdapter
+
+// Check states of every host, written lower case without '_' (GitHub's IN_PROGRESS, Bitbucket's INPROGRESS). A state in
+// neither list (failure, error, timed out, cancelled, stopped, action required, GitHub's STARTUP_FAILURE, STALE and
+// COMPLETED, and any other) is counted as failed, never as passed: "all passed" is said only when each one is known to have passed.
+// GitHub's REQUESTED: "The check suite or run has been requested" (CheckStatusState), not started yet.
+const RUNNING = new Set('requested pending queued inprogress waiting expected created manual running preparing scheduled waitingforresource'.split(' '))
+const PASSED = new Set('success successful neutral skipped'.split(' '))
+export function countChecks(states: { state: unknown; count?: unknown }[]): { failed: number; running: number; passed: number } {
+  const out = { failed: 0, running: 0, passed: 0 }
+  for (const { state, count = 1 } of states) {
+    const n = Number.isSafeInteger(count) && (count as number) > 0 ? (count as number) : 0
+    const s = typeof state === 'string' ? state.toLowerCase().replace(/_/g, '') : ''
+    out[PASSED.has(s) ? 'passed' : RUNNING.has(s) ? 'running' : 'failed'] += n // FAILED and every unknown state
+  }
+  return out
+}
+
+// After a merge call has been sent, only a host's 4xx answer is a refusal. Anything else (no answer, a lost gh or glab
+// connection, a 5xx, a 2xx Tandem cannot read) may have merged, so it is "the host has not said", never "refused".
+// 408 is the host saying it timed out waiting: it may still have merged, so it is pending too.
+export const refusedByHost = (error: unknown): boolean => error instanceof HostError && error.status >= 400 && error.status < 500 && error.status !== 408
+
+// A host's words for a refusal, or '' when they only repeat the status: "405 Method Not Allowed" (GitLab's usual 405 body)
+// says nothing, so the caller then asks the host why, where it can.
+export function ownWords(status: number, words: string): string {
+  const rest = words.toLowerCase().replace(String(status), '').replace((STATUS_CODES[status] ?? '').toLowerCase(), '')
+  return /[a-z0-9]/.test(rest) ? words : ''
+}

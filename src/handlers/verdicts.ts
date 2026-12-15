@@ -1,14 +1,17 @@
 // Task 7: verdicts, the per-repository switch and the one-off allowance. These requests arrive through
 // plugin.request, so the actor is the person: they are person-only doors, and no agent tool reaches them.
 import type { OrcaWorkerApi } from 'orca/worker'
-import { createActions, refused } from '../core/actions.ts'
+import { createActions, merge, refused, sendBack } from '../core/actions.ts'
 import type { Deps } from '../core/deps.ts'
-import type { PullRequestRef, Repo } from '../core/model.ts'
+import type { Comment, MergeOutcome, PullRequestRef, Repo } from '../core/model.ts'
 import { giveAllowance, repoKey, setSwitch } from '../core/policy.ts'
 import { repoFromRemote } from '../core/repos.ts'
 import type { HostAdapter } from '../hosts/adapter.ts'
 import { authFor } from '../hosts/auth.ts'
-import { checkRef, gitlabHosts } from './pulls.ts'
+import { HostError, MAY_HAVE_POSTED } from '../hosts/transport.ts'
+import { COMMENT_MS } from './comments.ts'
+import { checkRef, forgetShown, gitlabHosts, wasShown, wayKey } from './pulls.ts'
+import { STYLE } from './tools.ts'
 
 declare module 'orca' {
   interface PluginRequests {
@@ -18,10 +21,30 @@ declare module 'orca' {
     }
     'repo.setAgentsMayApprove': { input: { repo: Repo; value: boolean }; output: { ok: true } }
     'approval.allowOnce': { input: { ref: PullRequestRef; headSha: string }; output: { until: number } }
+    // Your own pull request (task 15): a person's doors only; no agent tool reaches either.
+    'merge.post': { input: { ref: PullRequestRef; headSha: string; way: string }; output: MergeOutcome }
+    // line: the line to paste to the agent, absent when the address holds anything outside its alphabet.
+    'changes.ask': { input: { ref: PullRequestRef; headSha: string; body: string }; output: { comment: Comment; kept: boolean; why?: string; line?: string } }
   }
 }
 
-export function createVerdicts(deps: Deps, adapterFor: (repo: Repo) => Promise<HostAdapter>) {
+// The line the person pastes into the agent's terminal: Tandem's words, the address built from checked ids. Letters, digits,
+// spaces and : / . _ - , only, so pasted into a shell by mistake it is one failed command. null: an address outside that.
+export function pasteLine(ref: PullRequestRef): string | null {
+  const address = `https://${ref.host}/${ref.path}/${STYLE[ref.kind]}/${ref.number}`
+  if (!/^[A-Za-z0-9:/._-]+$/.test(address)) return null
+  return `Tandem: changes were asked for on ${address} - read them with the tandem_get_pull_request tool, make them and push`
+}
+
+const TOKEN = 'A fine-grained token needs Contents: read and write to merge. Make a new one and connect again, or merge on GitHub.'
+
+export function createVerdicts(
+  deps: Deps,
+  adapterFor: (repo: Repo) => Promise<HostAdapter>,
+  ms = COMMENT_MS,
+  // Whether this host's sign-in is a stored token (not a CLI): a GitHub 403 on a merge then names the permission.
+  usesToken: (host: string) => Promise<boolean> = async (host) => (await authFor(deps).status()).some((s) => s.host === host && s.source === 'token')
+) {
   const actions = createActions(adapterFor, deps)
   const headOf = (input: unknown) => (input as { headSha?: unknown }).headSha as string // actions refuse a missing or moved head
 
@@ -60,6 +83,55 @@ export function createVerdicts(deps: Deps, adapterFor: (repo: Repo) => Promise<H
       return { ok: true }
     },
 
+    // One press on Merge. The worker's own time limit answers first: once the merge call was sent it is `pending`, before
+    // that nothing is sent at all. After `pending` the head must be read by the tab again before another merge.
+    async merge(input: unknown): Promise<MergeOutcome> {
+      const ref = checkRef(input)
+      const { way } = input as { way?: unknown }
+      const head = headOf(input)
+      const gate = { late: false, sent: false }
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const late = new Promise<MergeOutcome>((resolve, reject) => {
+        timer = setTimeout(() => {
+          gate.late = true
+          if (gate.sent) resolve({ outcome: 'pending' })
+          else reject(refused('Tandem took too long to check this pull request, so nothing was sent. Try again.'))
+        }, ms)
+      })
+      let outcome: MergeOutcome
+      try {
+        outcome = await Promise.race([merge(adapterFor, ref, head, way as string, (h) => wasShown(ref, h), gate), late])
+      } catch (error) {
+        if (error instanceof HostError && error.status === 403 && ref.kind === 'github' && (await usesToken(ref.host).catch(() => false)))
+          throw new HostError(`${error.message}. ${TOKEN}`, 403)
+        throw error
+      } finally {
+        clearTimeout(timer)
+      }
+      if (outcome.outcome === 'merged') await deps.storage.set(wayKey(ref), way as string).catch(() => {})
+      else forgetShown(ref, head) // nothing is sent twice: the tab must read it again first
+      deps.post('pr.changed', { ref })
+      deps.post('prs.changed', null)
+      return outcome
+    },
+
+    // Ask the agent for changes: the person's comment, then the request kept for an agent. Timed out like a comment.
+    async ask(input: unknown): Promise<{ comment: Comment; kept: boolean; why?: string; line?: string }> {
+      const ref = checkRef(input)
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const late = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(Object.assign(new HostError(MAY_HAVE_POSTED), { code: 'timeout' as const })), ms)
+      })
+      try {
+        const done = await Promise.race([sendBack(deps, adapterFor, ref, headOf(input), (input as { body?: unknown }).body), late])
+        deps.post('pr.changed', { ref })
+        const line = pasteLine(ref)
+        return line === null ? done : { ...done, line }
+      } finally {
+        clearTimeout(timer)
+      }
+    },
+
     // For the head the person sees, which must still be the head: one pull request, one head, one use, an hour.
     async allowOnce(input: unknown): Promise<{ until: number }> {
       const ref = checkRef(input)
@@ -76,4 +148,6 @@ export function register(orca: OrcaWorkerApi, deps: Deps): void {
   orca.panels.handle('verdict.post', (input) => verdicts.post(input))
   orca.panels.handle('repo.setAgentsMayApprove', (input) => verdicts.setAgentsMayApprove(input))
   orca.panels.handle('approval.allowOnce', (input) => verdicts.allowOnce(input))
+  orca.panels.handle('merge.post', (input) => verdicts.merge(input))
+  orca.panels.handle('changes.ask', (input) => verdicts.ask(input))
 }

@@ -1,8 +1,8 @@
 // The GitHub adapter (tasks 2, 7, 9, 10). Built here: me, pullRequestForBranch, pullRequest, files,
 // threads, comment, editComment, context, approve, requestChanges, awaitingMyReview. Calls are the ones docs/domain.md names.
 import type { Json } from '../core/deps.ts'
-import type { Anchor, ChangedFile, Comment, PullRequest, PullRequestRef, Repo, Row, Thread, Verdict } from '../core/model.ts'
-import type { HostAdapter, MakeAdapter, OpenPull } from './adapter.ts'
+import type { Anchor, ChangedFile, Checks, Comment, PullRequest, PullRequestRef, Repo, Row, Thread, Verdict } from '../core/model.ts'
+import { countChecks, ownWords, refusedByHost, type HostAdapter, type MakeAdapter, type OpenPull } from './adapter.ts'
 import { HostError, type Request, type Response, type Transport } from './transport.ts'
 
 const API = 'https://api.github.com'
@@ -81,9 +81,10 @@ function waitFor({ status, headers, body }: Response): number | undefined {
   return Number.isFinite(reset) ? Math.max(1, Math.ceil(reset - now)) : 60
 }
 
-// GitHub's own words for a 422 (such as "Can not approve your own pull request"), so the person sees the
+// GitHub's own words for a 403, 405, 409 or 422 (such as "Can not approve your own pull request", "Pull Request is not
+// mergeable"), so the person sees the
 // host's refusal as it is: its `errors`, else its `message`, on one line, at most 300 characters.
-function refusal(body: string): string {
+function refusal(body: string, status: number): string {
   let json: any
   try {
     json = JSON.parse(body)
@@ -92,15 +93,39 @@ function refusal(body: string): string {
   }
   const errors = Array.isArray(json?.errors) ? json.errors.map((e: any) => (typeof e === 'string' ? e : str(e?.message))).filter(Boolean) : []
   const words = (errors.length > 0 ? errors.join('; ') : str(json?.message)).replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 300)
-  return words ? `: ${words}` : ''
+  return ownWords(status, words) ? `: ${words}` : ''
 }
 
+const WAYS = [
+  { id: 'merge', allowed: 'mergeCommitAllowed', words: 'a merge commit' },
+  { id: 'squash', allowed: 'squashMergeAllowed', words: 'one squashed commit' },
+  { id: 'rebase', allowed: 'rebaseMergeAllowed', words: 'a rebase' }
+] as const
+const MERGING_QUERY = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){
+  mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed viewerDefaultMergeMethod pullRequest(number:$number){isMergeQueueEnabled}}}`
+const CHECKS_QUERY = `query($owner:String!,$name:String!,$head:GitObjectID!){repository(owner:$owner,name:$name){object(oid:$head){...on Commit{
+  statusCheckRollup{contexts(first:1){checkRunCountsByState{state count} statusContextCountsByState{state count}}}}}}}`
+
 export const github: MakeAdapter = (transport: Transport): HostAdapter => {
+  // Check runs and statuses of the head, counted by state; no rollup = no checks ran on it.
+  async function githubChecks(ref: PullRequestRef, head: string): Promise<Checks> {
+    const [owner, name] = ref.path.split('/')
+    try {
+      const commit = (await graphql(CHECKS_QUERY, { owner: owner!, name: name!, head })).repository?.object
+      if (!commit) return { problem: 'GitHub does not know this commit.' }
+      const contexts = commit.statusCheckRollup?.contexts
+      const list = (x: unknown) => (Array.isArray(x) ? x : [])
+      return countChecks([...list(contexts?.checkRunCountsByState), ...list(contexts?.statusContextCountsByState)])
+    } catch (error) {
+      return { problem: error instanceof HostError ? error.message : 'GitHub gave no reason.' }
+    }
+  }
+
   async function send(request: Request): Promise<{ json: any; link?: string }> {
     const response = await transport(request)
     if (response.status < 200 || response.status > 299) {
       const retryAfter = waitFor(response)
-      const words = response.status === 422 ? refusal(response.body) : ''
+      const words = response.status >= 400 && response.status < 500 ? refusal(response.body, response.status) : ''
       throw new HostError(`GitHub ${request.method} ${request.path.split('?')[0]} answered ${response.status}${words}`, response.status, retryAfter)
     }
     let json: any
@@ -359,6 +384,47 @@ export const github: MakeAdapter = (transport: Transport): HostAdapter => {
       if (!SHA.test(headSha)) throw new HostError('refused: not a commit SHA')
       if (typeof body !== 'string' || body.trim() === '') throw new HostError('refused: asking for changes needs text') // GitHub requires a body
       await send({ method: 'POST', path: `${prPath(ref)}/reviews`, body: { commit_id: headSha, event: 'REQUEST_CHANGES', body } })
+    },
+
+    // The ways the repository allows, less those the target branch's rules rule out; the checks of the head; a merge queue.
+    async merging(ref, pr) {
+      const [owner, name] = ref.path.split('/')
+      const branch = pr.base.branch
+      const [repo, rules, checks] = await Promise.all([
+        graphql(MERGING_QUERY, { owner: owner!, name: name!, number: ref.number }).then((d) => d.repository),
+        // A ruleset GitHub will not show (a private repository on GitHub Free answers 403, "Upgrade to GitHub Pro") or a
+        // classic branch protection (needs admin rights to read) is not read: a way it rules out is GitHub's refusal, in its words.
+        get(`${repoPath(ref)}/rules/branches/${branch.split('/').map(encodeURIComponent).join('/')}?per_page=100`).catch(() => []),
+        githubChecks(ref, pr.head.sha)
+      ])
+      if (!repo?.pullRequest) throw new HostError('GitHub GraphQL: no such pull request', 404)
+      let ids = WAYS.filter((w) => repo[w.allowed] === true).map((w) => w.id)
+      for (const rule of Array.isArray(rules) ? rules : []) {
+        if (rule?.type === 'required_linear_history') ids = ids.filter((id) => id !== 'merge')
+        const only = rule?.type === 'pull_request' ? rule.parameters?.allowed_merge_methods : undefined
+        if (Array.isArray(only)) ids = ids.filter((id) => only.includes(id))
+      }
+      const ways = WAYS.filter((w) => ids.includes(w.id)).map(({ id, words }) => ({ id, words }))
+      const suggested = str(repo.viewerDefaultMergeMethod).toLowerCase()
+      const off = repo.pullRequest.isMergeQueueEnabled === true
+        ? `${branch} merges through GitHub's merge queue. Tandem does not add to a queue: merge on GitHub.`
+        : ways.length === 0 ? `The settings and rules of this repository allow no way to merge into ${branch} that Tandem can read. Merge on GitHub.` : undefined
+      return { ways, ...(ways.some((w) => w.id === suggested) ? { suggested } : {}), checks, ...(off ? { off } : {}) }
+    },
+
+    // The head goes with the merge: GitHub refuses a moved one itself (409). Nothing about the branch, checks or an override.
+    async merge(ref, headSha, way) {
+      if (!SHA.test(headSha)) throw new HostError('refused: not a commit SHA')
+      if (!WAYS.some((w) => w.id === way)) throw new HostError('refused: not a way to merge on GitHub')
+      const answer = await send({ method: 'PUT', path: `${prPath(ref)}/merge`, body: { sha: headSha, merge_method: way } }).then(
+        (r) => r.json,
+        (error) => {
+          // A refusal in GitHub's words, without the request path: the person reads it.
+          if (refusedByHost(error)) throw new HostError((error as HostError).message.replace(/^GitHub .*? answered/, 'GitHub answered'), (error as HostError).status)
+          return null // sent, and no clear answer: GitHub has not said
+        }
+      )
+      return answer?.merged === true ? { outcome: 'merged', head: headSha } : { outcome: 'pending' }
     },
 
     // A comment on the whole pull request (Tandem's summary), by the id comment() gave.

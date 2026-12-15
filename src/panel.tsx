@@ -26,7 +26,7 @@ const token = atom({ value: '', for: '' })
 
 // `needs`: what a token must allow, per host (docs/domain.md, "Auth"). A token that can only read signs in but cannot post.
 const KIND: Record<HostKind, { label: string; host: string; cli?: string; needs: string }> = {
-  github: { label: 'GitHub', host: 'github.com', cli: 'gh', needs: 'A fine-grained token needs Pull requests read and write, Contents read and Issues read; a classic token needs repo.' },
+  github: { label: 'GitHub', host: 'github.com', cli: 'gh', needs: 'A fine-grained token needs Pull requests read and write, Contents read and write (to merge), Commit statuses read (to show checks) and Issues read; a classic token needs repo.' },
   gitlab: { label: 'GitLab', host: 'gitlab.com', cli: 'glab', needs: 'The token needs the api scope; read_api cannot post.' },
   bitbucket: { label: 'Bitbucket Cloud', host: 'bitbucket.org', needs: 'The API token needs read:pullrequest, write:pullrequest, read:repository and read:user (all :bitbucket).' },
 }
