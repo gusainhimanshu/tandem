@@ -711,14 +711,18 @@ test("a person's bubble shows their body as written, a marker-shaped last line i
   assert.ok(texts(byClass(t.root, 'bubble')[0]!).includes(body))
 })
 
-test("the tab's content security policy allows nothing by default and only its own files", () => {
+test("the tab's content security policy: scripts only its own file, Trusted Types, nothing by default; inline styles only for Orca's theme", () => {
   const html = readFileSync(new URL('./review.html', import.meta.url), 'utf8')
   const csp = /http-equiv="Content-Security-Policy" content="([^"]+)"/.exec(html)![1]!
   const rules = Object.fromEntries(csp.split(';').map((r) => r.trim().split(/\s+/)).map(([k, ...v]) => [k, v.join(' ')]))
   assert.equal(rules['default-src'], "'none'")
-  assert.equal(rules['script-src'], "'self'")
+  assert.equal(rules['script-src'], "'self'", 'no inline or eval script, ever')
   assert.equal(rules['require-trusted-types-for'], "'script'")
-  assert.ok(!/unsafe|\*|https?:/.test(csp), csp)
+  // Orca's frame shell rewrites an inline <style> with the theme's colours on every theme change (docs/platform.md).
+  assert.equal(rules['style-src'], "'self' 'unsafe-inline'")
+  assert.equal(rules['script-src-elem'] ?? rules['script-src-attr'] ?? rules['worker-src'], undefined, 'no other script rule')
+  assert.ok(!/\*|https?:|unsafe-eval|wasm-unsafe-eval/.test(csp), csp)
+  assert.equal(csp.match(/unsafe-inline/g)!.length, 1, 'unsafe-inline only in style-src')
 })
 
 // ---- Task 8: the summary, the risk block and the decision bar. ----
