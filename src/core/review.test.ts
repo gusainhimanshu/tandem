@@ -1608,8 +1608,14 @@ test('only this user can write where the script is', async () => {
     rmSync(dirname(folder), { force: true, recursive: true })
     return
   }
-  // The real local app data folder: what a folder made there lets others do is what counts.
-  const real = join(homedir(), 'AppData', 'Local')
+  // What a folder made under the person's local app data folder lets others do is what counts. The test writes nothing
+  // there: its own folder is given exactly AppData\Local's access rules (read, not changed), with nothing inherited from
+  // the temporary folder, which grants more.
+  const real = join(TEMP, 'local-app-data')
+  mkdirSync(real, { recursive: true })
+  const local = join(homedir(), 'AppData', 'Local')
+  const copy = `$a = [IO.Directory]::GetAccessControl('${local.replaceAll("'", "''")}'); $a.SetAccessRuleProtection($true, $true); [IO.Directory]::SetAccessControl('${real.replaceAll("'", "''")}', $a)`
+  execFileSync('powershell.exe', ['-NoProfile', '-Command', copy])
   process.env.LOCALAPPDATA = real
   try {
     const s = await worker(w)

@@ -1,6 +1,7 @@
 // Verdicts and the approval rule (docs/architecture.md, "The approval rule"; task 7). Agent calls go
 // through the endpoint (a hook's ticket, then tools/call); a person's through the verdicts handlers. The
 // host is the real GitHub adapter over a fake transport, so fromFork and GitHub's 422 are GitHub's own.
+import './temp.fixture.ts' // first: review-run folders and temp files go to a folder of the test's own, never this computer's
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
 import { test } from 'node:test'

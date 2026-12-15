@@ -79,7 +79,14 @@ const clearToken = () => set(token, { value: '', for: '' })
 export function setup(ctx: PanelContext) {
   clearToken()
   ctx.subscriptions.push(plugin.on('prs.changed', () => void loadPrs()))
-  void reload(false) // opening the panel is a load, not a person asking again
+  // Opening the panel is a load, not a person asking again. A first list with workspaces not checked in time (a cold
+  // start with many workspaces) is asked for once more by itself; the first answer stays on screen meanwhile.
+  void reload(false).then(() => {
+    const p = read(prs)
+    const a = read(auth)
+    // Signed in nowhere, every workspace is "not checked": asking again would change nothing.
+    if (p.state === 'ok' && p.value.unchecked && a.state === 'ok' && a.value.some(signedIn)) return loadPrs()
+  })
   return clearToken
 }
 
@@ -330,10 +337,12 @@ function Pulls({ anySignedIn }: { anySignedIn: boolean }) {
   if (p.state === 'error') return <Failed what="Could not load pull requests" why={p.message} />
   const { mine, waiting, nextCheckAt, unchecked, waitingIncomplete, repos } = p.value
   const sorted = [...waiting].sort((a, b) => rank(b) - rank(a))
+  // Signed in nowhere, every workspace counts as not checked: then the sign-in text is what is true, not "not checked".
+  const partial = !!unchecked && anySignedIn
   return (
     <Stack gap="md">
       {mine.length + waiting.length === 0 ? (
-        waitingIncomplete ? null : anySignedIn ? (
+        waitingIncomplete || partial ? null : anySignedIn ? ( // "none" is not known while some were not checked
           <EmptyState icon="branch" title="No pull requests" description="None of your open workspaces has a pull request, and none is waiting for your review. Tandem looks only in the repository your origin remote points at, so a pull request from your fork to another project is not found." />
         ) : (
           <EmptyState icon="branch" title="Sign in to see pull requests" description="Connect a git host above, or sign in to gh or glab." />
@@ -346,7 +355,7 @@ function Pulls({ anySignedIn }: { anySignedIn: boolean }) {
         </Stack>
       )}
       {waitingIncomplete ? <Text size="xs">Could not read all the pull requests waiting for your review. Check now tries again.</Text> : null}
-      {unchecked ? (
+      {partial ? (
         <Text size="xs">{`${unchecked} ${unchecked === 1 ? 'workspace was' : 'workspaces were'} not checked in time, so the list may be incomplete. Check now tries again.`}</Text>
       ) : null}
       <Row justify="between" align="center">

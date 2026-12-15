@@ -1,5 +1,6 @@
 // The agent endpoint (docs/architecture.md, "The agent endpoint", Threats T1 to T3): the listener's four
 // checks, tickets bound to Orca's hook by callId, the tripwire, and the three tools. Time is injected.
+import '../core/temp.fixture.ts' // first: review-run folders and temp files go to a folder of the test's own, never this computer's
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { request } from 'node:http'

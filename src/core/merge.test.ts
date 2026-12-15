@@ -1,6 +1,7 @@
 // Merge and send back on your own pull request, in the worker (task 15; docs/architecture.md, "Your own pull request").
 // The host is a fake HostAdapter that records each call; the person's doors are the handlers, the agent's is runTool.
 // Each test uses its own pull request number: `shown` and the queue are the worker's, shared within one process.
+import './temp.fixture.ts' // first: review-run folders and temp files go to a folder of the test's own, never this computer's
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
 import { test } from 'node:test'

@@ -2870,3 +2870,41 @@ test('after "Decide on", choosing a way redraws the note: it no longer says Merg
   assert.ok(note.includes(`Merge and Ask the agent for changes are on for ${short(NEW)}.`), note)
   assert.equal(mergeBtn(t).disabled, false)
 })
+
+test('the focus that moves to the result line after a merge does not scroll the diff', async () => {
+  const seen: unknown[] = []
+  const focus = FEl.prototype.focus
+  FEl.prototype.focus = function (this: FEl, options?: { preventScroll?: boolean }) {
+    if ((this.getAttribute('class') ?? '').split(' ').includes('result')) seen.push(options)
+    return focus.call(this, options)
+  }
+  try {
+    const t = await open({ 'pr.get': mine(), 'merge.post': { outcome: 'merged', head: H } })
+    await settle()
+    mergeBtn(t).focus()
+    await mergeBtn(t).fire('click')
+    await settle()
+    assert.deepEqual(seen, [{ preventScroll: true }])
+  } finally {
+    FEl.prototype.focus = focus
+  }
+})
+
+test('the host said merged, a Refresh still reads it open at a newer commit: "Decide on" says both stay off', async () => {
+  let headNow = H
+  const t = await open({
+    'pr.get': () => mine(ONE, { pr: pr({ author: 'sample-reviewer', head: { sha: headNow, branch: 'share-rate-limit' } }) }),
+    'merge.post': { outcome: 'merged', head: H },
+  })
+  await settle()
+  await mergeBtn(t).fire('click')
+  await settle()
+  headNow = NEW
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  await button(noteOf(t), `Decide on ${short(NEW)}`).fire('click')
+  const note = texts(noteOf(t)).join('')
+  assert.ok(note.includes(`Merge and Ask the agent for changes stay off: GitHub said it merged ${short(H)}. Refresh again.`), note)
+  assert.ok(!note.includes('are on for'))
+  assert.equal(mergeBtn(t).disabled, true)
+})

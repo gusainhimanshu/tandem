@@ -1,5 +1,6 @@
 // The worker's read and comment requests (src/handlers/pulls.ts, comments.ts) with a fake host.
 // The review.open tests use a real git repository in a temporary folder.
+import './temp.fixture.ts' // first: review-run folders and temp files go to a folder of the test's own, never this computer's
 import assert from 'node:assert/strict'
 import { execFileSync, execFile } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
