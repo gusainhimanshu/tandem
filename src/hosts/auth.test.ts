@@ -101,9 +101,17 @@ test('GitLab: a signed-in glab first, then a stored token, then none', async () 
 
 test('Bitbucket: no CLI step; a stored token, else none', async () => {
   const f = fakeDeps({ gh: 'in', glab: 'in', secrets: { [tokenKey('https://bitbucket.org')]: JSON.stringify({ token: TOKEN, email: 'a@fixture.test' }) } })
+  // Bitbucket takes email and token as Basic, and only its API host is ever asked.
+  const asked: string[] = []
+  f.deps.fetch = (async (input: URL, init: RequestInit) => {
+    asked.push(String(input))
+    const ok = (init.headers as Record<string, string>).Authorization === `Basic ${Buffer.from(`a@fixture.test:${TOKEN}`).toString('base64')}`
+    return ok ? new Response('{"account_id":"token-fixture"}') : new Response('{}', { status: 401 })
+  }) as typeof fetch
   const auth = createAuth(f.deps)
   const before = f.runs.length
-  assert.equal((await auth.status()).find((r) => r.host === 'bitbucket.org')!.source, 'token')
+  const { source, login } = (await auth.status()).find((r) => r.host === 'bitbucket.org')!
+  assert.deepEqual([source, login, asked], ['token', 'token-fixture', ['https://api.bitbucket.org/2.0/user']])
   assert.ok(f.runs.slice(before).every((x) => !x.args.includes('bitbucket.org')))
   assert.equal((await row(fakeDeps().deps, 'bitbucket.org')).source, 'none')
 })

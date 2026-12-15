@@ -1,0 +1,34 @@
+{
+  "pagelen": 100,
+  "next": "https://api.bitbucket.org/2.0/repositories/fixture-owner/fixture-repo/diffstat/fixture-owner/fixture-repo:111111111111..222222222222?page=2",
+  "values": [
+    {
+      "type": "diffstat",
+      "status": "modified",
+      "lines_added": 10,
+      "lines_removed": 2,
+      "old": {
+        "type": "commit_file",
+        "path": "src/sort.ts",
+        "escaped_path": "src/sort.ts"
+      },
+      "new": {
+        "type": "commit_file",
+        "path": "src/sort.ts",
+        "escaped_path": "src/sort.ts"
+      }
+    },
+    {
+      "type": "diffstat",
+      "status": "added",
+      "lines_added": 0,
+      "lines_removed": 0,
+      "old": null,
+      "new": {
+        "type": "commit_file",
+        "path": "assets/logo.png",
+        "escaped_path": "assets/logo.png"
+      }
+    }
+  ]
+}

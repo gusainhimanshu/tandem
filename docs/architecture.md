@@ -426,6 +426,7 @@ Settled by the re-probe and no longer here: Codex fires the tool hooks; a stdio 
 | No keychain on some Linux: `secrets.set` fails | docs | task 2, with a fake `secrets` | The token is kept in memory until Orca restarts (Differs 5). |
 | `gh` / `glab` on `PATH` when Orca starts from a launcher (macOS, Linux) | unchecked | task 2 | Token path. |
 | `glab` transport | untested (not installed here) | task 11 | Token path, which domain.md says needs nothing from the CLI. |
+| Bitbucket tells who edited a comment | **settled, no** (task 12, Bitbucket's API description: a comment has `created_on` and `updated_on` and no editor). `editedByOther` is therefore `false` only on a summary never edited at all, and unset once it was, by anyone, Tandem included | task 12 | In force: on another computer a Bitbucket summary is adopted only while it is in its first version. After a second review has edited it, that computer posts one of its own. The computer that posted it is not affected: it knows the comment by its id and hash. |
 | Items marked **[?]** in domain.md | unconfirmed | tasks 11, 12 | Fix the adapter from what the live host answers; task 13 writes the answers into domain.md. |
 | Publish by tag and topic from the repository root | docs | task 13 | None needed before release. |
 

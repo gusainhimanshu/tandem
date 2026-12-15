@@ -1,0 +1,21 @@
+{
+  "pagelen": 100,
+  "values": [
+    {
+      "type": "diffstat",
+      "status": "renamed",
+      "lines_added": 2,
+      "lines_removed": 2,
+      "old": {
+        "type": "commit_file",
+        "path": "docs/old.md",
+        "escaped_path": "docs/old.md"
+      },
+      "new": {
+        "type": "commit_file",
+        "path": "docs/new.md",
+        "escaped_path": "docs/new.md"
+      }
+    }
+  ]
+}
