@@ -5,7 +5,8 @@ export type Json = null | boolean | number | string | Json[] | { [key: string]: 
 
 export type RunResult = { code: number | string | null; stdout: string; stderr: string } // code 0 = ok; 'ENOENT' = no such program
 // Started with execFile, never through a shell; `input` goes to stdin.
-export type Run = (cmd: string, args: string[], options?: { cwd?: string; input?: string; timeoutMs?: number }) => Promise<RunResult>
+// withoutEnv: variables of the worker's environment the program must not get (names compared without case, as Windows does).
+export type Run = (cmd: string, args: string[], options?: { cwd?: string; input?: string; timeoutMs?: number; withoutEnv?: string[] }) => Promise<RunResult>
 
 export type Workspace = { id: string; kind: 'worktree' | 'folder'; path: string; branch: string | null; hostId: string | null }
 
@@ -28,6 +29,8 @@ export type Deps = {
   run: Run
   fetch: typeof fetch
   workspaces(): Promise<Workspace[]>
+  // Every workspace id Orca has, or null when its answer was cut short: only a whole list says which workspaces to ask about.
+  workspaceIds?(): Promise<string[] | null>
   terminals(workspaceId: string): Promise<{ id: string; title?: string }[]>
   launchAgent(params: { workspaceId: string; agent: string; prompt?: string }): Promise<{ terminalId: string }>
   openEditor(params: { workspaceId: string; path: string }): Promise<void>

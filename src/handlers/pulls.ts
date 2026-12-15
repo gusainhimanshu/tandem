@@ -81,7 +81,11 @@ export function pointerName(ref: PullRequestRef): string {
 // The waiting list is asked for at the same time: each host has EACH_MS for its list. Then the rows' reviews, ALL_MS.
 // SOON_MS is what review.open gives a step that only makes it nicer: which workspace fits best, and showing it.
 // LISTS and LIST_BYTES bound the file lists kept for pr.file: pull requests, and the size of their patches.
-export const LIST_LIMITS = { LOOKUPS: 8, GIT_MS: 2_000, SOON_MS: 3_000, EACH_MS: 6_000, ALL_MS: 10_000, LISTS: 20, LIST_BYTES: 32 * 1024 * 1024 }
+// The longest pr.get waits for a host that limits requests before it reads once more: inside Orca's 30 s with room for the
+// two reads (which took up to 8 s live). A longer wait is not waited: the tab says when to try again.
+export const LIMITED_WAIT_MS = 10_000
+const limitedFor = (e: unknown) => (e instanceof HostError && e.retryAfter !== undefined ? e.retryAfter : undefined) // seconds
+export const LIST_LIMITS = { LIMITED_MS: LIMITED_WAIT_MS, LOOKUPS: 8, GIT_MS: 2_000, SOON_MS: 3_000, EACH_MS: 6_000, ALL_MS: 10_000, LISTS: 20, LIST_BYTES: 32 * 1024 * 1024 }
 // Orca takes a request's answer of at most 1 MiB of JSON (docs/platform.md). This leaves room for what is not counted.
 // pr.get's description and file list have their own share of it, and comments get what is left. No description GitHub
 // takes (65,536 characters) reaches BODY_BYTES. One comment has at most COMMENT_BYTES, so that a few long ones cannot push
@@ -306,7 +310,7 @@ export function createPulls(
     return found
   }
 
-  return {
+  const api = {
     awaiting,
 
     // The open pull request of each local workspace's branch, and the ones waiting for the user's review.
@@ -335,8 +339,30 @@ export function createPulls(
       return { mine, waiting: waiting.rows, nextCheckAt: await nextCheckAt(deps), ...(unchecked > 0 ? { unchecked } : {}), ...(waiting.complete ? {} : { waitingIncomplete: true as const }), repos: switches }
     },
 
+    // A host that limits requests is waited for as it says, once, then read again; still limited, the tab is told when.
     async get(input: unknown) {
       const ref = checkRef(input)
+      const said = (seconds: number) => {
+        const n = Math.max(1, Math.ceil(seconds))
+        return Object.assign(new HostError(`${ref.host} is limiting requests. Try again in ${n} ${n === 1 ? 'second' : 'seconds'}.`, 429, seconds), { code: 'rate_limited' as const })
+      }
+      try {
+        return await api.getOnce(ref)
+      } catch (e) {
+        const seconds = limitedFor(e)
+        if (seconds === undefined) throw e
+        if (seconds * 1000 > limits.LIMITED_MS) throw said(seconds)
+        await new Promise((r) => setTimeout(r, seconds * 1000))
+        try {
+          return await api.getOnce(ref)
+        } catch (again) {
+          const more = limitedFor(again)
+          throw more === undefined ? again : said(more)
+        }
+      }
+    },
+
+    async getOnce(ref: PullRequestRef) {
       const adapter = await adapterFor(ref)
       lists.delete(listKey(ref))
       const [pr, { threads, more }, me, agentsMayApprove] = await Promise.all([adapter.pullRequest(ref), adapter.threads(ref), adapter.me(), switchOn(deps, ref)])
@@ -345,7 +371,10 @@ export function createPulls(
       const unreadable = (problem: string) => ({ files: [] as ChangedFile[], complete: false, problem })
       let { files, complete, problem }: { files: ChangedFile[]; complete: boolean; problem?: string } = await adapter.files(ref).then(
         (l) => l,
-        (e) => unreadable(e instanceof HostError ? e.message : 'The host gave no reason.')
+        (e) => {
+          if (limitedFor(e) !== undefined) throw e // limited is not "cannot be listed": the whole read waits and tries again
+          return unreadable(e instanceof HostError ? e.message : 'The host gave no reason.')
+        }
       )
       if (problem === undefined) {
         const now = await adapter.pullRequest(ref).then((p) => p.head.sha, () => null)
@@ -363,7 +392,7 @@ export function createPulls(
           const marker = readMarker(c.body) // only Tandem's exact last-line marker; no marker = not known to be an agent
           const agent = marker.agent ?? marker.summary?.agent
           const body = start(c.body, COMMENT_BYTES, 'comment')
-          return { ...c, ...(agent ? { agent } : {}), ...(body === c.body ? {} : { body, cut: true as const }) }
+          return { ...c, login: clip(c.login), ...(agent ? { agent } : {}), ...(body === c.body ? {} : { body, cut: true as const }) }
         })
       }
       let room = FILES_BYTES
@@ -473,6 +502,7 @@ export function createPulls(
       return { opened: true }
     }
   }
+  return api
 }
 
 // /.tandem/ once in info/exclude of the repository's common git folder, so it never shows in git status

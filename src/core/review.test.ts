@@ -10,7 +10,8 @@ import { test } from 'node:test'
 import { createPulls } from '../handlers/pulls.ts'
 import { createTools } from '../handlers/tools.ts'
 import type { HostAdapter } from '../hosts/adapter.ts'
-import { HostError } from '../hosts/transport.ts'
+import { gitlab } from '../hosts/gitlab.ts'
+import { HostError, type Transport } from '../hosts/transport.ts'
 import { register } from '../hooks.ts'
 import { clearTickets, createServer, take, type Ticket } from '../mcp/server.ts'
 import { MAX_COMMENTS, TOOL_LIST, TOOL_NAMES } from '../mcp/tools.ts'
@@ -74,6 +75,8 @@ function world() {
     auto: undefined as undefined | typeof guard.autoAllowed,
     duringLaunch: undefined as undefined | ((terminalId: string) => void),
     failListing: false,
+    asked: [] as string[], // the workspaces whose terminals Orca was asked for
+    ids: 'whole' as 'whole' | 'truncated' | 'empty' | 'failed', // what Orca's workspace list answers
     cannotWrite: undefined as undefined | HostError, // the host refuses every write, as a GitLab below Tandem's oldest does
     who: { loggedIn: true, email: 'pelican.person@example.invalid' } as unknown // what the launch script stores
   }
@@ -138,11 +141,16 @@ async function worker(w: World, opts: { noDeny?: boolean; load?: boolean; notRea
     },
     settings: { get: async (k: string) => w.settings[k] },
     workspaces: async () => w.workspaces,
+    workspaceIds: async () => {
+      if (w.ids === 'failed') throw new Error('not now')
+      return w.ids === 'truncated' ? null : w.ids === 'empty' ? [] : w.workspaces.map((x) => x.id)
+    },
     run: async (_cmd: string, args: string[], o: { cwd: string }) => {
       const ws = w.workspaces.find((x) => x.path === o.cwd)!
       return { code: 0, stdout: args[0] === 'rev-parse' ? ws.head : (ws.remote ?? 'git@github.com:O/R.git'), stderr: '' }
     },
-    terminals: async () => {
+    terminals: async (workspaceId: string) => {
+      w.asked.push(workspaceId)
       if (w.failListing) throw new Error('not now')
       return w.open.map((id) => ({ id }))
     },
@@ -399,6 +407,50 @@ test("a result that holds the person's email, user name or folders ends the run,
 
 const nothing = { names: [], texts: [] }
 
+test('the email rule holds no honest review: a mark in front, a decorator after a path or another field, and the exact public addresses', () => {
+  const me = { user: 'zzzz', paths: [] }
+  const other = 'an email address that the pull request does not show'
+  // The address is shown, with a quote, plus or minus in front of it, on either side.
+  const marked = { names: [], texts: ["const to = 'ops@corp.invalid'", '+ops@corp.invalid is the new list', '-old@corp.invalid'] }
+  for (const text of ['Mail goes to ops@corp.invalid now', "'ops@corp.invalid'", '+ops@corp.invalid', 'old@corp.invalid was removed']) assert.equal(privateIn({ text }, me, marked), null, text)
+  // Whole, valid submissions: a risk bullet with its file and line, then a line comment that starts with a decorator.
+  const pr = { names: ['acme-kitchen/kettle', 'sample-author', 'sample-reviewer'], texts: [], hosts: ['github.com', 'gitlab.com', 'bitbucket.org'] }
+  for (const deco of ['@app.route has no auth check.', '@media (max-width: 400px) hides the button.', '@Override is missing here.', '@pytest.fixture is shared between tests.']) {
+    const submission = {
+      run: 'run-1',
+      summary: { headSha: 'a'.repeat(40), agent: 'Claude Code', recommendation: 'comment', notRead: [], moreRisks: 0, bullets: [{ topic: 'change', text: 'Adds a route.' }, { topic: 'size', text: '1 file.' }, { topic: 'risk', text: deco, where: { path: 'app.py', line: 12 } }] },
+      comments: [{ path: 'app.py', side: 'new', line: 12, text: deco }, { path: 'web/style.css', side: 'new', line: 3, text: deco, code: '@media print { a { color: black } }' }],
+    }
+    assert.equal(privateIn(submission, me, pr), null, deco)
+  }
+  // Exactly public: git@ one of Tandem's hosts, the documentation domains themselves, a no-reply address of a login shown.
+  const honest = ['clone git@github.com:acme-kitchen/kettle.git', 'or git@gitlab.com:g/p.', 'git@bitbucket.org/ws/repo', 'use foo@example.com in tests', 'b@example.net and c@example.org',
+    '12345+sample-author@users.noreply.github.com', 'sample-reviewer@users.noreply.github.com', '4242-sample-author@users.noreply.gitlab.com']
+  for (const text of honest) assert.equal(privateIn({ text }, me, pr), null, text)
+  assert.equal(privateIn({ text: 'git@gitlab.example.invalid:g/p' }, me, { ...pr, hosts: [...pr.hosts, 'gitlab.example.invalid'] }), null, 'the pull request\'s own added host')
+  // Everything else in the rule stays.
+  for (const text of ['write to ops@corp.invalid', "'ops@corp.invalid'", 'someone@github.com', 'reply@notexample.com', 'x@example.com.evil.invalid', 'a@sub.example.org', 'git@gitlab.example.invalid:g/p',
+    'git@github.com.evil.invalid:x', 'noreply@github.com', '12345+stranger@users.noreply.github.com', 'x@sub.users.noreply.github.com', 'x@noreply.gitlab.com', '1-stranger@users.noreply.gitlab.com', 'xgit@github.com', 'my.git@github.com'])
+    assert.equal(privateIn({ text }, me, pr), other, text)
+})
+
+test('the person\'s own values are found inside any address, public-looking or not: nothing is exempted before them', () => {
+  // Made-up: sign-in pelican.person@corp.invalid, user pelicanos, home C:/Users/pelicanos.
+  const me = { email: 'pelican.person@corp.invalid', user: 'pelicanos', paths: [['your home folder', 'C:\\Users\\pelicanos']] as [string, string][] }
+  const pr = { names: ['acme-kitchen/kettle', 'pelicanos-gh', 'sample-author'], texts: [], hosts: ['github.com', 'gitlab.com', 'bitbucket.org'] }
+  const held = [
+    'pelican.person@corp.invalid.example.com', 'pelican.person@corp.invalid.users.noreply.github.com', 'pelican.person+corp.invalid@example.com', 'pelican.person@example.com',
+    'pelicanos@example.com', 'x@pelicanos.example.com', 'git@pelicanos.corp.invalid', 'git@pelicanos.dev', 'git@pelican.person.corp.invalid:x', 'git@github.com:pelicanos/x',
+    '1234567+pelicanos@users.noreply.github.com', '1234567-pelicanos@users.noreply.gitlab.com', 'C:/Users/pelicanos@example.com', 'jane.doe@mail.example.com', 'ops@corp.example.org',
+    'x@sub.users.noreply.github.com', 'x@x.noreply.gitlab.com', 'git@jane-home.org',
+  ]
+  for (const text of held) assert.notEqual(privateIn({ text }, me, pr), null, text)
+  for (const text of ['pelican.person@corp.invalid.example.com', 'pelican.person@example.com', 'pelicanos@example.com', 'git@pelicanos.dev', 'C:/Users/pelicanos@example.com'])
+    assert.notEqual(privateIn({ text }, me, pr), 'an email address that the pull request does not show', `${text}: found as the person's own value`)
+  // The honest ones still pass for this person.
+  for (const text of ['clone git@github.com:acme-kitchen/kettle.git', 'use foo@example.com in tests', '99+pelicanos-gh@users.noreply.github.com']) assert.equal(privateIn({ text }, me, pr), null, text)
+})
+
 test('an email address the pull request shows holds no review; any other does, with or without knowing the person\'s', () => {
   const known = { email: 'pelican.person@example.invalid', user: 'zzzz', paths: [] }
   const unknown = { user: 'zzzz', paths: [] } // signed in with a token: Claude Code names no address
@@ -407,12 +459,14 @@ test('an email address the pull request shows holds no review; any other does, w
   for (const me of [known, unknown]) {
     for (const text of ['Thanks reporter@example.invalid.', 'It mails OPS@example.invalid', 'mailto:ops@example.invalid', 'icon@2x.png is new']) assert.equal(privateIn({ text }, me, shown), null, text)
     for (const text of ['ask x@example.invalid', 'x%40example.invalid', 'x\u200b@exam\u00adple.invalid', 'x\uff20example.invalid', 'ops@example.invalid and x@example.invalid']) assert.equal(privateIn({ text }, me, shown), other, text)
-    assert.equal(privateIn({ bullets: [{ topic: 'risk', text: 'pel@exam' }, { topic: 'risk', text: 'ple.invalid' }] }, me, shown), other, 'split over two bullets')
+    // Fields stand apart, so that "@app.route" after a path is no address: an unknown address split over two is not found.
+    assert.equal(privateIn({ bullets: [{ topic: 'risk', text: 'pel@exam' }, { topic: 'risk', text: 'ple.invalid' }] }, me, shown), null, 'split over two bullets')
     assert.equal(privateIn({ bullets: [{ text: 'ops@example.invalid' }, { text: 'next' }] }, me, shown), null, 'an address at the end of a field is not read into the next one')
     // Code is full of @: decorators, package versions, a line that starts with one.
     for (const c of [{ text: 'limit', suggestion: '@app.route("/x")' }, { text: 'x', code: 'import app\n@pytest.fixture\ndef f(): ...' }, { text: 'react@18.2.0 and @types/node' }]) assert.equal(privateIn({ comments: [c] }, me, shown), null, JSON.stringify(c))
   }
   assert.equal(privateIn({ text: 'pelican.person@example.invalid' }, known, nothing), 'your sign-in email address')
+  assert.equal(privateIn({ bullets: [{ topic: 'risk', text: 'pelican.person@exam' }, { topic: 'risk', text: 'ple.invalid' }] }, known, nothing), 'your sign-in email address', 'the own address split over two bullets is still found')
   assert.equal(privateIn({ text: 'pelican.person@example.invalid' }, known, { names: [], texts: ['By Pelican.Person@example.invalid'] }), null, "the person's own, when the pull request shows it")
 })
 
@@ -712,6 +766,88 @@ test("an agent's markers, pings, images, links and math are inert in the summary
     assert.doesNotMatch(text, /@all|(?<!\\)\[|https:\/\/|\$|tandem:v1/)
   }
   assert.equal((await s.pulls.get({ ref })).threads.length, 1, 'the line comment; the summary is given apart')
+})
+
+test('a review agent reading 30 files on GitLab costs one list and the head before and after it: 5 host calls, not 90', async () => {
+  const w = world()
+  const s = await worker(w)
+  await s.run()
+  const term = w.launches.at(-1)!.terminalId
+  const paths = Array.from({ length: 30 }, (_, i) => `src/f${i}.ts`)
+  // GitLab's own files() over a fake GitLab: the diffs, the merge request, and GraphQL's line counts (not there: 404).
+  let requests = 0
+  let failOnce = true
+  const transport: Transport = async (r) => {
+    requests++
+    const path = r.path.split('?')[0]!
+    const json = (v: unknown) => ({ status: 200, headers: {}, body: JSON.stringify(v) })
+    if (path.endsWith('/diffs')) {
+      if (failOnce) return ((failOnce = false), { status: 500, headers: {}, body: '' })
+      return json(paths.map((p) => ({ old_path: p, new_path: p, diff: '@@ -1 +1,2 @@\n-a\n+b\n+c\n' })))
+    }
+    if (path.endsWith('/merge_requests/7')) return json({ diff_refs: { head_sha: H1 }, changes_count: '30' })
+    return { status: 404, headers: {}, body: '' }
+  }
+  const lab = gitlab(transport)
+  const adapter = s.adapter as unknown as Record<string, unknown>
+  const own = adapter.pullRequest as (r: PullRequestRef) => Promise<unknown>
+  let heads = 0
+  adapter.files = (r: PullRequestRef) => lab.files({ ...r, kind: 'gitlab', host: 'gitlab.com' })
+  adapter.pullRequest = (r: PullRequestRef) => ((heads++), own(r))
+  const read = (path: string) => s.call(term, tandem('get_diff'), { url: url(), path })
+  const failed = await read(paths[0]!)
+  assert.ok(failed.isError, 'the first list read fails')
+  requests = heads = 0
+  for (const path of paths) {
+    const got = await read(path)
+    assert.ok(!got.isError && got.text.includes('"rows"'), `${path}: ${got.text.slice(0, 200)}`)
+  }
+  assert.ok(requests + heads <= 5, `${requests} GitLab requests and ${heads} head reads for 30 files`)
+  assert.equal(heads, 2, 'the head before and after the one list: a failed read was not kept')
+  // Another run, even of the same pull request and head, reads its own list.
+  w.prs[7]!.head = H2
+  await s.submit()
+  const again = w.launches.at(-1)!.terminalId
+  assert.notEqual(again, term)
+  requests = heads = 0
+  await s.call(again, tandem('get_diff'), { url: url(), path: paths[0]! })
+  assert.ok(heads >= 2 && requests >= 1, 'the new run read the list again')
+})
+
+test("the run's file list: the head is checked before and after the list, and a list is one run's, not one head's", async () => {
+  const w = world()
+  const s = await worker(w)
+  await s.run()
+  const term = w.launches.at(-1)!.terminalId
+  const adapter = s.adapter as unknown as Record<string, any>
+  const own = { pullRequest: adapter.pullRequest, files: adapter.files }
+  let lists = 0
+  let next: string[] = [] // the heads the host names in its next answers
+  adapter.files = (r: PullRequestRef) => ((lists++), own.files(r))
+  adapter.pullRequest = async (r: PullRequestRef) => ({ ...(await own.pullRequest(r)), head: { sha: next.shift() ?? w.prs[r.number]!.head, branch: 'feature' } })
+  const read = (terminalId = term) => s.call(terminalId, tandem('get_diff'), { url: url(), path: 'a.ts' })
+  // Another head before the list, the run's head after it: refused, although the last answer is right.
+  next = [H2, H1]
+  refusedWith(await read(), /the pull request changed during this review/)
+  // The run's head before the list, another after it (a push while the list was read): refused too.
+  next = [H1, H2]
+  refusedWith(await read(), /the pull request changed during this review/)
+  assert.equal(lists, 2, 'neither list was kept')
+  // Both right: served, and kept for this run.
+  assert.match((await read()).text, /"rows"/)
+  assert.match((await read()).text, /"rows"/)
+  assert.equal(lists, 3, 'one list for both reads')
+  // The run ends with no result; the person asks again at the same head: a new run, which reads its own list.
+  await s.status(term, 'blocked') // the agent asked for a permission: the run ends as failed
+  assert.equal(s.entry().state, 'failed')
+  assert.ok((await read()).isError)
+  assert.equal(lists, 3, 'the ended run is served nothing, from the host or from what was kept')
+  await s.run()
+  const again = w.launches.at(-1)!.terminalId
+  assert.notEqual(again, term)
+  assert.equal(s.entry().headSha, H1, 'the same head')
+  assert.match((await read(again)).text, /"rows"/)
+  assert.equal(lists, 4, "not the first run's list, although the head is the same")
 })
 
 test('a head that moved drops the result and asks for a new run', async () => {
@@ -1088,6 +1224,83 @@ test('a terminal is forgotten only when Orca lists others in its workspace and n
   assert.equal(await kept(), false)
 })
 
+// What Orca's list of workspaces may and may not do (docs/architecture.md, "A review terminal is a review terminal for
+// as long as it exists"): it says whom to ask, never whom to forget.
+const elsewhere = [{ id: 'other', kind: 'worktree', path: '/other', branch: 'main', hostId: 'local', head: OTHER }]
+const storedTerminals = (w: World) => Object.keys((w.store.get('reviewTerminals') as object) ?? {})
+
+test('a review terminal whose workspace Orca no longer lists is not asked about, and is never forgotten', async () => {
+  const w = world()
+  const s = await worker(w)
+  await s.run()
+  await s.submit() // term_1: its run has ended
+  w.prs[7]!.head = H2
+  await s.run() // term_2: its run is still running
+  assert.deepEqual(storedTerminals(w), ['term_1', 'term_2'])
+  w.workspaces = elsewhere as typeof w.workspaces // Orca's whole list: only 'other'
+  w.failListing = true // as Orca answers terminal.list for a workspace it does not have: an error, and a line in its log
+  for (const ids of ['whole', 'truncated', 'empty', 'failed'] as const) {
+    w.ids = ids
+    w.asked = []
+    await guard.prune(s.deps)
+    assert.deepEqual(storedTerminals(w), ['term_1', 'term_2'], `${ids}: both kept, the one that ended and the one that is running`)
+    assert.deepEqual(w.asked, ids === 'whole' ? [] : ['main'], `${ids}: asked only when the list of workspaces proves nothing`)
+  }
+  // Also when Orca would list the workspace's terminals without them: it is not asked, so nothing is taken from it.
+  w.ids = 'whole'
+  w.failListing = false
+  w.open = ['x']
+  await guard.prune(s.deps)
+  assert.deepEqual(storedTerminals(w), ['term_1', 'term_2'])
+  // The workspace is listed again (a project shown again, a list that had been wrong): the ordinary rule is back.
+  w.workspaces = [{ id: 'main', kind: 'worktree', path: '/main', branch: 'main', hostId: 'local', head: OTHER }] as typeof w.workspaces
+  await guard.prune(s.deps)
+  assert.deepEqual(storedTerminals(w), ['term_2'], 'Orca listed its workspace without term_1; the running one is kept whatever Orca lists')
+})
+
+test("the tester's case: after a prune with the workspace gone, a session from that terminal still cannot comment, ask for a review or approve", async () => {
+  for (const noDeny of [false, true]) { // with the hook's deny, and with the tools' own check alone
+    const w = world()
+    const s = await worker(w, { noDeny })
+    await s.run()
+    await s.submit()
+    const term = w.launches.at(-1)!.terminalId
+    const sentBefore = w.sent.length
+    w.workspaces = elsewhere as typeof w.workspaces
+    w.failListing = true
+    await guard.prune(s.deps)
+    assert.ok(guard.terminalOf(term), 'still a review terminal')
+    for (const [name, input] of [['approve', { url: url(), headSha: H1 }], ['comment', { url: url(), text: 'x' }], ['review', { url: url() }]] as const) {
+      const answer = await s.call(term, tandem(name), input)
+      if (noDeny) refusedWith(answer, /a review terminal never uses tandem_/)
+      else assert.match(answer.denied ?? '', /./, `${name} is denied by the hook`)
+    }
+    assert.equal(w.approvals, 0, 'the switch is on, and nothing was approved')
+    assert.equal(w.sent.length, sentBefore, 'nothing was written to the host')
+    assert.equal(w.launches.length, 1, 'no review was started')
+    // The same after a restart: the stored list still names it.
+    await guard.load(s.deps)
+    const again = await s.call(term, tandem('approve'), { url: url(), headSha: H1 })
+    assert.ok(noDeny ? /a review terminal never uses tandem_approve/.test(again.text) : again.denied)
+    assert.equal(w.approvals, 0)
+  }
+})
+
+test('a stored review terminal with no workspace id is kept and guarded: no list of workspaces can speak for it', async () => {
+  const w = world()
+  w.store.set('reviewTerminals', { term_old: { pr: runKey(ref), runId: 'run-old' } }) // as an old or damaged store holds it
+  const s = await worker(w, { noDeny: true })
+  w.open = ['x']
+  for (const ids of ['whole', 'truncated', 'empty', 'failed'] as const) {
+    w.ids = ids
+    await guard.prune(s.deps)
+    assert.deepEqual(storedTerminals(w), ['term_old'], ids)
+  }
+  assert.equal(guard.terminalOf('term_old')?.workspaceId, '')
+  refusedWith(await s.call('term_old', tandem('approve'), { url: url(), headSha: H1 }), /a review terminal never uses tandem_approve/)
+  assert.equal(w.approvals, 0)
+})
+
 test('an agent that sends a denied call all the same is refused, and does not turn the tools off', async () => {
   const w = world()
   const s = await worker(w)
@@ -1361,6 +1574,21 @@ test("a run's folder goes when the run ends, however it ends, and old ones go at
   await gone(TEMP, 2)
   assert.deepEqual(folders(TEMP).sort(), ['fresh', 'no-mark'])
   for (const path of elsewhere) assert.ok(existsSync(join(path, 'made-by-tandem')), path)
+})
+
+test("a run's folder without Tandem's mark is not removed when the run ends", async () => {
+  rmSync(parentIn(TEMP), { recursive: true, force: true })
+  const w = world()
+  const s = await worker(w)
+  await s.run()
+  const [name] = folders(TEMP)
+  const folder = join(parentIn(TEMP), name!)
+  rmSync(join(folder, 'made-by-tandem'))
+  writeFileSync(join(folder, 'keep.txt'), 'not Tandem\'s')
+  await s.submit()
+  await new Promise((r) => setTimeout(r, 300))
+  assert.ok(existsSync(join(folder, 'keep.txt')), 'a folder with no mark stays')
+  rmSync(folder, { recursive: true, force: true })
 })
 
 test('only this user can write where the script is', async () => {

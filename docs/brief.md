@@ -5,6 +5,8 @@
 
 ## First version includes
 
+On GitLab it posts only to version 19.3 or newer; an older GitLab is read-only (gitlab.com is not affected). See the decision of 15 Dec 2026 in [decisions.md](decisions.md).
+
 1. **PR summary at the top** (at most 7 bullets, easy to skim)
    - what the product is
    - what changed recently

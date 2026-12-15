@@ -1,4 +1,4 @@
-// Task 5: the review tab, built to Risk first (looks/risk-first/review.html).
+// Task 5: the review tab, built to the Risk first look (docs/looks/README.md).
 // Everything from the host (titles, bodies, logins, paths, diff lines) is untrusted text. It reaches the
 // page only as text nodes or ordinary attributes through h() below: never parsed as HTML, never an href,
 // never an event attribute (Threats, T8). Links open only https URLs on the pull request's own host.
@@ -13,7 +13,7 @@ export type Env = {
   doc: Document
   root: HTMLElement
   pointer: () => Promise<string> // the .tandem-review file's text
-  request: (name: string, input: unknown) => Promise<unknown>
+  request: (name: string, input: unknown, options?: { timeoutMs?: number }) => Promise<unknown>
   openExternal: (url: string) => Promise<unknown>
   now?: () => number
 }
@@ -300,9 +300,14 @@ let uid = 0
 const MARKER = /\n?\[\/\/\]: # \(tandem:v1 [^\n]*\)\s*$/ // Tandem's marker line: hidden on screen, it is markdown's invisible comment
 // An agent's body as Tandem wrote it (agentBody in src/core/marker.ts): escaped prose, then code and a
 // suggestion, each in a backtick fence. Split back into prose and code, shown as text; nothing becomes markup.
+export const CUT_NOTE = '[The rest of the comment is not shown. Open it on the host.]'
+// Orca's limit for comment.post: above the worker's own (COMMENT_MS in src/handlers/comments.ts), within Orca's 120 s.
+export const COMMENT_WAIT_MS = 120_000
 export function agentParts(body: string): { kind: 'text' | 'code' | 'suggestion'; text: string }[] {
   const out: { kind: 'text' | 'code' | 'suggestion'; text: string }[] = []
   const lines = body.replace(MARKER, '').split(/\r?\n/)
+  // The worker's note on a comment it cut (pulls.ts, start): taken off first and shown after, as prose.
+  const note = lines.at(-1) === CUT_NOTE ? lines.pop()! : null
   let prose: string[] = []
   const flush = () => {
     const text = prose.join('\n').trim().replace(/\\([\\`~[\]<&])/g, '$1')
@@ -311,19 +316,27 @@ export function agentParts(body: string): { kind: 'text' | 'code' | 'suggestion'
   }
   for (let i = 0; i < lines.length; i++) {
     const open = /^(`{3,})([a-z]*)$/.exec(lines[i])
-    const end = open ? lines.indexOf(open[1], i + 1) : -1
-    if (!open || end < 0) {
+    if (!open) {
       prose.push(lines[i])
       continue
     }
     flush()
-    out.push({ kind: open[2] === 'suggestion' ? 'suggestion' : 'code', text: lines.slice(i + 1, end).join('\n') })
+    const end = lines.indexOf(open[1], i + 1)
+    // A fence with no end (the comment was cut inside it) runs to the end, as in Markdown, and is code: never a
+    // suggestion, which only the agent's own complete fence is, and never prose, whose escapes it does not have.
+    const body = lines.slice(i + 1, end >= 0 ? end : lines.length)
+    if (end < 0) while (body.at(-1) === '') body.pop() // the gap before the worker's note is not code
+    out.push({ kind: end >= 0 && open[2] === 'suggestion' ? 'suggestion' : 'code', text: body.join('\n') })
+    if (end < 0) break
     i = end
   }
   flush()
+  if (note) out.push({ kind: 'text', text: note })
   return out
 }
 
+// The host is limiting requests: the worker waited once and says when to try again (Orca's code, not the words).
+const limited = (e: unknown) => (e as { code?: unknown } | null)?.code === 'rate_limited'
 const message = (e: unknown) => (e instanceof Error ? e.message : typeof e === 'object' && e && 'message' in e ? String((e as { message: unknown }).message) : String(e))
 
 function ago(iso: string, now: number) {
@@ -724,7 +737,7 @@ export async function start(env: Env): Promise<void> {
     if (runId !== run) return
     root.removeAttribute('aria-busy')
     const retry = h('button', { class: 'btn btn-secondary', type: 'button', onclick: () => void start(env) }, 'Try again')
-    show(h('div', { class: 'state', role: 'alert' }, h('h1', {}, 'Could not load the pull request'), h('p', {}, message(e)), retry), keptNow('the pull request did not load'))
+    show(h('div', { class: 'state', role: 'alert' }, h('h1', {}, limited(e) ? 'The host is limiting requests' : 'Could not load the pull request'), h('p', {}, message(e)), retry), keptNow('the pull request did not load'))
     return
   }
   if (runId !== run) return
@@ -772,7 +785,7 @@ async function refresh(env: Env, at: HTMLElement, button: HTMLButtonElement, any
     }
     tab.changed = tab.seen !== seen // still moving: the notice stays after the swap
   } catch (e) {
-    if (runId === run) tell(`Could not refresh: ${message(e)}`, true)
+    if (runId === run) tell(limited(e) ? `Not refreshed: ${message(e)} What is on screen stays.` : `Could not refresh: ${message(e)}`, true)
     done()
     return
   }
@@ -1080,14 +1093,17 @@ function render(env: Env, ref: PullRequestRef, loaded: Loaded): Node[] {
         tab.busy++
         err.replaceChildren()
         try {
-          const c = (await env.request('comment.post', { ref, anchor: anchorFor(pr, f, r), body: d.text })) as Comment
+          const c = (await env.request('comment.post', { ref, anchor: anchorFor(pr, f, r), body: d.text }, { timeoutMs: COMMENT_WAIT_MS })) as Comment
           tab.seen++ // a Refresh reading meanwhile reads again, so the comment is not lost from the screen
           drafts.delete(d)
           boxes.delete(tr)
           if (row.parentNode) body.replaceChild(h('tr', { class: 'cm' }, h('td', { colspan: 4 }, h('div', { class: 'thread' }, note({ ...c, agent: undefined, login: c.login || me })))), row)
           tr.focus()
         } catch (x) {
-          append(err, [`Not sent: ${message(x)} Your text is kept.`, ' '])
+          // A write that got no answer may have been posted: say only that, not "Not sent". Told by the code (the worker's or
+          // Orca's own timeout), never by the words, which can quote a host.
+          const maybe = (x as { code?: unknown } | null)?.code === 'timeout'
+          append(err, [maybe ? `No answer in time. It may have been posted: look on the host before you send it again. Your text is kept.` : `Not sent: ${message(x)} Your text is kept.`, ' '])
           err.appendChild(refreshButton(env, err))
           send.disabled = false
         } finally {
@@ -1131,7 +1147,7 @@ if (o?.document && typeof document !== 'undefined') {
       const d = await o.document!.get()
       return d.content.kind === 'text' ? d.content.text : ''
     },
-    request: (name, input) => o.plugin.request(name as never, input as never),
+    request: (name, input, options) => o.plugin.request(name as never, input as never, options as never),
     openExternal: (url) => o.shell?.openExternal(url) ?? Promise.resolve(),
   }
   o.plugin.on('pr.changed', (p) => changed(env, p.ref))

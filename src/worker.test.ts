@@ -9,7 +9,7 @@ import { test } from 'node:test'
 import type { Deps, ToolEvent } from './core/deps.ts'
 import { failSafe, register, type Parts } from './hooks.ts'
 import { TOOL_NAMES } from './mcp/tools.ts'
-import { fullPathsOnly, run, start } from './worker.ts'
+import { envWithout, fullPathsOnly, makeDeps, run, start } from './worker.ts'
 
 type Handler = (event: any, next: (event?: any) => unknown) => unknown
 
@@ -259,5 +259,36 @@ test('whatever PATH holds, the worker starts no program from a checkout', async 
     for (const [cmd, [, stdout]] of Object.entries(out)) assert.ok(!stdout.includes(me), `${what}: the planted ${cmd} ran`)
     if (what !== 'only that') assert.match(out.git![1], /^git version/, what)
     assert.equal(existsSync(ran), false, what)
+  }
+})
+
+test("workspaceIds: Orca's whole list of workspaces gives their ids; a list cut short gives null, which proves nothing", async () => {
+  let answer: unknown
+  const deps = makeDeps({ host: { call: async (name: string) => (assert.equal(name, 'workspace.list'), answer) } } as never)
+  answer = { workspaces: [{ id: 'a' }, { id: 'b' }], truncated: false }
+  assert.deepEqual(await deps.workspaceIds!(), ['a', 'b'])
+  answer = { workspaces: [{ id: 'a' }, { id: 'b' }], truncated: true }
+  assert.equal(await deps.workspaceIds!(), null)
+  answer = { workspaces: [], truncated: false }
+  assert.deepEqual(await deps.workspaceIds!(), [], 'an empty list is passed on as it is: guard.prune takes it as proving nothing')
+})
+
+test('envWithout drops the named variables, whatever their case, and keeps the rest', () => {
+  const env = envWithout(['GITLAB_TOKEN', 'oauth_token'], { GITLAB_TOKEN: 'x', gitlab_token: 'y', OAuth_Token: 'z', PATH: '/usr/bin', HOME: '/h' })
+  assert.deepEqual(env, { PATH: '/usr/bin', HOME: '/h' })
+})
+
+test('run() hands a child process the environment without the variables it names, and with every other', async () => {
+  process.env.TANDEM_TEST_DROP = 'made-up-value'
+  process.env.TANDEM_TEST_KEEP = 'kept'
+  try {
+    const read = `process.stdout.write(JSON.stringify([process.env.TANDEM_TEST_DROP ?? null, process.env.TANDEM_TEST_KEEP ?? null]))`
+    const without = await run(process.execPath, ['-e', read], { withoutEnv: ['tandem_test_drop'] })
+    assert.deepEqual(JSON.parse(without.stdout), [null, 'kept'])
+    const plain = await run(process.execPath, ['-e', read])
+    assert.deepEqual(JSON.parse(plain.stdout), ['made-up-value', 'kept'], 'without the option, nothing is taken out')
+  } finally {
+    delete process.env.TANDEM_TEST_DROP
+    delete process.env.TANDEM_TEST_KEEP
   }
 })

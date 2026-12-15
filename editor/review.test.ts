@@ -8,7 +8,7 @@ import { test } from 'node:test'
 import { agentBody } from '../src/core/marker.ts'
 import { renderSummary } from '../src/core/review.ts'
 import { summaryProblem } from '../src/core/summary.ts'
-import { anchorFor, changed as prChanged, parsePointer, phaseOf, placeFor, PROBE_MAX_MS, PROBE_WAIT_MS, readSummary, safeUrl, short, start, type Env } from './review.ts'
+import { agentParts, anchorFor, changed as prChanged, COMMENT_WAIT_MS, CUT_NOTE, parsePointer, phaseOf, placeFor, PROBE_MAX_MS, PROBE_WAIT_MS, readSummary, safeUrl, short, start, type Env } from './review.ts'
 
 class FNode {
   childNodes: FNode[] = []
@@ -206,7 +206,7 @@ type Answers = Record<string, unknown>
 async function open(answers: Answers = {}, opts: { pointer?: string; noWait?: boolean } = {}) {
   const doc = new FDoc()
   const root = doc.createElement('main')
-  const calls: { name: string; input: any }[] = []
+  const calls: { name: string; input: any; options?: { timeoutMs?: number } }[] = []
   const opened: string[] = []
   const all: Answers = {
     'pr.get': { pr: pr(), files: [file], complete: true, threads: [], me: 'sample-reviewer', agentsMayApprove: false, moreComments: 0 },
@@ -218,8 +218,8 @@ async function open(answers: Answers = {}, opts: { pointer?: string; noWait?: bo
     doc: doc as unknown as Document,
     root: root as unknown as HTMLElement,
     pointer: async () => opts.pointer ?? pointer,
-    request: async (name, input) => {
-      calls.push({ name, input })
+    request: async (name, input, options) => {
+      calls.push({ name, input, ...(options ? { options } : {}) })
       const a = all[name]
       if (a instanceof Error) throw a
       return typeof a === 'function' ? a(input) : a
@@ -1319,14 +1319,14 @@ test("a summary comment nobody vouches for is an agent's, with neither its marke
 const NEW = 'n'.repeat(40)
 // A worker whose answers can be held: `hold.get` / `hold.post` / `hold.verdict` make the next such call wait.
 function live(over: () => Record<string, unknown> = () => ({})) {
-  const state = { head: H, rows: rows as R[], fail: false, refuse: false }
+  const state = { head: H, rows: rows as R[], fail: false, refuse: false, failWith: undefined as Error | undefined }
   const hold: Record<string, boolean> = {}
   const held: (() => void)[] = []
   const wait = (name: string) => (hold[name] ? new Promise<void>((r) => held.push(r)) : Promise.resolve())
   const answers = {
     'pr.get': async () => {
       await wait('get')
-      if (state.fail) throw new Error('github.com answered 502.')
+      if (state.fail) throw state.failWith ?? new Error('github.com answered 502.')
       return get({ pr: pr({ head: { sha: state.head, branch: 'share-rate-limit' } }), ...over() })
     },
     'pr.file': () => ({ rows: state.rows }),
@@ -1440,6 +1440,24 @@ test('rule 3: Refresh waits while a comment or a verdict is being sent (tester I
   assert.equal(byTag(t.root, 'textarea').length, 0, 'the box became the posted comment')
   assert.ok(texts(t.root).includes('sent once'))
   assert.equal(t.calls.filter((c) => c.name === 'comment.post').length, 1)
+})
+
+test('a host limiting requests is said, with when to try again, and a Refresh keeps what is on screen', async () => {
+  const LIMITED = Object.assign(new Error('github.com is limiting requests. Try again in 40 seconds.'), { code: 'rate_limited' })
+  let t = await open({ 'pr.get': LIMITED })
+  assert.equal(byTag(t.root, 'h1')[0].textContent, 'The host is limiting requests')
+  assert.ok(texts(t.root).includes('github.com is limiting requests. Try again in 40 seconds.'))
+  assert.ok(button(t.root, 'Try again'))
+  const w = live()
+  t = await open(w.answers)
+  const before = [...t.root.childNodes]
+  w.state.fail = true
+  w.state.failWith = LIMITED
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.ok([...t.root.childNodes].every((n, i) => n === before[i]) && t.root.childNodes.length === before.length, 'the same nodes')
+  assert.match(header(t).textContent, /Not refreshed: github\.com is limiting requests\. Try again in 40 seconds\. What is on screen stays\./)
+  assert.ok(!header(t).textContent.includes('Could not'))
 })
 
 test('rule 3: a failed Refresh leaves the screen exactly as it was, with a way to try again', async () => {
@@ -2305,4 +2323,51 @@ test('a comment the worker cut has a button to the whole of it on the host; a wh
   assert.equal(buttons.length, 2)
   for (const b of buttons) await b.fire('click')
   assert.deepEqual(t.opened, ['https://github.com/x#1', 'https://github.com/x#2'])
+})
+
+// ---- Final pass ----
+test('a cut agent comment: a code block whose end was cut is code to the end, never prose and never a suggestion; the note follows it', () => {
+  const cut = (body: string) => `${body}\n\n${CUT_NOTE}`
+  // A code block cut in the middle: its backslashes are kept, and it is not read as prose.
+  assert.deepEqual(agentParts(cut('Look at this.\n\n```ts\nconst re = /\\[a\\]/\nmore')), [
+    { kind: 'text', text: 'Look at this.' },
+    { kind: 'code', text: 'const re = /\\[a\\]/\nmore' },
+    { kind: 'text', text: CUT_NOTE },
+  ])
+  // Code that quotes a suggestion block, with its own end cut off: no "Suggested change" the agent did not make.
+  const quoted = agentParts(cut('See:\n\n````md\n```suggestion\nreturn x\n```\nand more'))
+  assert.equal(quoted.some((p) => p.kind === 'suggestion'), false)
+  assert.deepEqual(quoted.map((p) => p.kind), ['text', 'code', 'text'])
+  // A long suggestion cut inside its fence is code, not a suggestion.
+  assert.deepEqual(agentParts(cut('Fix:\n\n```suggestion\nconst a = 1\nconst b')).map((p) => p.kind), ['text', 'code', 'text'])
+  // Whole comments are read as before.
+  assert.deepEqual(agentParts('Fix:\n\n```suggestion\nconst a = 1\n```').map((p) => p.kind), ['text', 'suggestion'])
+})
+
+test('a comment write that got no answer says it may have been posted, never "Not sent"; the code tells, not the words', async () => {
+  const MAYBE = 'No answer in time. It may have been posted: look on the host before you send it again. Your text is kept.'
+  const words = 'no answer in time. It may have been posted: look on the host before you send it again.'
+  const cases: [Error, string][] = [
+    [Object.assign(new Error(`POST github.com failed: ${words}`), { code: 'timeout' }), MAYBE], // the worker's own
+    [Object.assign(new Error('The request timed out.'), { code: 'timeout' }), MAYBE], // Orca's limit
+    [Object.assign(new Error(`GitHub refused it: ${words}`), { code: 'action_failed' }), `Not sent: GitHub refused it: ${words} Your text is kept.`], // a refusal that quotes the words
+  ]
+  for (const [error, said] of cases) {
+    const t = await open({ 'comment.post': () => { throw error } })
+    await byClass(t.root, 'line')[2]!.fire('click')
+    const area = byTag(t.root, 'textarea')[0]!
+    area.value = 'maybe posted'
+    await area.fire('input')
+    await byTag(t.root, 'form')[0]!.fire('submit')
+    await settle()
+    const err = byClass(t.root, 'err')[0]!.textContent
+    assert.ok(err.startsWith(said), err)
+    assert.equal(t.calls.find((c) => c.name === 'comment.post')?.options?.timeoutMs, COMMENT_WAIT_MS, "Orca waits longer than the worker's own limit")
+  }
+})
+
+test("the tab's cut note is the worker's, word for word", () => {
+  const worker = readFileSync(new URL('../src/handlers/pulls.ts', import.meta.url), 'utf8')
+  assert.ok(worker.includes('[The rest of the ${what} is not shown. Open it on the host.]'))
+  assert.equal(CUT_NOTE, '[The rest of the comment is not shown. Open it on the host.]')
 })

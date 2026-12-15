@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import { createComments } from '../handlers/comments.ts'
+import { COMMENT_MS, createComments } from '../handlers/comments.ts'
 import { createPulls, LIST_LIMITS, pointerName, register } from '../handlers/pulls.ts'
 import type { HostAdapter } from '../hosts/adapter.ts'
 import { bitbucket } from '../hosts/bitbucket.ts'
@@ -221,6 +221,42 @@ test('comment.post comments as the person, and needs a line', async () => {
   assert.deepEqual(posted, ['hi @bob tandem:​v1'])
   assert.equal(out.agent, undefined)
   await assert.rejects(comments.post({ ref, anchor: null, body: 'x' }), /needs its line/)
+})
+
+test("a comment the host never answers ends in the worker's own words, may have been posted, with code timeout, before Orca's limit", async () => {
+  const adapter = fakeAdapter({ comment: () => new Promise(() => {}) })
+  const anchor = { path: 'a.ts', side: 'new', newLine: 1, headSha: HEAD, baseSha: 'd'.repeat(40) }
+  await assert.rejects(createComments(async () => adapter, 20).post({ ref, anchor, body: 'hi' }), (e: { code?: string; message: string }) => e.code === 'timeout' && /It may have been posted: look on the host/.test(e.message))
+  const wait = Number(/COMMENT_WAIT_MS = ([\d_]+)/.exec(readFileSync(new URL('../../editor/review.ts', import.meta.url), 'utf8'))![1]!.replaceAll('_', ''))
+  assert.ok(COMMENT_MS < wait && wait <= 120_000, 'the worker answers before Orca gives up, and Orca allows that wait')
+})
+
+test('pr.get waits once as a host that limits requests says, then reads again; still limited, it says when to try again', async () => {
+  const { deps } = fakeDeps([])
+  const limited = (seconds: number) => new HostError('GitLab GET /x answered 429', 429, seconds)
+  let reads = 0
+  const flaky = (failures: number, seconds: number) => async () => fakeAdapter({ threads: async () => (reads++ < failures ? Promise.reject(limited(seconds)) : { threads: [], more: 0 }) })
+  // Limited once, for 0.05 s: waited, read again, the pull request is shown.
+  const t0 = Date.now()
+  const shown = await createPulls(deps, flaky(1, 0.05)).get({ ref })
+  assert.equal(shown.pr.head.sha, HEAD)
+  assert.ok(Date.now() - t0 >= 45, 'it waited as the host said')
+  assert.equal(reads, 2)
+  // Limited twice: one wait, one more read, then the host's limit is said, with when, and with Orca's code for it.
+  reads = 0
+  await assert.rejects(createPulls(deps, flaky(9, 0.05)).get({ ref }), (e: HostError) => e.code === 'rate_limited' && e.message === 'github.com is limiting requests. Try again in 1 second.')
+  assert.equal(reads, 2, 'tried once more, not again and again')
+  // A wait longer than pr.get may take is not waited: said at once.
+  reads = 0
+  await assert.rejects(createPulls(deps, flaky(9, 600), undefined, { LIMITED_MS: 10_000 }).get({ ref }), (e: HostError) => e.code === 'rate_limited' && /Try again in 600 seconds\./.test(e.message))
+  assert.equal(reads, 1)
+  // A limited file list is not "the files cannot be listed": the whole read waits and tries again.
+  let lists = 0
+  const files = await createPulls(deps, async () => fakeAdapter({ files: async () => (lists++ === 0 ? Promise.reject(limited(0.01)) : { files: [], complete: true }) })).get({ ref })
+  assert.equal(files.filesProblem, undefined)
+  assert.equal(lists, 2)
+  // Any other failure is not waited for.
+  await assert.rejects(createPulls(deps, async () => fakeAdapter({ threads: async () => Promise.reject(new HostError('gone', 404)) })).get({ ref }), /gone/)
 })
 
 test('review.open refuses, and writes nothing, when the repository tracks anything under .tandem', async (t) => {
@@ -901,4 +937,12 @@ test("pr.get: a stranger's long comments, however sized, do not push a later sho
   assert.ok(Buffer.byteLength(renderSummary(summary)) > 16 * 1024)
   assert.deepEqual(out.summary, summary)
   assert.ok(out.moreComments! > 0)
+})
+
+test('a comment author\'s login over 1,000 characters is cut like the other long fields', async () => {
+  const long = 'x'.repeat(5000)
+  const threads = [{ id: 't', outdated: false, resolved: false, comments: [comment('fine', long)] }]
+  const out = await createPulls(fakeDeps([]).deps, async () => fakeAdapter({ threads: async () => ({ threads, more: 0 }) })).get({ ref })
+  const login = out.threads[0]!.comments[0]!.login
+  assert.ok(login.length < 1100 && login.startsWith('x'.repeat(1000)) && login.endsWith('[cut: open it on the host]'), String(login.length))
 })

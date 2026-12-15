@@ -2,7 +2,7 @@
 // from the parsed URL and must equal a known host: never a prefix or a substring.
 import type { HostKind, Repo } from './model.ts'
 
-const KNOWN: Record<string, HostKind> = { 'github.com': 'github', 'gitlab.com': 'gitlab', 'bitbucket.org': 'bitbucket' }
+export const KNOWN: Record<string, HostKind> = { 'github.com': 'github', 'gitlab.com': 'gitlab', 'bitbucket.org': 'bitbucket' }
 const HOSTNAME = /^[A-Za-z0-9.-]+$/ // ASCII only, checked before lower-casing: a look-alike letter (U+212A) must not become a known host
 
 // The https form and both SSH forms (`git@h:p`, `ssh://git@h:2222/p`). Any `user@` is dropped, the

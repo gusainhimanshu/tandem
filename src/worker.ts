@@ -24,13 +24,19 @@ export function fullPathsOnly(path: string | undefined, windows = process.platfo
 process.env.NoDefaultCurrentDirectoryInExePath = '1'
 process.env.PATH = fullPathsOnly(process.env.PATH)
 
+// The worker's environment without some variables (names compared without case, as Windows does).
+export function envWithout(names: string[], env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const out = names.map((n) => n.toUpperCase())
+  return Object.fromEntries(Object.entries(env).filter(([k]) => !out.includes(k.toUpperCase())))
+}
+
 // No shell, ever: text from a pull request goes only to stdin.
 export const run: Run = (cmd, args, options = {}) =>
   new Promise((resolve) => {
     const child = execFile(
       cmd,
       args,
-      { cwd: options.cwd, timeout: options.timeoutMs ?? 30_000, windowsHide: true, maxBuffer: 32 * 1024 * 1024, encoding: 'utf8' },
+      { cwd: options.cwd, timeout: options.timeoutMs ?? 30_000, windowsHide: true, maxBuffer: 32 * 1024 * 1024, encoding: 'utf8', ...(options.withoutEnv ? { env: envWithout(options.withoutEnv) } : {}) },
       (error, stdout, stderr) =>
         resolve({ code: error ? (error.code ?? null) : 0, stdout, stderr })
     )
@@ -61,6 +67,10 @@ export function makeDeps(orca: OrcaWorkerApi): Deps {
     run,
     fetch: (input, init) => fetch(input, init),
     workspaces: async () => (await call('workspace.list')).workspaces,
+    workspaceIds: async () => {
+      const { workspaces, truncated } = await call('workspace.list')
+      return truncated ? null : workspaces.map((w) => w.id)
+    },
     terminals: async (workspaceId) => (await call('terminal.list', { workspaceId })).terminals,
     launchAgent: (params) => call('agent.launch', params),
     openEditor: async (params) => {

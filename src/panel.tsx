@@ -1,4 +1,4 @@
-// Task 4: the sidebar panel, built to Risk first (looks/risk-first/panel.tsx).
+// Task 4: the sidebar panel, built to the Risk first look (docs/looks/README.md).
 // Sign-in per host, the Connect form, the pull request lists with Open review, and the "tools are off" notice.
 import {
   Badge, Box, Button, EmptyState, Heading, Input, List, ListItem, RelativeTime, Row, Select, Separator, Skeleton, Stack, Switch, Text,
@@ -127,8 +127,10 @@ async function connect() {
     await reload()
   } catch (e) {
     if (addedNow) await plugin.request('auth.clearToken', { host }).catch(() => {}) // also forgets the host it added
+    // A host this press added is out of the list again, so Check now cannot try it: Connect does.
+    const said = addedNow ? message(e).replace('Check now tries again.', 'Press Connect to try again.') : message(e)
     // A worker message should never hold the token; mask it here too, so a slip cannot reach the screen.
-    update(form, (p) => ({ ...p, busy: false, error: secret ? message(e).split(secret).join('•••') : message(e) }))
+    update(form, (p) => ({ ...p, busy: false, error: secret ? said.split(secret).join('•••') : said }))
     await loadAuth(true) // the panel's list is the worker's again, whatever happened
   }
 }
@@ -332,7 +334,7 @@ function Pulls({ anySignedIn }: { anySignedIn: boolean }) {
     <Stack gap="md">
       {mine.length + waiting.length === 0 ? (
         waitingIncomplete ? null : anySignedIn ? (
-          <EmptyState icon="branch" title="No pull requests" description="None of your open workspaces has a pull request, and none is waiting for your review." />
+          <EmptyState icon="branch" title="No pull requests" description="None of your open workspaces has a pull request, and none is waiting for your review. Tandem looks only in the repository your origin remote points at, so a pull request from your fork to another project is not found." />
         ) : (
           <EmptyState icon="branch" title="Sign in to see pull requests" description="Connect a git host above, or sign in to gh or glab." />
         )

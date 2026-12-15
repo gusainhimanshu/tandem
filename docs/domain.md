@@ -1,6 +1,6 @@
 # Tandem: pull request review across hosts
 
-Checked against official docs on 2026-12-14. **[?]** = not confirmed from official docs. Terms: [GLOSSARY.md](../GLOSSARY.md).
+Checked against official docs on 2026-12-14, and live on gitlab.com and bitbucket.org on 15 Dec 2026 (tasks 11 and 12). **[?]** = not confirmed from official docs. Terms: [GLOSSARY.md](../GLOSSARY.md).
 
 API roots: GitHub `api.github.com` (`R` = `/repos/{o}/{r}/pulls/{n}`); GitLab `https://<host>/api/v4` (`M` = `/projects/:id/merge_requests/:iid`); Bitbucket `api.bitbucket.org/2.0` (`B` = `/repositories/{ws}/{repo}/pullrequests/{id}`).
 
@@ -132,6 +132,22 @@ No host records this when an agent uses a person's token. A marker is a conventi
 - No marker means "not known to be an agent", not "a person wrote it".
 - GitLab and Bitbucket approvals carry no body. To record that an agent approved, post a companion comment naming the head SHA.
 - Verify by reading the body back: [GitLab rewrites bodies](https://docs.gitlab.com/api/notes/#note-body-normalization).
+
+## What the GitLab and Bitbucket adapters settled (tasks 11 and 12)
+
+Most of it is in the sections above, marked "live" or "task 11". The rest:
+
+- **GitLab, which version.** Tandem writes nothing to a GitLab below 19.3 or whose `/version` cannot be read, and a review run is refused there before an agent starts. Before 19.7 asking for changes is refused while the person has draft comments.
+- **GitLab, what is kept out.** An internal note shows as "open it on GitLab", and confidential issues are left out of an agent's context: a review's comments can be read by more people.
+- **GitLab, text the renderer reads twice.** GitLab looks for `[text](url)` again after the backslashes are gone, and reads front matter (`---`, `+++`, `;;;`), `>>>` quotes, `%`, `!12`, `GL-12`, `:name:`, `x1://` and `::include`. `gitlab.ts` breaks each in agent text and undoes it on reading back (316 bodies through GitLab's own `POST /markdown`, live).
+- **GitLab, the waiting list.** A merge request stays in it after the person reviewed it, as on GitLab itself.
+- **GitLab, calls.** Each file an agent reads costs three calls; gitlab.com Free allows 100 a minute, so an agent that reads about 30 files in a minute should expect a 429.
+- **GitLab, not seen live:** a self-hosted GitLab, a real fork, a waiting list with something in it. A GitLab served under a path works for API calls, but its https remote is read with the path as part of the project.
+- **Bitbucket, people.** Shown by `account_id`, the safe identity (nicknames are not unique), so the tab shows an id, not a name.
+- **Bitbucket, a verdict's text** is a separate comment posted after it. If that comment fails, an approval is taken back; a change request stands and the person is told.
+- **Bitbucket, a slow diff.** A 555, or a diff slower than 8 s, is "not shown", never an empty diff; it blocks no verdict and no whole-pull-request comment.
+- **Bitbucket, suggestions.** Because Apply commits the rendered text, a suggestion whose text would change (a tab, say) is sent with no Apply button, and the comment says so.
+- **Bitbucket, not seen live:** a fork, a real 555, the headers of a 429, a pull request waiting for the person's review, and someone else editing a comment.
 
 ## Rules and common mistakes
 
