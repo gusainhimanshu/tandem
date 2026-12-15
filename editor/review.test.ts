@@ -8,7 +8,7 @@ import { test } from 'node:test'
 import { agentBody } from '../src/core/marker.ts'
 import { renderSummary } from '../src/core/review.ts'
 import { summaryProblem } from '../src/core/summary.ts'
-import { agentParts, anchorFor, changed as prChanged, COMMENT_WAIT_MS, CUT_NOTE, parsePointer, phaseOf, placeFor, PROBE_MAX_MS, PROBE_WAIT_MS, readSummary, safeUrl, short, start, type Env } from './review.ts'
+import { agentParts, anchorFor, changed as prChanged, checksSentence, COMMENT_WAIT_MS, CUT_NOTE, mergedSentence, sentBackSentence, parsePointer, phaseOf, placeFor, PROBE_MAX_MS, PROBE_WAIT_MS, readSummary, safeUrl, short, start, type Env } from './review.ts'
 
 class FNode {
   childNodes: FNode[] = []
@@ -163,7 +163,7 @@ const settle = async () => {
 
 // What would let host text act: an element outside the tab's own set, an svg that is not one of our icons,
 // or an attribute that runs script, loads or links. Empty means safe.
-const ALLOWED = new Set(['div', 'section', 'header', 'h1', 'h2', 'h3', 'p', 'span', 'b', 'button', 'details', 'summary', 'nav', 'ul', 'li', 'article', 'table', 'tbody', 'tr', 'td', 'svg', 'path', 'form', 'label', 'textarea', 'pre', 'fieldset', 'legend', 'input', 'aside', 'dl', 'dt', 'dd'])
+const ALLOWED = new Set(['div', 'section', 'header', 'h1', 'h2', 'h3', 'p', 'span', 'b', 'button', 'details', 'summary', 'nav', 'ul', 'li', 'article', 'table', 'tbody', 'tr', 'td', 'svg', 'path', 'form', 'label', 'textarea', 'pre', 'fieldset', 'legend', 'input', 'aside', 'dl', 'dt', 'dd', 'select', 'option'])
 function unsafe(root: FNode): string[] {
   const out: string[] = []
   for (const e of els(root)) {
@@ -988,11 +988,11 @@ test('each summary field missing or of the wrong type: the tab still draws the d
   assert.equal(byClass(t.root, 'line').length, 3)
 })
 
-test('own pull request: Approve and Ask for changes stay, the host\'s refusal is shown in its words, Comment works', async () => {
+test('no merging in the answer (authorship not known): Approve and Ask for changes as before, without the old "may refuse" line; a refusal in its words; Comment works', async () => {
   const why = 'Unprocessable Entity: Review Can not approve your own pull request'
   const t = await open({ 'pr.get': get({ pr: pr({ author: 'sample-reviewer' }) }), 'verdict.post': new Error(why) })
   await settle()
-  assert.ok(texts(bar(t)).includes('You opened this pull request; the host may refuse your verdict.'))
+  assert.ok(!texts(bar(t)).some((x) => x.includes('may refuse your verdict')))
   assert.ok(button(bar(t), 'Ask for changes'))
   await button(bar(t), 'Approve').fire('click')
   await settle()
@@ -2370,4 +2370,503 @@ test("the tab's cut note is the worker's, word for word", () => {
   const worker = readFileSync(new URL('../src/handlers/pulls.ts', import.meta.url), 'utf8')
   assert.ok(worker.includes('[The rest of the ${what} is not shown. Open it on the host.]'))
   assert.equal(CUT_NOTE, '[The rest of the comment is not shown. Open it on the host.]')
+})
+
+// ---- Your own pull request: Merge and Ask the agent for changes (task 16). Made-up data only.
+const ONE = { ways: [{ id: 'squash', words: 'one squashed commit' }], checks: { failed: 0, running: 0, passed: 8 } }
+const SEVERAL = { ways: [{ id: 'merge', words: 'a merge commit' }, { id: 'squash', words: 'one squashed commit' }, { id: 'rebase', words: 'a rebase' }], checks: { failed: 0, running: 0, passed: 8 } }
+const mine = (merging: Record<string, unknown> = ONE, over: Record<string, unknown> = {}) => get({ pr: pr({ author: 'sample-reviewer' }), merging, requests: [], ...over })
+const merges = (t: { calls: { name: string; input: any; options?: any }[] }) => t.calls.filter((c) => c.name === 'merge.post')
+const asks = (t: { calls: { name: string; input: any }[] }) => t.calls.filter((c) => c.name === 'changes.ask')
+const mergeBtn = (t: { root: FNode }) => button(bar(t), /^Merge /)
+const saidIn = (t: { root: FNode }) => byTag(byClass(bar(t), 'result')[0]!, 'span')[0]!.textContent
+const sendBack = async (t: Awaited<ReturnType<typeof open>>, text: string) => {
+  await button(bar(t), 'Ask the agent for changes').fire('click')
+  const area = byTag(bar(t), 'textarea')[0]!
+  await typeIn(area, text)
+  await byTag(bar(t), 'form')[0]!.fire('submit')
+  await settle()
+}
+
+test('own pull request, on each host kind: Merge and Ask the agent for changes, and none of Approve, Ask for changes, the one-off or the old line', async () => {
+  for (const kind of ['github', 'gitlab', 'bitbucket'] as const) {
+    const host = { github: 'github.com', gitlab: 'gitlab.com', bitbucket: 'bitbucket.org' }[kind]
+    const r = { ...ref, kind, host }
+    const t = await open({ 'pr.get': mine(ONE, { pr: pr({ ref: r, author: 'sample-reviewer' }) }) }, { pointer: JSON.stringify({ v: 1, host, repo: ref.path, number: 214 }) })
+    await settle()
+    const words = texts(bar(t)).join(' ')
+    assert.ok(mergeBtn(t), kind)
+    assert.ok(button(bar(t), 'Ask the agent for changes'), kind)
+    for (const gone of ['Approve', 'Ask for changes', 'Let an agent approve this head once']) assert.ok(!byTag(bar(t), 'button').some((b) => b.textContent === gone), `${kind}: ${gone}`)
+    assert.ok(!words.includes('may refuse your verdict'), kind)
+  }
+})
+
+test("someone else's pull request: the bar is as before, with no Merge", async () => {
+  const t = await open({ 'pr.get': get() })
+  await settle()
+  assert.ok(button(bar(t), 'Approve'))
+  assert.ok(button(bar(t), 'Ask for changes'))
+  assert.ok(button(bar(t), 'Let an agent approve this head once'))
+  assert.ok(!byTag(bar(t), 'button').some((b) => /^Merge|agent for changes/.test(b.textContent)))
+})
+
+test('Merge: one press sends merge.post with the head on screen and the way shown; the head is on the button, the branch, the way and the checks beside it', async () => {
+  const t = await open({ 'pr.get': mine(), 'merge.post': { outcome: 'merged', head: H } })
+  await settle()
+  assert.equal(mergeBtn(t).textContent, `Merge ${short(H)}`)
+  const words = texts(bar(t)).join('')
+  assert.ok(words.includes('into main, as one squashed commit'), words)
+  assert.ok(words.includes("GitHub's checks: all 8 passed."))
+  assert.equal(byTag(bar(t), 'select').length, 0, 'one way: nothing to choose')
+  assert.equal(mergeBtn(t).disabled, false)
+  await mergeBtn(t).fire('click', { detail: 2 }) // the second click of a double-click is not a press
+  let prevented = 0
+  await mergeBtn(t).fire('keydown', { key: 'Enter', repeat: true, preventDefault: () => void prevented++ }) // nor is a held key
+  assert.equal(prevented, 1, 'a held key is stopped before it becomes a click')
+  await mergeBtn(t).fire('keydown', { key: 'Enter', repeat: false, preventDefault: () => void prevented++ })
+  assert.equal(prevented, 1, 'a first key press is not')
+  assert.equal(merges(t).length, 0)
+  await mergeBtn(t).fire('click', { detail: 1 })
+  await settle()
+  assert.deepEqual(merges(t).map((c) => c.input), [{ ref, headSha: H, way: 'squash' }])
+  assert.equal(merges(t)[0]!.options?.timeoutMs, COMMENT_WAIT_MS)
+  assert.equal(saidIn(t), `Merged ${short(H)} into main.`)
+  assert.equal(byTag(bar(t), 'button').filter((b) => /^Merge|agent for changes/.test(b.textContent)).length, 0, 'merged: nothing more is offered')
+  assert.ok(!texts(bar(t)).some((x) => /checks? left/.test(x)), 'nor a check left to tick')
+})
+
+test('Merge as: several ways draw the list on the way chosen before; none chosen, Merge is off with its sentence until one is', async () => {
+  let t = await open({ 'pr.get': mine({ ...SEVERAL, chosen: 'rebase' }), 'merge.post': { outcome: 'merged', head: H } })
+  await settle()
+  const list = byTag(bar(t), 'select')[0]!
+  assert.equal(list.value, 'rebase')
+  assert.ok(texts(bar(t)).includes('Merge as'))
+  assert.deepEqual(byTag(list, 'option').map((o) => o.textContent), ['a merge commit', 'one squashed commit', 'a rebase'])
+  list.value = 'merge'
+  await list.fire('change')
+  await mergeBtn(t).fire('click')
+  await settle()
+  assert.deepEqual(merges(t).map((c) => c.input.way), ['merge'])
+
+  t = await open({ 'pr.get': mine(SEVERAL), 'merge.post': { outcome: 'merged', head: H } })
+  await settle()
+  assert.equal(byTag(bar(t), 'select')[0]!.value, '')
+  assert.equal(mergeBtn(t).disabled, true)
+  assert.ok(texts(bar(t)).includes('Choose how to merge first.'))
+  await mergeBtn(t).fire('click')
+  assert.equal(merges(t).length, 0)
+  const l2 = byTag(bar(t), 'select')[0]!
+  l2.value = 'squash'
+  await l2.fire('change')
+  assert.equal(mergeBtn(t).disabled, false)
+  assert.ok(!texts(bar(t)).includes('Choose how to merge first.'))
+})
+
+test('Merge is off, and sends nothing, when Tandem does not merge this one, and with the files unread', async () => {
+  const OFF = 'main merges through GitHub\'s merge queue. Tandem does not add to a queue: merge on GitHub.'
+  let t = await open({ 'pr.get': mine({ ...ONE, off: OFF }) })
+  await settle()
+  assert.equal(mergeBtn(t).disabled, true)
+  assert.ok(texts(bar(t)).includes(OFF))
+  await mergeBtn(t).fire('click')
+  assert.equal(merges(t).length, 0)
+  t = await open({ 'pr.get': mine(ONE, { files: [], complete: false, filesProblem: 'GitHub could not list them.' }) })
+  await settle()
+  assert.equal(mergeBtn(t).disabled, true)
+  assert.ok(texts(bar(t)).includes('The changed files could not be read, so there is nothing to merge yet.'))
+  assert.equal(button(bar(t), 'Ask the agent for changes').disabled, false, 'a send-back stays on')
+  await mergeBtn(t).fire('click')
+  assert.equal(merges(t).length, 0)
+})
+
+test('Merge follows the phases: off while refreshing, while a newer head is known, and until "Decide on" after new commits', async () => {
+  const w = live(() => ({ pr: pr({ author: 'sample-reviewer', head: { sha: w.state.head, branch: 'share-rate-limit' } }), merging: ONE, requests: [] }))
+  const t = await open({ ...w.answers, 'merge.post': (i: any) => ({ outcome: 'merged', head: i.headSha }) })
+  await settle()
+  assert.equal(mergeBtn(t).disabled, false)
+  w.state.head = NEW
+  prChanged(t.env, ref)
+  await probed()
+  assert.equal(mergeBtn(t).disabled, true, 'stale')
+  await mergeBtn(t).fire('click')
+  await settle()
+  assert.equal(merges(t).length, 0)
+  w.hold.get = true
+  void button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(mergeBtn(t).disabled, true, 'refreshing')
+  w.hold.get = false
+  await w.release()
+  assert.equal(mergeBtn(t).textContent, `Merge ${short(NEW)}`)
+  assert.equal(mergeBtn(t).disabled, true, 'look: not yet decided')
+  await mergeBtn(t).fire('click')
+  await settle()
+  assert.equal(merges(t).length, 0, 'nothing is sent for a head not decided on')
+  await button(noteOf(t), `Decide on ${short(NEW)}`).fire('click')
+  assert.ok(texts(noteOf(t)).join('').includes(`Merge and Ask the agent for changes are on for ${short(NEW)}.`))
+  await mergeBtn(t).fire('click')
+  await settle()
+  assert.deepEqual(merges(t).map((c) => c.input.headSha), [NEW])
+})
+
+test('pending, and any timeout of merge.post: said as such, never as merged, and every control off until a Refresh', async () => {
+  for (const answer of [{ outcome: 'pending' }, Object.assign(new Error('The request timed out.'), { code: 'timeout' })]) {
+    const t = await open({ 'pr.get': mine(), 'merge.post': answer })
+    await settle()
+    await mergeBtn(t).fire('click')
+    await settle()
+    assert.equal(saidIn(t), 'GitHub has not said whether this merged. Refresh to see.')
+    assert.ok(!texts(bar(t)).join('').includes('Merged'))
+    assert.equal(mergeBtn(t).disabled, true)
+    assert.equal(button(bar(t), 'Ask the agent for changes').disabled, true)
+    await mergeBtn(t).fire('click')
+    await settle()
+    assert.equal(merges(t).length, 1, 'never sent twice')
+  }
+})
+
+test('after pending, a Refresh that finds it merged names the head that was named, or says another commit merged', async () => {
+  for (const [mergedHead, words] of [[H, `Merged ${short(H)} into main.`], [NEW, `Merged ${short(NEW)}, not ${short(H)}: a push came in during the merge.`]] as const) {
+    let merged = false
+    const t = await open({
+      'pr.get': () => (merged ? mine(ONE, { pr: pr({ author: 'sample-reviewer', state: 'merged', head: { sha: mergedHead, branch: 'share-rate-limit' } }) }) : mine()),
+      'merge.post': () => ((merged = true), { outcome: 'pending' }),
+    })
+    await settle()
+    await mergeBtn(t).fire('click')
+    await settle()
+    await button(header(t), 'Refresh').fire('click')
+    await settle()
+    assert.ok(texts(t.root).join('').includes(words), words)
+  }
+})
+
+test("a refusal of Merge is the host's own words", async () => {
+  const why = 'Pull Request is not mergeable: required status check "build" is failing.'
+  const t = await open({ 'pr.get': mine(), 'merge.post': new Error(why) })
+  await settle()
+  await mergeBtn(t).fire('click')
+  await settle()
+  assert.equal(saidIn(t), why)
+  assert.ok(button(byClass(bar(t), 'result')[0]!, 'Refresh'))
+})
+
+test('the checks sentence, word for word, and in the warning tone when one failed or is running', async () => {
+  assert.deepEqual(checksSentence({ failed: 2, running: 1, passed: 5 }, 'GitHub'), { text: "GitHub's checks: 2 failed, 1 running, 5 passed. Merge may go through anyway.", warn: true })
+  assert.deepEqual(checksSentence({ failed: 0, running: 1, passed: 0 }, 'GitLab'), { text: "GitLab's checks: 1 running. Merge may go through anyway.", warn: true })
+  assert.deepEqual(checksSentence({ failed: 0, running: 0, passed: 8 }, 'Bitbucket'), { text: "Bitbucket's checks: all 8 passed.", warn: false })
+  assert.deepEqual(checksSentence({ failed: 0, running: 0, passed: 0 }, 'GitHub'), { text: "GitHub's checks: none ran on this commit.", warn: false })
+  assert.deepEqual(checksSentence({ problem: 'GitHub answered 502.' }, 'GitHub'), { text: "Tandem could not read GitHub's checks: GitHub answered 502.", warn: true })
+  const t = await open({ 'pr.get': mine({ ...ONE, checks: { failed: 1, running: 0, passed: 3 } }) })
+  await settle()
+  const c = byClass(bar(t), 'mergechecks')[0]!
+  assert.ok((c.getAttribute('class') ?? '').includes('warn'))
+  assert.equal(c.textContent, "GitHub's checks: 1 failed, 3 passed. Merge may go through anyway.")
+  assert.equal(mergeBtn(t).disabled, false, 'checks do not stop the press')
+})
+
+test('merged sentences: the same commit when the named head starts with what the host named, else the alarm', () => {
+  const named = 'abcdef0123456789'.padEnd(40, '0')
+  assert.equal(mergedSentence(named, named, 'main'), 'Merged abcdef0 into main.')
+  assert.equal(mergedSentence(named, named.slice(0, 12), 'main'), 'Merged abcdef0 into main.', "Bitbucket's 12 characters")
+  assert.equal(mergedSentence(named, 'f'.repeat(12), 'main'), `Merged fffffff, not abcdef0: a push came in during the merge.`)
+})
+
+test('hostile host text stays text: a target branch, an off reason and a checks problem', async () => {
+  const evil = '<img src=x onerror="globalThis.pwned=1">'
+  const t = await open({ 'pr.get': mine({ ...ONE, off: evil, checks: { problem: evil } }, { pr: pr({ author: 'sample-reviewer', base: { sha: 'b'.repeat(40), branch: `${evil}${'x'.repeat(50)}` } }) }) })
+  await settle()
+  assert.deepEqual(unsafe(t.root), [])
+  const into = byClass(bar(t), 'into')[0]!
+  assert.equal(into.getAttribute('title'), `${evil}${'x'.repeat(50)}`)
+  assert.equal(into.textContent.split(', as')[0], `into ${`${evil}${'x'.repeat(50)}`.slice(0, 39)}…`)
+  assert.ok(into.textContent.includes('…'), 'cut at 40 characters')
+  assert.ok(texts(bar(t)).includes(evil))
+  assert.equal((globalThis as { pwned?: number }).pwned, undefined)
+})
+
+test('Ask the agent for changes: the box, the request posted with the head, then what is certain and the line to paste in a read-only box', async () => {
+  const LINE = 'Tandem: changes were asked for on https://github.com/acme-kitchen/kettle/pull/214 - read them with the tandem_get_pull_request tool, make them and push'
+  const t = await open({ 'pr.get': mine(), 'changes.ask': { comment: comment('c1', 'sample-reviewer', 'x'), kept: true, line: LINE } })
+  await settle()
+  await button(bar(t), 'Ask the agent for changes').fire('click')
+  assert.ok(texts(bar(t)).includes('What should the agent change in #214?'))
+  assert.ok(texts(bar(t)).includes("Posted as your comment. An agent on this branch gets it from Tandem's tools the next time it reads this pull request."))
+  await typeIn(byTag(bar(t), 'textarea')[0]!, 'Count views per link and per visitor.')
+  await byTag(bar(t), 'form')[0]!.fire('submit')
+  await settle()
+  assert.deepEqual(asks(t).map((c) => c.input), [{ ref, headSha: H, body: 'Count views per link and per visitor.' }])
+  assert.equal(saidIn(t), "Posted as your comment. No agent has read it yet: one on this branch gets it the next time it reads this pull request with Tandem's tools. To tell it now, paste this into its terminal:")
+  const box = byClass(bar(t), 'paste')[0]!
+  assert.equal(box.tagName, 'TEXTAREA', 'a box that wraps, so the whole line can be read')
+  assert.equal(box.value, LINE)
+  assert.equal((box as unknown as { readOnly: boolean }).readOnly, true)
+  let selected = 0
+  ;(box as unknown as { select: () => void }).select = () => void selected++
+  await box.fire('focus')
+  assert.equal(selected, 1, 'it selects itself when it gets the focus')
+  assert.equal(byTag(bar(t), 'textarea').filter((e) => e.getAttribute('data-k') === 'ask').length, 0, 'the box is gone once posted')
+})
+
+test('a send-back nobody can be handed: a fork says so; a request not kept says so; neither shows the line to paste', async () => {
+  let t = await open({ 'pr.get': mine(ONE, { pr: pr({ author: 'sample-reviewer', fromFork: true }) }), 'changes.ask': { comment: comment('c1', 'sample-reviewer', 'x'), kept: false } })
+  await settle()
+  await sendBack(t, 'Rename it.')
+  assert.equal(saidIn(t), "Posted as your comment. This pull request comes from a fork, so Tandem's tools do not give it to an agent: tell the agent yourself.")
+  assert.equal(byClass(bar(t), 'paste').length, 0)
+  assert.ok(!texts(bar(t)).join('').includes('No agent has read it yet'))
+  t = await open({ 'pr.get': mine(), 'changes.ask': { comment: comment('c1', 'sample-reviewer', 'x'), kept: false, why: 'storage is full.' } })
+  await settle()
+  await sendBack(t, 'Rename it.')
+  assert.equal(saidIn(t), "Posted as your comment, but Tandem could not keep it for the agent's tools: storage is full. Do not post it again; tell the agent to read your comment on GitHub.")
+  assert.equal(byClass(bar(t), 'paste').length, 0)
+})
+
+test('after a Refresh: whether an agent has read the request, and its line while unread', async () => {
+  const LINE = 'Tandem: changes were asked for on https://github.com/acme-kitchen/kettle/pull/214 - read them with the tandem_get_pull_request tool, make them and push'
+  let read = false
+  let sent = false
+  const t = await open({
+    'pr.get': () => mine(ONE, { requests: sent ? [{ headSha: H, at: 1, read }] : [] }),
+    'changes.ask': () => ((sent = true), { comment: comment('c1', 'sample-reviewer', 'x'), kept: true, line: LINE }),
+  })
+  await settle()
+  await sendBack(t, 'Count per visitor.')
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(saidIn(t), `Asked the agent for changes at ${short(H)}. No agent has read it yet.`)
+  assert.equal(byClass(bar(t), 'paste')[0]!.value, LINE)
+  read = true
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(saidIn(t), `Asked the agent for changes at ${short(H)}. An agent has read it.`)
+  assert.equal(byClass(bar(t), 'paste').length, 0)
+})
+
+test('the send-back text is never lost: a refusal keeps it in its box, a timeout is told as a comment is, a Refresh and a pull request that closed keep it', async () => {
+  const why = 'Five requests are already waiting for an agent on this pull request.'
+  let state = 'open'
+  let answer: unknown = new Error(why)
+  const t = await open({ 'pr.get': () => mine(ONE, { pr: pr({ author: 'sample-reviewer', state }) }), 'changes.ask': () => { throw answer } })
+  await settle()
+  await sendBack(t, 'Keep this text.')
+  assert.equal(saidIn(t), why)
+  assert.equal(byTag(bar(t), 'textarea')[0]!.value, 'Keep this text.')
+  answer = Object.assign(new Error('The request timed out.'), { code: 'timeout' })
+  await byTag(bar(t), 'form')[0]!.fire('submit')
+  await settle()
+  assert.equal(saidIn(t), 'No answer in time. It may have been posted: look on the host before you send it again. Your text is kept.')
+  assert.equal(byTag(bar(t), 'textarea')[0]!.value, 'Keep this text.')
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(byTag(bar(t), 'textarea')[0]!.value, 'Keep this text.', 'after a Refresh')
+  state = 'closed'
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(byTag(bar(t), 'textarea')[0]!.value, 'Keep this text.', 'with no button, on a closed pull request')
+  assert.ok(!byTag(bar(t), 'button').some((b) => b.textContent === 'Post request'))
+})
+
+test('the send-back sentences, word for word', () => {
+  assert.equal(sentBackSentence({ kept: false, why: 'it failed' }, false, 'GitLab'), "Posted as your comment, but Tandem could not keep it for the agent's tools: it failed. Do not post it again; tell the agent to read your comment on GitLab.")
+})
+
+test('after pending, a Refresh that finds it still open keeps the commit that was named: a later merge of another commit is said', async () => {
+  let state: 'open' | 'merged' = 'open'
+  let headNow = H
+  const t = await open({
+    'pr.get': () => mine(ONE, { pr: pr({ author: 'sample-reviewer', state, head: { sha: headNow, branch: 'share-rate-limit' } }) }),
+    'merge.post': { outcome: 'pending' },
+  })
+  await settle()
+  await mergeBtn(t).fire('click')
+  await settle()
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(saidIn(t), `GitHub has not merged ${short(H)} yet. It may still go through.`)
+  assert.equal(mergeBtn(t).disabled, false, 'the controls are back once the host shows it open')
+  headNow = NEW
+  state = 'merged'
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.ok(texts(t.root).join('').includes(`Merged ${short(NEW)}, not ${short(H)}: a push came in during the merge.`))
+})
+
+test('a merge and a request say they are on their way, in a polite live region, in place of an old refusal', async () => {
+  let release!: (v: unknown) => void
+  let first = true
+  const t = await open({
+    'pr.get': mine(),
+    'merge.post': () => (first ? ((first = false), Promise.reject(new Error('Pull Request is not mergeable.'))) : new Promise((r) => (release = r))),
+    'changes.ask': () => new Promise(() => {}),
+  })
+  await settle()
+  await mergeBtn(t).fire('click')
+  await settle()
+  assert.equal(saidIn(t), 'Pull Request is not mergeable.')
+  void mergeBtn(t).fire('click')
+  await settle()
+  const result = byClass(bar(t), 'result')[0]!
+  assert.equal(saidIn(t), `Merging ${short(H)}…`)
+  assert.equal(result.getAttribute('aria-live'), 'polite')
+  release({ outcome: 'merged', head: H })
+  await settle()
+  assert.equal(saidIn(t), `Merged ${short(H)} into main.`)
+  const u = await open({ 'pr.get': mine(), 'changes.ask': () => new Promise(() => {}) })
+  await settle()
+  await button(bar(u), 'Ask the agent for changes').fire('click')
+  await typeIn(byTag(bar(u), 'textarea')[0]!, 'Rename it.')
+  void byTag(bar(u), 'form')[0]!.fire('submit')
+  await settle()
+  assert.equal(saidIn(u), 'Sending your request…')
+})
+
+test("own pull request: the notice, the checklist and Decide on name Merge, and never say it is on while it is off", async () => {
+  const OFF = "main merges through GitHub's merge queue. Tandem does not add to a queue: merge on GitHub."
+  const w = live(() => ({ pr: pr({ author: 'sample-reviewer', head: { sha: w.state.head, branch: 'share-rate-limit' } }), merging: { ...ONE, off: OFF }, requests: [], summary: summary({ headSha: w.state.head }) }))
+  const t = await open(w.answers)
+  await settle()
+  assert.ok(texts(t.root).includes('Check before you merge'))
+  w.state.head = NEW
+  prChanged(t.env, ref)
+  await probed()
+  assert.ok(texts(noteOf(t)).join('').includes('Merge and Ask the agent for changes wait until you refresh.'))
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  await button(noteOf(t), `Decide on ${short(NEW)}`).fire('click')
+  const note = texts(noteOf(t)).join('')
+  assert.ok(note.includes(`Ask the agent for changes is on for ${short(NEW)}. Merge stays off: ${OFF}`), note)
+  assert.ok(!note.includes('Merge and Ask the agent for changes are on'))
+  assert.equal(mergeBtn(t).disabled, true)
+})
+
+test('after a merge, text in the request box stays to copy or discard, and the focus rests on what was said', async () => {
+  const t = await open({ 'pr.get': mine(), 'merge.post': { outcome: 'merged', head: H } })
+  await settle()
+  await button(bar(t), 'Ask the agent for changes').fire('click')
+  await typeIn(byTag(bar(t), 'textarea')[0]!, 'Half a thought.')
+  mergeBtn(t).focus() // a click puts the focus on the button it lands on
+  await mergeBtn(t).fire('click')
+  await settle()
+  assert.equal(byTag(bar(t), 'textarea')[0]!.value, 'Half a thought.')
+  assert.ok(texts(bar(t)).includes('Your request for changes on #214, not sent: this pull request is merged.'))
+  assert.ok(button(bar(t), 'Discard'))
+  assert.ok(!byTag(bar(t), 'button').some((b) => b.textContent === 'Post request'))
+  assert.ok(t.doc.activeElement === byClass(bar(t), 'result')[0])
+})
+
+test('"Merge as" is off with the other controls, and the way chosen is kept over a Refresh', async () => {
+  const w = live(() => ({ pr: pr({ author: 'sample-reviewer', head: { sha: w.state.head, branch: 'share-rate-limit' } }), merging: SEVERAL, requests: [] }))
+  const t = await open({ ...w.answers, 'merge.post': (i: any) => ({ outcome: 'merged', head: i.headSha }) })
+  await settle()
+  const list = () => byTag(bar(t), 'select')[0]!
+  list().value = 'rebase'
+  await list().fire('change')
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(list().value, 'rebase', 'kept over a Refresh')
+  w.state.head = NEW
+  prChanged(t.env, ref)
+  await probed()
+  assert.equal(list().disabled, true, 'off while a newer head is known')
+})
+
+test('no way allowed (and no reason given): no way is sent and Merge is not available', async () => {
+  const t = await open({ 'pr.get': mine({ ways: [], checks: { failed: 0, running: 0, passed: 1 } }) })
+  await settle()
+  assert.equal(mergeBtn(t).disabled, true)
+  assert.ok(texts(bar(t)).includes('GitHub allows no way to merge this that Tandem can use. Merge on GitHub.'))
+  await mergeBtn(t).fire('click')
+  await settle()
+  assert.equal(merges(t).length, 0)
+})
+
+test('a refused second press keeps the commit named by the first: a later merge of another commit is still said', async () => {
+  let state: 'open' | 'merged' = 'open'
+  let headNow = H
+  let n = 0
+  const t = await open({
+    'pr.get': () => mine(ONE, { pr: pr({ author: 'sample-reviewer', state, head: { sha: headNow, branch: 'share-rate-limit' } }) }),
+    'merge.post': () => (n++ === 0 ? { outcome: 'pending' } : Promise.reject(new Error('This pull request is being merged.'))),
+  })
+  await settle()
+  await mergeBtn(t).fire('click')
+  await settle()
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  await mergeBtn(t).fire('click') // refused
+  await settle()
+  assert.equal(saidIn(t), 'This pull request is being merged.')
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(saidIn(t), `GitHub has not merged ${short(H)} yet. It may still go through.`)
+  headNow = NEW
+  state = 'merged'
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.ok(texts(t.root).join('').includes(`Merged ${short(NEW)}, not ${short(H)}: a push came in during the merge.`))
+})
+
+test('after pending, an open request does not hide the merge line: both are said, the merge first', async () => {
+  let pending = false
+  const t = await open({
+    'pr.get': () => mine(ONE, { requests: [{ headSha: H, at: 1, read: true }] }),
+    'merge.post': () => ((pending = true), { outcome: 'pending' }),
+  })
+  await settle()
+  await mergeBtn(t).fire('click')
+  await settle()
+  assert.ok(pending)
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(saidIn(t), `GitHub has not merged ${short(H)} yet. It may still go through. Asked the agent for changes at ${short(H)}. An agent has read it.`)
+})
+
+test("the answer to a merge never takes the focus from a box being typed in", async () => {
+  let release!: (v: unknown) => void
+  const t = await open({ 'pr.get': mine(), 'merge.post': () => new Promise((r) => (release = r)) })
+  await settle()
+  mergeBtn(t).focus()
+  void mergeBtn(t).fire('click')
+  await settle()
+  await byClass(t.root, 'line')[2]!.fire('click') // a line comment opened meanwhile
+  const area = byTag(byTag(t.root, 'table')[0]!, 'textarea')[0]!
+  area.focus()
+  await typeIn(area, 'still typing')
+  release({ outcome: 'merged', head: H })
+  await settle()
+  assert.equal(saidIn(t), `Merged ${short(H)} into main.`)
+  assert.ok(t.doc.activeElement === area, 'the keys still go where the person was typing')
+})
+
+test('once the host said merged, a Refresh that still reads it open does not say "has not merged", and nothing comes back on', async () => {
+  const t = await open({ 'pr.get': mine(), 'merge.post': { outcome: 'merged', head: H } })
+  await settle()
+  await mergeBtn(t).fire('click')
+  await settle()
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(saidIn(t), `GitHub said it merged ${short(H)} but still shows it open. Refresh again.`)
+  assert.equal(mergeBtn(t).disabled, true)
+  assert.equal(button(bar(t), 'Ask the agent for changes').disabled, true)
+})
+
+test('after "Decide on", choosing a way redraws the note: it no longer says Merge stays off', async () => {
+  const w = live(() => ({ pr: pr({ author: 'sample-reviewer', head: { sha: w.state.head, branch: 'share-rate-limit' } }), merging: SEVERAL, requests: [] }))
+  const t = await open(w.answers)
+  await settle()
+  w.state.head = NEW
+  prChanged(t.env, ref)
+  await probed()
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  await button(noteOf(t), `Decide on ${short(NEW)}`).fire('click')
+  assert.ok(texts(noteOf(t)).join('').includes('Merge stays off: Choose how to merge first.'))
+  const list = byTag(bar(t), 'select')[0]!
+  list.value = 'squash'
+  await list.fire('change')
+  const note = texts(noteOf(t)).join('')
+  assert.ok(note.includes(`Merge and Ask the agent for changes are on for ${short(NEW)}.`), note)
+  assert.equal(mergeBtn(t).disabled, false)
 })

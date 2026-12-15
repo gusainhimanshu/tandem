@@ -119,7 +119,6 @@ button.where { text-decoration: underline; text-underline-offset: 3px; }
 .decide > .acts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-left: auto; }
 .once { display: inline-flex; align-items: center; }
 .once .muted { display: inline-flex; gap: 6px; align-items: center; font-size: 12px; }
-.own { max-width: 40ch; font-size: 12px; }
 .at { font-size: 12px; font-family: var(--orca-font-mono, ui-monospace, monospace); }
 .result { flex-basis: 100%; text-align: right; overflow-wrap: anywhere; }
 .result:empty { display: none; }
@@ -137,6 +136,14 @@ html:has(.notice.changed.moved, .notice.changed:not(.none):not(.done)) { scroll-
 .decide .why:empty { display: none; }
 .told { display: inline-flex; gap: 8px; align-items: center; margin-left: 6px; }
 .result .btn.refresh { margin-left: 6px; }
+/* Your own pull request: where and how it merges, and the checks, beside Merge; the send-back's line to paste. */
+.mergeto { display: flex; flex-direction: column; gap: 2px; font-size: 12px; min-width: 0; max-width: 46ch; }
+.mergeto .into { display: inline-flex; flex-wrap: wrap; gap: 4px; align-items: center; overflow-wrap: anywhere; }
+.mergeto .way { display: inline-flex; gap: 6px; align-items: center; }
+.mergeto select { font: inherit; color: inherit; background: var(--orca-background); border: 1px solid var(--orca-input, var(--orca-border)); border-radius: var(--r); padding: 2px 6px; }
+.mergechecks.warn { color: var(--risk); font-weight: 600; }
+.decide .ask .hint { font-size: 12px; margin: 6px 0 0; }
+.result .paste { display: block; width: 100%; margin: 6px 0 0 auto; max-width: 72ch; resize: none; overflow-wrap: anywhere; text-align: left; field-sizing: content; min-height: 0; font: 12px var(--orca-font-mono, ui-monospace, monospace); color: inherit; background: var(--orca-background); border: 1px solid var(--orca-border); border-radius: var(--r); padding: 6px 8px; }
 
 .notice { margin-top: 12px; padding: 8px 12px; border-radius: var(--r); background: var(--orca-muted); overflow-wrap: anywhere; }
 .loose { margin-top: 18px; display: grid; gap: 10px; }

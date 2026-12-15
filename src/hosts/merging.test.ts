@@ -273,6 +273,11 @@ test("GitLab: a 405 with GitLab's own words keeps them; only a refusal with none
   await assert.rejects(gitlab(gl({ merge: json(405, {}), status: 'mergeable' }).transport).merge(glRef, H, 'merge'), /GitLab says it can be merged, but refused/)
 })
 
+test('GitLab: a 401 on the merge (this account may not merge here) keeps GitLab\'s words, and with none says so, never "can be merged"', async () => {
+  await assert.rejects(gitlab(gl({ merge: json(401, { message: 'You may not merge into main' }), status: 'mergeable' }).transport).merge(glRef, H, 'merge'), /401: You may not merge into main/)
+  await assert.rejects(gitlab(gl({ merge: json(401, {}), status: 'mergeable' }).transport).merge(glRef, H, 'merge'), (e: Error) => e.message === 'GitLab did not merge it. Your GitLab account may not merge here.')
+})
+
 test('GitLab: the version read before the merge failing is a refusal and sends nothing', async () => {
   const sent: Request[] = []
   const adapter = gitlab(async (r) => (sent.push(r), r.path === '/version' ? json(500) : json(200, { state: 'merged' })))
