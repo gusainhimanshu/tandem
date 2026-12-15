@@ -45,7 +45,7 @@ button { cursor: pointer; }
 .btn-secondary { background: var(--orca-secondary); color: var(--orca-secondary-foreground); }
 .btn-ghost { background: transparent; border-color: var(--orca-border); }
 .btn-ghost:hover { background: var(--orca-accent); filter: none; }
-.link { background: none; border: 0; padding: 0; color: inherit; text-decoration: underline; text-underline-offset: 3px; display: inline-flex; gap: 4px; align-items: center; }
+.link, .textbtn { background: none; border: 0; padding: 0; color: inherit; text-decoration: underline; text-underline-offset: 3px; display: inline-flex; gap: 4px; align-items: center; }
 .link .ico { width: 13px; height: 13px; }
 
 #app { max-width: 1190px; min-height: 100vh; display: flex; flex-direction: column; padding: 20px 24px 32px; }
@@ -56,7 +56,7 @@ button { cursor: pointer; }
 .head h1 { font-size: 20px; line-height: 1.3; font-weight: 600; letter-spacing: -0.01em; overflow-wrap: anywhere; }
 .head .num { color: var(--orca-muted-foreground); font-weight: 400; }
 .meta { color: var(--orca-muted-foreground); margin-top: 2px; overflow-wrap: anywhere; }
-.meta .link { color: var(--orca-foreground); margin-left: 4px; }
+.meta .link, .meta .textbtn { color: var(--orca-foreground); margin-left: 4px; }
 .desc { margin-top: 10px; max-width: 80ch; }
 .desc summary { cursor: pointer; font-weight: 600; width: max-content; }
 .desc p { margin-top: 6px; font-size: 14px; max-height: 24em; overflow: auto; }

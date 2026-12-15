@@ -8,7 +8,7 @@ import { test } from 'node:test'
 import { agentBody } from '../src/core/marker.ts'
 import { renderSummary } from '../src/core/review.ts'
 import { summaryProblem } from '../src/core/summary.ts'
-import { anchorFor, parsePointer, placeFor, readSummary, safeUrl, short, start, type Env } from './review.ts'
+import { anchorFor, changed as prChanged, parsePointer, placeFor, readSummary, REFRESH_WAIT_MS, safeUrl, short, start, type Env } from './review.ts'
 
 class FNode {
   childNodes: FNode[] = []
@@ -94,6 +94,7 @@ class FEl extends FNode {
   }
   focus() {
     this.doc.activeElement = this
+    for (const fn of this.listeners.focus ?? []) fn({ type: 'focus', target: this })
   }
   // A tiny tag parser: enough to turn markup into the elements and attributes a browser would make.
   set innerHTML(html: string) {
@@ -1294,4 +1295,125 @@ test("a summary comment nobody vouches for is an agent's, with neither its marke
   const shown = texts(t.root)
   assert.ok(shown.some((x) => x.includes('All [good].')))
   assert.ok(!shown.some((x) => /tandem:v1|data=|Nothing risky/.test(x)), shown.join('|'))
+})
+
+// ---- Refresh: on pr.changed for this pull request, or from the Refresh button. Nothing typed is lost. ----
+const NEW = 'n'.repeat(40)
+function changing(over: (head: string) => Record<string, unknown> = () => ({})) {
+  const state = { head: H, rows: rows as R[], fail: false }
+  const answers = {
+    'pr.get': () => {
+      if (state.fail) throw new Error('github.com answered 502.')
+      return get({ pr: pr({ head: { sha: state.head, branch: 'share-rate-limit' } }), ...over(state.head) })
+    },
+    'pr.file': () => ({ rows: state.rows }),
+    'verdict.post': () => { throw new Error('refused: the head moved since it was read.') },
+  }
+  return { state, answers }
+}
+const gets = (t: { calls: { name: string }[] }) => t.calls.filter((c) => c.name === 'pr.get').length
+const afterChange = () => new Promise((r) => setTimeout(r, REFRESH_WAIT_MS + 50)).then(settle)
+
+test('refresh on pr.changed: the bar names the new head, and an open comment box keeps its text and the focus', async () => {
+  const c = changing()
+  const t = await open(c.answers)
+  await byClass(t.root, 'line')[2]!.fire('click')
+  const area = byTag(t.root, 'textarea')[0]!
+  area.value = 'still typing'
+  await area.fire('input')
+  area.focus()
+  c.state.head = NEW
+  prChanged(t.env, ref)
+  await afterChange()
+  assert.equal(gets(t), 2)
+  assert.ok(texts(bar(t)).includes(`On ${short(NEW)}`), 'the bar names the new head')
+  assert.ok(!texts(bar(t)).includes(`On ${short(H)}`))
+  const now = byTag(t.root, 'textarea')
+  assert.equal(now.length, 1)
+  assert.notEqual(now[0], area, 'drawn anew')
+  assert.equal(now[0]!.value, 'still typing')
+  assert.equal(t.doc.activeElement, now[0], 'the focus is back in the box')
+  assert.equal(t.calls.filter((x) => x.name === 'comment.post').length, 0, 'nothing is sent by a refresh')
+})
+
+test('refresh: a draft whose line is gone at the new head is kept and shown as not placed', async () => {
+  const c = changing()
+  const t = await open(c.answers)
+  await byClass(t.root, 'line')[2]!.fire('click')
+  const area = byTag(t.root, 'textarea')[0]!
+  area.value = 'about the share route'
+  await area.fire('input')
+  c.state.head = NEW
+  c.state.rows = [rows[0]!, { kind: '+', newLine: 15, text: 'app.use(somethingElse())' }] as R[]
+  prChanged(t.env, ref)
+  await afterChange()
+  const apart = byClass(t.root, 'draft')
+  assert.equal(apart.length, 1)
+  assert.equal(byTag(apart[0]!, 'textarea')[0]!.value, 'about the share route')
+  assert.match(byTag(apart[0]!, 'label')[0]!.textContent, /not sent: that line changed or is gone/)
+  assert.equal(byClass(t.root, 'loose').find((x) => x.getAttribute('aria-labelledby') === 'loose-h')!.getAttribute('hidden'), null)
+})
+
+test('refresh keeps the "Ask for changes" text and its focus; the box is drawn again on the new bar', async () => {
+  const c = changing()
+  const t = await open(c.answers)
+  await button(bar(t), 'Ask for changes').fire('click')
+  const area = byTag(bar(t), 'textarea')[0]!
+  area.value = 'Please add a TTL first.'
+  await area.fire('input')
+  c.state.head = NEW
+  await button(t.root, 'Refresh').fire('click')
+  await settle()
+  const again = byTag(bar(t), 'textarea')[0]!
+  assert.equal(again.value, 'Please add a TTL first.')
+  assert.equal(t.doc.activeElement, again)
+  assert.ok(texts(bar(t)).includes(`On ${short(NEW)}`))
+  assert.equal(verdicts(t).length, 0)
+})
+
+test('pr.changed for another pull request is ignored; several in a row give one refresh', async () => {
+  const c = changing()
+  const t = await open(c.answers)
+  prChanged(t.env, { ...ref, number: 215 })
+  prChanged(t.env, { ...ref, path: 'acme-kitchen/other' })
+  await afterChange()
+  assert.equal(gets(t), 1)
+  prChanged(t.env, ref)
+  prChanged(t.env, ref)
+  prChanged(t.env, { ...ref, path: 'Acme-Kitchen/Kettle' })
+  await afterChange()
+  assert.equal(gets(t), 2)
+})
+
+test('after the AI review run finishes, pr.changed brings its summary into the risk block without reopening the tab', async () => {
+  let done = false
+  const t = await open({
+    'pr.get': () => get(done ? { summary: summary(), review: { state: 'done', risks: 1 } } : { review: { state: 'running' } }),
+    'pr.file': { rows },
+  })
+  assert.ok(texts(t.root).includes('AI review running. The summary appears here when it is done.'))
+  done = true
+  prChanged(t.env, ref)
+  await afterChange()
+  assert.ok(texts(t.root).includes('Share routes now run before the session.'), 'the risk is shown')
+  assert.ok(!texts(t.root).includes('AI review running. The summary appears here when it is done.'))
+})
+
+test('a refused verdict offers Refresh; a refresh that fails keeps the screen and says so', async () => {
+  const c = changing()
+  const t = await open(c.answers)
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  const refresh = byClass(bar(t), 'again')[0]!
+  c.state.head = NEW
+  c.state.fail = true
+  await byTag(refresh, 'button')[0]!.fire('click')
+  await settle()
+  assert.ok(texts(t.root).includes('Rate-limit public share links'), 'the old screen stays')
+  assert.match(byClass(t.root, 'refresh-failed')[0]!.textContent, /Could not refresh: github.com answered 502\./)
+  c.state.fail = false
+  await button(byClass(t.root, 'refresh-failed')[0]!, 'Try again').fire('click')
+  await settle()
+  assert.ok(texts(bar(t)).includes(`On ${short(NEW)}`))
+  assert.equal(byClass(t.root, 'refresh-failed').length, 0)
 })
