@@ -6,6 +6,8 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
 import { agentBody, personBody, readMarker, type AgentText } from '../core/marker.ts'
 import type { Anchor, Summary } from '../core/model.ts'
 import { renderSummary } from '../core/review.ts'
+import type { Deps } from '../core/deps.ts'
+import { createPulls } from '../handlers/pulls.ts'
 import { THREAD_PAGES } from './github.ts'
 import { gitlab } from './gitlab.ts'
 import { HostError, httpsTransport, type Request, type Response as Answer, type Transport } from './transport.ts'
@@ -324,6 +326,29 @@ test("files and size: without GitLab's own line counts (no GraphQL) the lines of
   const { files } = await gitlab(transport).files(ref)
   assert.deepEqual([files[0]!.additions, files[0]!.deletions], [2, 1])
   assert.deepEqual((await gitlab(transport).pullRequest(ref)).size, { files: 1, additions: 2, deletions: 1 })
+})
+
+test('a file list GitLab cannot give is shown as unreadable, with the reason, and the rest of the merge request still opens', async () => {
+  const storage = { get: async () => null, set: async () => {}, delete: async () => {}, keys: async () => [] }
+  const deps = { storage, log: () => {}, now: () => 0, workspaces: async () => [], settings: { get: async () => undefined } } as unknown as Deps
+  const late = () => { throw new HostError('GET gitlab.com failed: no answer') }
+  const cases: [string, Record<string, unknown>, () => unknown, RegExp][] = [
+    ['too large (555)', {}, () => answer(555), /diffs answered 555/],
+    ['a fork that is gone (404)', { source_project_id: null }, () => answer(404), /diffs answered 404/],
+    ['no answer in time', {}, late, /no answer/],
+    ['not prepared yet', { diff_refs: null, changes_count: null }, () => [], /has not prepared the diff/]
+  ]
+  for (const [name, over, diffs, why] of cases) {
+    for (const graph of ['answers', 'fails']) {
+      const { transport } = one(over, (_r, path) =>
+        path === `${M}/diffs` ? diffs() : path === `${M}/discussions` ? [{ id: 'd', notes: [note(1)] }] : path === '/user' ? ME : path === '/../graphql' && graph === 'fails' ? answer(500) : undefined
+      )
+      const got = await createPulls(deps, async () => gitlab(transport)).get({ ref })
+      assert.deepEqual([got.files, got.complete], [[], false], name)
+      assert.match(got.filesProblem ?? '', why, name)
+      assert.deepEqual([got.pr.state, got.threads.length], ['open', 1], name)
+    }
+  }
 })
 
 test('pages: a full page with no next-page header is not taken for the last one', async () => {

@@ -267,7 +267,8 @@ export const gitlab: MakeAdapter = (transport: Transport): HostAdapter => {
       for (const r of reviewers) verdicts.set(username(r?.user), r?.state === 'requested_changes' ? 'changes_requested' : 'none')
       // Approvals are read from their own list: it drops those a push took back, and has people who are no reviewers.
       for (const a of Array.isArray(approvals?.approved_by) ? approvals.approved_by : []) verdicts.set(username(a?.user), 'approved')
-      const counts = stats ?? (await adapter.files(ref)).files
+      // A list that cannot be read is files()'s to report: it must not keep the merge request from opening.
+      const counts = stats ?? (await adapter.files(ref).then((l) => l.files, () => []))
       const startSha = str(mr?.diff_refs?.start_sha)
       return {
         ref: { kind: 'gitlab', host: ref.host, path: ref.path, number: ref.number },
@@ -284,7 +285,7 @@ export const gitlab: MakeAdapter = (transport: Transport): HostAdapter => {
         ...(startSha ? { startSha } : {}),
         reviewers: [...verdicts].map(([login, verdict]) => ({ login, verdict })),
         size: {
-          files: counts.length,
+          files: counts.length || parseInt(str(mr?.changes_count), 10) || 0,
           additions: counts.reduce((sum, f) => sum + f.additions, 0),
           deletions: counts.reduce((sum, f) => sum + f.deletions, 0)
         }
@@ -294,6 +295,7 @@ export const gitlab: MakeAdapter = (transport: Transport): HostAdapter => {
     async files(ref) {
       const path = mrPath(ref)
       const [list, mr, stats] = await Promise.all([all(`${path}/diffs`), get(path), diffStats(ref)])
+      if (!mr?.diff_refs?.head_sha) throw new HostError('GitLab has not prepared the diff of this merge request yet. Try again in a moment.')
       const counted = new Map(stats?.map((s) => [s.path, s]))
       const files = list.map((f): ChangedFile => {
         const file: ChangedFile = {
