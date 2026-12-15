@@ -28,7 +28,7 @@ Automatic reviews are off in this version. The **Review automatically** setting 
 ## What each host needs
 
 - **GitHub:** `gh` signed in, or a token. A fine-grained token needs Pull requests read and write, Contents read and Issues read. Not GitHub Enterprise Server.
-- **GitLab:** `glab` signed in, or a token with the `api` scope. https only. GitLab 19.3 or newer to post; an older one can only be read. A self-hosted GitLab is added in the panel with its address; after that, `glab` signed in to it is enough.
+- **GitLab:** `glab` signed in, or a token with the `api` scope. https only. GitLab 19.3 or newer to post; an older one can only be read (gitlab.com is not affected). Older versions run quick actions from text Tandem could not test against, so the floor stays until they are tested live. A self-hosted GitLab is added in the panel with its address; after that, `glab` signed in to it is enough.
 - **Bitbucket Cloud:** always an API token plus your Atlassian account email. Not Bitbucket Server. The waiting list covers only repositories open in Orca.
 
 A token you give Tandem is kept in Orca's secret store. On Linux without a keychain it is kept in memory only, and Tandem asks for it again after each restart.
