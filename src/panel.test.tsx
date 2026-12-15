@@ -435,7 +435,7 @@ test('a waiting list that was not read whole says so, and never "none is waiting
 
 test('the Connect form says per host what the token must allow', async () => {
   panel = await mount(panelModule, { host: host({}, []) })
-  assert.ok(panel.find({ text: /Pull requests read and write, Contents read and Issues read/ }))
+  assert.ok(panel.find({ text: /Pull requests read and write, Contents read and write \(to merge\), Commit statuses read \(to show checks\) and Issues read/ }))
   await panel.select({ label: 'Host kind' }, 'gitlab')
   assert.ok(panel.find({ text: /needs the api scope; read_api cannot post/ }))
   await panel.select({ label: 'Host kind' }, 'bitbucket')

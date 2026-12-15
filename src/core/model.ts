@@ -60,3 +60,11 @@ export type Summary = {
 // A review run's state as the screens show it (prs.list rows, pr.get, review.run).
 export type ReviewState = { state: 'queued' | 'running' | 'done' | 'failed'; risks?: number; why?: string }
 export type Row = { ref: PullRequestRef; title: string; updatedAt: number; review?: ReviewState }
+
+// Merging your own pull request (task 15, docs/architecture.md "Your own pull request"). ways: what this repository
+// allows for this target branch (one on GitLab); suggested: the host's own pick among them; off: why Tandem does not
+// merge this one at all (a merge queue or train, ways that could not be read).
+export type Checks = { failed: number; running: number; passed: number } | { problem: string }
+export type Merging = { ways: { id: string; words: string }[]; suggested?: string; checks: Checks; off?: string }
+// merged: only when the host's answer says so; head is the commit it names as merged. pending: the host has not said.
+export type MergeOutcome = { outcome: 'merged'; head: string } | { outcome: 'pending' }

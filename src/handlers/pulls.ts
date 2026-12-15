@@ -6,7 +6,8 @@ import type { Deps, Workspace } from '../core/deps.ts'
 import { parsePatch } from '../core/diff.ts'
 import { allowanceUntil, repoKey, switchesOn, switchOn } from '../core/policy.ts'
 import { readMarker } from '../core/marker.ts'
-import type { ChangedFile, HostKind, PullRequest, PullRequestRef, Repo, ReviewState, Row, Summary, Thread } from '../core/model.ts'
+import type { ChangedFile, HostKind, Merging, PullRequest, PullRequestRef, Repo, ReviewState, Row, Summary, Thread } from '../core/model.ts'
+import { openRequests } from '../core/actions.ts'
 import { repoFromRemote } from '../core/repos.ts'
 import { runKey } from '../core/review.ts'
 import { nextCheckAt } from '../core/triggers.ts'
@@ -37,6 +38,10 @@ declare module 'orca' {
         review?: ReviewState
         agentsMayApprove: boolean
         allowanceUntil?: number
+        // Only on your own open pull request, and only in the answer to the tab (task 15). chosen: the way last used here
+        // through Tandem if still allowed, else the host's suggestion. requests: the open send-backs, newest last.
+        merging?: Merging & { chosen?: string }
+        requests?: { headSha: string; at: number; read: boolean }[]
       }
     }
     'pr.file': {
@@ -524,12 +529,49 @@ async function hideFromGit(deps: Deps, cwd: string): Promise<void> {
   await appendFile(exclude, `${bytes.length === 0 || bytes.at(-1) === 0x0a ? '' : '\n'}/.tandem/\n`)
 }
 
+// Heads whose complete file list was served to the person's tab, in memory: Merge needs one (task 15). Written only by
+// the tab's pr.get below, never by pulls.get, which an agent's tandem_get_pull_request also calls. Empty after a restart.
+const shown = new Set<string>()
+const shownKey = (ref: PullRequestRef, head: string) => `${repoKey(ref)}#${ref.number}@${head}`
+export const wasShown = (ref: PullRequestRef, head: string): boolean => shown.has(shownKey(ref, head))
+export const forgetShown = (ref: PullRequestRef, head: string): void => void shown.delete(shownKey(ref, head))
+export const wayKey = (repo: Repo) => `mergeWay:${repoKey(repo)}`
+const HOST_NAMES: Record<HostKind, string> = { github: 'GitHub', gitlab: 'GitLab', bitbucket: 'Bitbucket' }
+
+// pr.get as the person's tab asks it: notes what it was served, and on your own open pull request adds how it may be
+// merged and the open send-backs.
+export function forTab(deps: Deps, pulls: Pick<ReturnType<typeof createPulls>, 'get'>, adapterFor: (repo: Repo) => Promise<HostAdapter>) {
+  return async (input: unknown) => {
+    const answer = await pulls.get(input)
+    const { pr } = answer
+    const ref = checkRef(input)
+    const whole = answer.complete && answer.filesProblem === undefined
+    if (whole) shown.add(shownKey(ref, pr.head.sha))
+    if (pr.state !== 'open') await openRequests(deps, ref, pr, false) // a closed pull request's requests end here
+    if (pr.state !== 'open' || pr.author === '' || pr.author !== answer.me) return answer
+    const host = HOST_NAMES[ref.kind]
+    const merging: Merging & { chosen?: string } = await (await adapterFor(ref)).merging(ref, pr).catch((error) => {
+      const why = error instanceof HostError ? error.message : `${host} gave no reason.`
+      return { ways: [], checks: { problem: why }, off: `Tandem could not read how this pull request may be merged: ${why}` }
+    })
+    if (!whole && !merging.off)
+      merging.off = answer.filesProblem === undefined
+        ? `Too many files to show here, so Tandem does not merge this one. Merge on ${host}.`
+        : 'The changed files of this commit were not all read, so there is nothing to merge yet. Refresh.'
+    const last = await deps.storage.get(wayKey(ref)).catch(() => null)
+    const chosen = [last, merging.suggested].find((way) => typeof way === 'string' && merging.ways.some((w) => w.id === way))
+    if (typeof chosen === 'string') merging.chosen = chosen
+    const requests = (await openRequests(deps, ref, pr, false)).map((r) => ({ headSha: r.headSha, at: r.at, read: r.readAtHead !== undefined }))
+    return { ...answer, merging, requests }
+  }
+}
+
 export function register(orca: OrcaWorkerApi, deps: Deps): void {
   const focused = async () => (await orca.host.call('workspace.readContext', {}))?.workspaceId
   const pulls = createPulls(deps, (repo) => authFor(deps).adapter(repo), focused, undefined, (workspaceId) => orca.host.call('workspace.open', { workspaceId }))
   orca.panels.handle('prs.list', async () => ({ ...(await pulls.list()), ...toolsOff() }))
   orca.panels.handle('review.open', (input) => pulls.open(input))
-  orca.panels.handle('pr.get', (input) => pulls.get(input))
+  orca.panels.handle('pr.get', forTab(deps, pulls, (repo) => authFor(deps).adapter(repo)))
   orca.panels.handle('pr.file', async (input) => {
     const answer = await pulls.file(input)
     return bytesOf(answer) <= ANSWER_BYTES ? answer : { rows: [], notShown: "Not shown: this file's diff is too long for Orca to pass on. Open it on the host." }

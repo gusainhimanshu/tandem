@@ -4,7 +4,7 @@ import type { Json } from '../core/deps.ts'
 import { parsePatch } from '../core/diff.ts'
 import { readMarker } from '../core/marker.ts'
 import type { ChangedFile, Comment, PullRequestRef, Repo, Row, Thread, Verdict } from '../core/model.ts'
-import type { HostAdapter, MakeAdapter, OpenPull } from './adapter.ts'
+import { countChecks, type HostAdapter, type MakeAdapter, type OpenPull } from './adapter.ts'
 import { CONTEXT, THREAD_PAGES } from './github.ts'
 import { HostError, type Request, type Response, type Transport } from './transport.ts'
 
@@ -129,6 +129,33 @@ const asNumber = (version: string): number => {
 }
 // By transport, which auth.ts keeps for as long as a sign-in lasts, while an adapter is made for every call.
 const versions = new WeakMap<Transport, Promise<number>>()
+
+// The project's one way to merge (merge_method), in the bar's words.
+const METHODS: Record<string, string> = { merge: 'a merge commit', rebase_merge: 'a merge commit, with the branch up to date first', ff: 'a fast-forward' }
+// What GitLab's detailed_merge_status means, said after a refusal that came with no text (docs/domain.md).
+const WHY_NOT: Record<string, string> = {
+  draft_status: 'It is a draft.',
+  ci_must_pass: 'Its pipeline must pass first.',
+  ci_still_running: 'Its pipeline is still running.',
+  not_approved: 'It needs an approval first.',
+  requested_changes: 'A reviewer asked for changes.',
+  discussions_not_resolved: 'All threads must be resolved first.',
+  conflict: 'It has conflicts with the target branch.',
+  need_rebase: 'The branch must be rebased first.',
+  merge_request_blocked: 'Another merge request blocks it.',
+  not_open: 'It is not open.',
+  merge_time: 'It may not be merged before a set time.',
+  commits_status: 'Its source branch is missing or has no commits.',
+  checking: 'GitLab is still working out whether it can merge. Try again shortly.',
+  unchecked: 'GitLab is still working out whether it can merge. Try again shortly.',
+  preparing: 'GitLab is still working out whether it can merge. Try again shortly.',
+  approvals_syncing: 'GitLab is still working out whether it can merge. Try again shortly.',
+  mergeable: 'GitLab says it can be merged, but refused. Try again.'
+}
+export function whyNotMerged(status: unknown): string {
+  const value = typeof status === 'string' && /^[a-z_]{1,60}$/.test(status) ? status : 'unknown'
+  return Object.hasOwn(WHY_NOT, value) ? WHY_NOT[value]! : `GitLab will not merge it: ${value}.`
+}
 
 export const gitlab: MakeAdapter = (transport: Transport): HostAdapter => {
   // This GitLab's version, or a refusal if it is older than OLDEST or cannot be read. Only a good answer is kept.
@@ -470,6 +497,40 @@ export const gitlab: MakeAdapter = (transport: Transport): HostAdapter => {
       })
       if (!reviewers.some((r) => r?.user?.username === me && r.state === 'requested_changes'))
         throw new HostError('Your text was posted, but GitLab lists no change request from this account. An author often cannot make one. Its activity log may still say you requested changes.', 403)
+    },
+
+    // One way: the project's method, with the merge request's own squash setting (squash_on_merge says what will happen).
+    async merging(ref, pr) {
+      const [project, mr] = await Promise.all([get(projectPath(ref)), get(mrPath(ref))])
+      const method = str(project?.merge_method)
+      const ways = Object.hasOwn(METHODS, method) ? [{ id: method, words: METHODS[method]! + (mr?.squash_on_merge === true ? ', squashed first' : '') }] : []
+      const pipeline = mr?.head_pipeline
+      // The head pipeline, if it is the head's: one pipeline, counted as one check.
+      const checks = !pipeline || str(pipeline.sha) !== pr.head.sha ? { failed: 0, running: 0, passed: 0 } : countChecks([{ state: pipeline.status }])
+      const off = project?.merge_trains_enabled === true
+        ? `${pr.base.branch} merges through GitLab's merge queue. Tandem does not add to a queue: merge on GitLab.`
+        : ways.length === 0 ? `GitLab names a way to merge that Tandem does not know (${/^[a-z_]{1,40}$/.test(method) ? method : 'none'}). Merge on GitLab.` : undefined
+      return { ways, checks, ...(off ? { off } : {}) }
+    },
+
+    // Only the head goes with it (409 if it moved): the project's method and the merge request's squash setting apply, and
+    // nothing about the source branch, waiting for a pipeline or auto-merge is sent. A refusal with no text gets its reason
+    // from detailed_merge_status.
+    async merge(ref, headSha, way) {
+      const path = mrPath(ref)
+      if (!SHA.test(headSha)) throw new HostError('refused: not a commit SHA')
+      if (!Object.hasOwn(METHODS, way)) throw new HostError('refused: not a way to merge on GitLab')
+      let answer: any
+      try {
+        answer = (await send({ method: 'PUT', path: `${path}/merge`, body: { sha: headSha } })).json
+      } catch (error) {
+        if (!(error instanceof HostError)) throw error
+        if (error.code === 'timeout') return { outcome: 'pending' }
+        if (error.status < 400 || error.status >= 500 || error.status === 429 || !error.message.endsWith(`answered ${error.status}`)) throw error
+        const status = await get(path).then((m) => m?.detailed_merge_status, () => undefined)
+        throw new HostError(`GitLab did not merge it. ${whyNotMerged(status)}`, error.status)
+      }
+      return answer?.state === 'merged' ? { outcome: 'merged', head: headSha } : { outcome: 'pending' }
     },
 
     async canWrite() {

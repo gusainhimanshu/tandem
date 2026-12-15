@@ -1,8 +1,8 @@
 // The Bitbucket Cloud adapter (task 12). Calls are the ones docs/domain.md names. A person is their account_id
 // everywhere (me, a comment's author, a reviewer): nicknames are neither unique nor fixed.
 import type { Json } from '../core/deps.ts'
-import type { Anchor, ChangedFile, Comment, PullRequest, PullRequestRef, Repo, Row, Verdict } from '../core/model.ts'
-import type { HostAdapter, MakeAdapter, OpenPull } from './adapter.ts'
+import type { Anchor, ChangedFile, Checks, Comment, PullRequest, PullRequestRef, Repo, Row, Verdict } from '../core/model.ts'
+import { countChecks, type HostAdapter, type MakeAdapter, type OpenPull } from './adapter.ts'
 import { CONTEXT } from './github.ts'
 import { HostError, type Request, type Transport } from './transport.ts'
 
@@ -89,6 +89,17 @@ const VERDICTS: Record<string, Verdict> = { approved: 'approved', changes_reques
 const STATUSES: Record<string, ChangedFile['status']> = { added: 'added', removed: 'deleted', renamed: 'renamed' }
 
 // Bitbucket's own words for a refusal, on one line, at most 300 characters.
+// A target branch's merge strategies, in the bar's words. One Tandem has no words for is not offered.
+const STRATEGIES: Record<string, string> = {
+  merge_commit: 'a merge commit',
+  squash: 'one squashed commit',
+  fast_forward: 'a fast-forward',
+  squash_fast_forward: 'one squashed commit, fast-forwarded',
+  rebase_fast_forward: 'a rebase, fast-forwarded',
+  rebase_merge: 'a rebase, then a merge commit'
+}
+export const STATUS_PAGES = 2 // of 100 build statuses
+
 function refusal(text: string): string {
   try {
     const words = str(JSON.parse(text)?.error?.message).replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 300)
@@ -377,6 +388,47 @@ export const bitbucket: MakeAdapter = (transport: Transport): HostAdapter => {
     async requestChanges(ref, headSha, text) {
       if (typeof text !== 'string' || text.trim() === '') throw new HostError('refused: asking for changes needs text')
       await verdict(ref, headSha, 'request-changes', text)
+    },
+
+    // The target branch's strategies and its default, and the pull request's build statuses. A queue cannot be seen here.
+    async merging(ref, pr) {
+      const branch = await get(`${repoPath(ref)}/refs/branches/${pr.base.branch.split('/').map(encodeURIComponent).join('/')}`)
+      const listed = Array.isArray(branch?.merge_strategies) ? branch.merge_strategies : []
+      const ways = Object.keys(STRATEGIES).filter((id) => listed.includes(id)).map((id) => ({ id, words: STRATEGIES[id]! }))
+      const suggested = str(branch?.default_merge_strategy)
+      const checks: Checks = await pages(`${prPath(ref)}/statuses?pagelen=100`, STATUS_PAGES).then(
+        ({ items, done }) => (done ? countChecks(items.map((s) => ({ state: s?.state }))) : { problem: `More than ${STATUS_PAGES * 100} build statuses: Tandem did not count them all.` }),
+        (error) => ({ problem: error instanceof HostError ? error.message : 'Bitbucket gave no reason.' })
+      )
+      const off = ways.length === 0 ? `Bitbucket lists no way to merge into ${pr.base.branch} that Tandem knows. Merge on Bitbucket.` : undefined
+      return { ways, ...(ways.some((w) => w.id === suggested) ? { suggested } : {}), checks, ...(off ? { off } : {}) }
+    },
+
+    // Bitbucket takes no commit: the answer names what it merged, by 12 characters, made whole where it can be. 202 (slow
+    // or queued), 555 (its timeout) and no answer are "has not said". Nothing about the branch is sent.
+    async merge(ref, headSha, way) {
+      if (!SHA.test(headSha)) throw new HostError('refused: not a commit SHA')
+      if (!Object.hasOwn(STRATEGIES, way)) throw new HostError('refused: not a way to merge on Bitbucket')
+      const response = await transport({ method: 'POST', path: `${prPath(ref)}/merge`, body: { merge_strategy: way } }).catch((error) => {
+        if (error instanceof HostError && error.code === 'timeout') return null
+        throw error
+      })
+      if (response === null || response.status === 202 || response.status === 555) return { outcome: 'pending' }
+      if (response.status < 200 || response.status > 299) {
+        const words = [400, 403, 405, 409, 422].includes(response.status) ? refusal(response.body) : ''
+        throw new HostError(`Bitbucket POST ${prPath(ref)}/merge answered ${response.status}${words}`, response.status)
+      }
+      let pr: any
+      try {
+        pr = JSON.parse(response.body)
+      } catch {
+        return { outcome: 'pending' }
+      }
+      if (pr?.state !== 'MERGED') return { outcome: 'pending' }
+      const short = str(pr?.source?.commit?.hash)
+      if (/^[0-9a-f]{7,64}$/.test(short) && headSha.startsWith(short)) return { outcome: 'merged', head: headSha }
+      const head = await whole(ref, short, prPath(ref)).catch(() => short)
+      return { outcome: 'merged', head: head || short || 'unknown' }
     },
 
     // README and docs/*.md at the target branch's commit, so a pull request cannot rewrite its own context. Bitbucket has

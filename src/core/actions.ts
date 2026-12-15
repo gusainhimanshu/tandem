@@ -4,8 +4,8 @@ import type { HostAdapter } from '../hosts/adapter.ts'
 import { HostError } from '../hosts/transport.ts'
 import { parsePatch } from './diff.ts'
 import { agentBody, personBody, readMarker, type AgentText } from './marker.ts'
-import type { Actor, Anchor, ChangedFile, Comment, PullRequest, PullRequestRef, Repo } from './model.ts'
-import type { Deps } from './deps.ts'
+import type { Actor, Anchor, ChangedFile, Comment, MergeOutcome, PullRequest, PullRequestRef, Repo } from './model.ts'
+import type { Deps, Json } from './deps.ts'
 import { repoKey, takeAgentPermission } from './policy.ts'
 
 export const MAX_BODY = 65_536 // GitHub's limit, on the body as sent (UTF-16 units, never fewer than GitHub's characters)
@@ -77,6 +77,97 @@ export function createActions(adapterFor: (repo: Repo) => Promise<HostAdapter>, 
 }
 
 export type Actions = ReturnType<typeof createActions>
+
+// ---- Your own pull request: Merge and send back (task 15) ----
+
+export const MAX_REQUESTS = 5
+// A person's request for the agent, kept in the worker: the text as typed, the head it was asked at, and the head at which
+// an agent was first given it. Changed only inside the per-pull-request queue.
+export type Request = { headSha: string; at: number; text: string; readAtHead?: string }
+export const requestKey = (ref: PullRequestRef) => `request:${repoKey(ref)}#${ref.number}`
+
+// A request ends when the pull request is not open, or when its head moved after an agent was given it.
+const ended = (pr: PullRequest, r: Request) => pr.state !== 'open' || (r.readAtHead !== undefined && r.readAtHead !== pr.head.sha)
+
+async function readRequests(deps: Pick<Deps, 'storage'>, ref: PullRequestRef): Promise<Request[]> {
+  const value = await deps.storage.get(requestKey(ref))
+  return Array.isArray(value) ? (value as Request[]).filter((r) => r && typeof r.text === 'string' && typeof r.headSha === 'string' && typeof r.at === 'number') : []
+}
+
+// The open requests at `pr` (just read). Ended ones are deleted here, so nothing brings them back. serve: an agent is being
+// given them now, so the head it read is noted on each. In the queue, so a request added meanwhile is never lost.
+export function openRequests(deps: Pick<Deps, 'storage'>, ref: PullRequestRef, pr: PullRequest, serve: boolean): Promise<Request[]> {
+  return oneAtATime(ref, async () => {
+    const all = await readRequests(deps, ref)
+    const open = all.filter((r) => !ended(pr, r)).map((r) => (serve && r.readAtHead === undefined ? { ...r, readAtHead: pr.head.sha } : r))
+    const changed = open.length !== all.length || open.some((r, i) => r.readAtHead !== all[i]?.readAtHead)
+    if (changed) await (open.length === 0 ? deps.storage.delete(requestKey(ref)) : deps.storage.set(requestKey(ref), open as unknown as Json))
+    return open
+  })
+}
+
+// Merge's checks other than the host's own: the pull request read again, open, opened by the signed-in account, at the
+// head the person named, and that head's whole file list served to the person's tab.
+async function ownAtHead(adapter: HostAdapter, ref: PullRequestRef, expectedHead: string) {
+  if (typeof expectedHead !== 'string' || expectedHead === '') throw refused('name the head on screen')
+  const [pr, me] = await Promise.all([adapter.pullRequest(ref), adapter.me()])
+  if (pr.state !== 'open') throw refused(`This pull request is ${pr.state}.`)
+  if (pr.author === '' || pr.author !== me) throw refused('Tandem merges and sends back only pull requests you opened. Do this one on the host.')
+  if (pr.head.sha !== expectedHead) throw refused('The pull request changed since it was read. Refresh and look again.')
+  return pr
+}
+
+// The only caller of HostAdapter.merge. It takes no actor: its only caller is the person's merge.post. It reads neither
+// the per-repository switch nor an allowance. `gate`: the caller's time limit; once it has run out nothing is sent, and
+// `sent` says whether the merge call went out (then a late answer is "has not said", never "not merged").
+export function merge(
+  adapterFor: (repo: Repo) => Promise<HostAdapter>,
+  ref: PullRequestRef,
+  expectedHead: string,
+  way: string,
+  shown: (head: string) => boolean,
+  gate: { late: boolean; sent: boolean } = { late: false, sent: false }
+): Promise<MergeOutcome> {
+  return oneAtATime(ref, async () => {
+    const adapter = await adapterFor(ref)
+    const pr = await ownAtHead(adapter, ref, expectedHead)
+    if (!shown(expectedHead)) throw refused('The changed files of this commit were not all read, so there is nothing to merge yet. Refresh.')
+    const merging = await adapter.merging(ref, pr)
+    if (merging.off) throw refused(merging.off)
+    if (typeof way !== 'string' || !merging.ways.some((w) => w.id === way)) throw refused('This repository no longer allows that way to merge. Refresh.')
+    if (gate.late) throw refused('Tandem took too long to check this pull request, so nothing was sent. Try again.')
+    gate.sent = true
+    return adapter.merge(ref, expectedHead, way)
+  })
+}
+
+// The person's send-back: their comment on the host (the built line, a blank line, the text as typed), then the request
+// kept for an agent. Nothing is kept for a fork's pull request. Refused before anything is posted when it cannot be done.
+export function sendBack(
+  deps: Pick<Deps, 'storage' | 'now'>,
+  adapterFor: (repo: Repo) => Promise<HostAdapter>,
+  ref: PullRequestRef,
+  expectedHead: string,
+  typed: unknown
+): Promise<{ comment: Comment; kept: boolean; why?: string }> {
+  if (typeof typed !== 'string' || typed.trim() === '') return Promise.reject(refused('say what the agent should change'))
+  return oneAtATime(ref, async () => {
+    const adapter = await adapterFor(ref)
+    const pr = await ownAtHead(adapter, ref, expectedHead)
+    const all = await readRequests(deps, ref)
+    const open = all.filter((r) => !ended(pr, r))
+    if (open.length >= MAX_REQUESTS) throw refused('Five requests are already waiting for an agent on this pull request.')
+    const text = textOf({ kind: 'person' }, `Asked the agent for changes at ${expectedHead.slice(0, 7)}, through Tandem:\n\n${typed}`)
+    const comment = await adapter.comment(ref, null, text)
+    if (pr.fromFork) return { comment, kept: false }
+    try {
+      await deps.storage.set(requestKey(ref), [...open, { headSha: expectedHead, at: deps.now(), text: typed }] as unknown as Json)
+      return { comment, kept: true }
+    } catch (error) {
+      return { comment, kept: false, why: error instanceof Error ? error.message : 'storage failed' }
+    }
+  })
+}
 
 // A person's typed body, or an agent's plain text made safe (marker.ts). Measured on what is sent: making
 // text safe makes it longer, and nothing is ever cut.

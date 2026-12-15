@@ -27,7 +27,7 @@ Automatic reviews are off in this version. The **Review automatically** setting 
 
 ## What each host needs
 
-- **GitHub:** `gh` signed in, or a token. A fine-grained token needs Pull requests read and write, Contents read and Issues read. Not GitHub Enterprise Server.
+- **GitHub:** `gh` signed in, or a token. A fine-grained token needs Pull requests read and write, Contents read and write (write is for merging), Commit statuses read (to show a commit's checks) and Issues read. Not GitHub Enterprise Server.
 - **GitLab:** `glab` signed in, or a token with the `api` scope. https only. GitLab 19.3 or newer to post; an older one can only be read (gitlab.com is not affected), because older versions were not tested. A self-hosted GitLab is added in the panel with its address; after that, `glab` signed in to it is enough. A self-hosted GitLab has never been tried live; only gitlab.com was.
 - **Bitbucket Cloud:** always an API token plus your Atlassian account email. The token needs `read:pullrequest:bitbucket`, `write:pullrequest:bitbucket`, `read:repository:bitbucket` and `read:user:bitbucket` (write does not include read). Not Bitbucket Server. The waiting list covers only repositories open in Orca.
 

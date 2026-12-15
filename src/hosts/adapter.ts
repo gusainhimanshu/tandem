@@ -1,6 +1,6 @@
 // The HostAdapter interface (docs/architecture.md, "One model, three hosts"). Every call is the one
 // named for that host in docs/domain.md; host quirks stay inside the adapter that has them.
-import type { Anchor, ChangedFile, Comment, PullRequest, PullRequestRef, Repo, Row, Thread } from '../core/model.ts'
+import type { Anchor, ChangedFile, Comment, Merging, MergeOutcome, PullRequest, PullRequestRef, Repo, Row, Thread } from '../core/model.ts'
 import type { Transport } from './transport.ts'
 
 // headSha as the host's list gives it: Bitbucket's has 12 characters.
@@ -33,6 +33,12 @@ export interface HostAdapter {
   editComment(ref: PullRequestRef, id: string, body: string): Promise<void>
   approve(ref: PullRequestRef, headSha: string, note?: string): Promise<void> // called only by actions.approve, right after it re-read the head
   requestChanges(ref: PullRequestRef, headSha: string, body: string): Promise<void>
+  // How this pull request may be merged, as the host says now: read for your own open pull request by pr.get, and again by
+  // actions.merge. `pr` is the pull request just read, for its target branch and head.
+  merging(ref: PullRequestRef, pr: PullRequest): Promise<Merging>
+  // Called only by actions.merge, right after it re-read everything. The host is given the head where it takes one. Never
+  // sends anything about the branch, waiting for checks or an override. A write with no answer is { outcome: 'pending' }.
+  merge(ref: PullRequestRef, headSha: string, way: string): Promise<MergeOutcome>
   // Throws the refusal every write would meet on this host, so that a review is not run for nothing. Absent: nothing to ask.
   canWrite?(): Promise<void>
   context(ref: PullRequestRef): Promise<{
@@ -44,3 +50,18 @@ export interface HostAdapter {
 }
 
 export type MakeAdapter = (transport: Transport) => HostAdapter
+
+// Check states of every host, written lower case without '_' (GitHub's IN_PROGRESS, Bitbucket's INPROGRESS). A state in
+// neither list (failure, error, timed out, cancelled, stopped, action required, GitHub's STARTUP_FAILURE, STALE and
+// COMPLETED, and any other) is counted as failed, never as passed: "all passed" is said only when each one is known to have passed.
+const RUNNING = new Set('pending queued inprogress waiting expected created manual running preparing scheduled waitingforresource'.split(' '))
+const PASSED = new Set('success successful neutral skipped'.split(' '))
+export function countChecks(states: { state: unknown; count?: unknown }[]): { failed: number; running: number; passed: number } {
+  const out = { failed: 0, running: 0, passed: 0 }
+  for (const { state, count = 1 } of states) {
+    const n = Number.isSafeInteger(count) && (count as number) > 0 ? (count as number) : 0
+    const s = typeof state === 'string' ? state.toLowerCase().replace(/_/g, '') : ''
+    out[PASSED.has(s) ? 'passed' : RUNNING.has(s) ? 'running' : 'failed'] += n // FAILED and every unknown state
+  }
+  return out
+}
