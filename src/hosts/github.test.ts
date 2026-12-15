@@ -297,3 +297,39 @@ test('a comment on the whole pull request is posted with no head check, by desig
   await github(transport).comment(ref, null, 'All.')
   assert.deepEqual(sent.map((r) => [r.method, r.path]), [['POST', '/repos/fixture-owner/fixture-repo/issues/7/comments']])
 })
+
+test("pullRequestsForBranches: names only as variables; a fork's is left out; a name with more than a page, or with an error of its own, is not answered and costs the others nothing", async () => {
+  const pr = (number: number, login: string | null) => ({ number, title: 'T', updatedAt: '2026-01-01T00:00:00Z', headRefOid: H, headRepositoryOwner: login === null ? null : { login } })
+  const lists: Record<string, unknown> = {
+    mine: { pageInfo: { hasNextPage: false }, nodes: [pr(1, 'Fixture-Owner'), pr(2, 'someone'), pr(3, null)] },
+    main: { pageInfo: { hasNextPage: true }, nodes: [pr(4, 'someone')] },
+    bad: null
+  }
+  const { transport, sent } = fake((r) => {
+    const { variables } = r.body as { variables: Record<string, string> }
+    const said = (branch: string) => (branch in lists ? lists[branch] : { pageInfo: { hasNextPage: false }, nodes: [] })
+    return { errors: [{ path: ['repository', 'b2'] }], data: { repository: Object.fromEntries(Object.entries(variables).filter(([k]) => /^b\d+$/.test(k)).map(([k, branch]) => [k, said(branch)])) } }
+  })
+  const odd = 'x"){id}}#'
+  const found = await github(transport).pullRequestsForBranches!(ref, ['mine', 'main', 'bad', odd])
+  assert.equal(sent.length, 1)
+  assert.deepEqual([...found].map(([b, l]) => [b, l.map((p) => p.ref.number)]), [['mine', [1]], [odd, []]])
+  assert.ok(!(sent[0]!.body as { query: string }).query.includes(odd))
+  for (const bad of [{ errors: [{}] }, { errors: [{}], data: { repository: null } }, { data: { repository: null } }, undefined]) await assert.rejects(github(fake(() => bad).transport).pullRequestsForBranches!(ref, ['a']), /GitHub/)
+})
+
+test('pullRequestsForBranches: a null with an error is never "no pull request": that branch is left open; an error that names no branch leaves all open', async () => {
+  const page = { hasNextPage: false }
+  const own = { number: 1, title: 'T', updatedAt: '2026-01-01T00:00:00Z', headRefOid: H, headRepositoryOwner: { login: 'fixture-owner' } }
+  const ask = async (errors: unknown, b0: unknown[]) => {
+    const found = await github(fake(() => ({ ...(errors ? { errors } : {}), data: { repository: { b0: { pageInfo: page, nodes: b0 }, b1: { pageInfo: page, nodes: [own] } } } })).transport).pullRequestsForBranches!(ref, ['a', 'b'])
+    return [...found].map(([b, l]) => [b, l.length])
+  }
+  const at = (...rest: unknown[]) => [{ path: ['repository', 'b0', 'nodes', 0, ...rest] }]
+  const ownerless = { ...own, headRepositoryOwner: null }
+  assert.deepEqual(await ask(at(), [null]), [['b', 1]])
+  assert.deepEqual(await ask(at('headRepositoryOwner'), [ownerless]), [['b', 1]])
+  assert.deepEqual(await ask(null, [null]), [['b', 1]])
+  assert.deepEqual(await ask(null, [ownerless]), [['a', 0], ['b', 1]], 'no error: a deleted fork')
+  for (const errors of [[{ message: 'x' }], [{ path: ['repository'] }], { message: 'x' }, [...at(), {}]]) assert.deepEqual(await ask(errors, [own]), [])
+})

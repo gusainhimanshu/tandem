@@ -854,6 +854,11 @@ function render(env: Env, ref: PullRequestRef, loaded: Loaded): Node[] {
   const riskyFile = (path: string) => risks.some((b) => b.where!.path === path)
   const ordered = [...files].sort((a, b) => Number(riskyFile(b.path)) - Number(riskyFile(a.path)))
 
+  // The worker cut a long comment, and its text says so: the rest is one press away.
+  const rest = (c: Comment) => {
+    const url = c.cut ? safeUrl(c.url, ref.host) : null
+    return url ? h('p', {}, h('button', { class: 'link', type: 'button', onclick: () => void env.openExternal(url) }, 'Open the whole comment', icon('external'))) : null
+  }
   // A comment: an agent's is the labelled teal band; anything else is a bubble with the account name.
   const note = (c: Comment) => {
     const when = h('span', { title: c.createdAt }, ago(c.createdAt, now()))
@@ -862,7 +867,7 @@ function render(env: Env, ref: PullRequestRef, loaded: Loaded): Node[] {
       const parts = agentParts(c.body).map((p) =>
         p.kind === 'text' ? h('p', { class: 'text' }, p.text) : h('div', { class: 'code' }, p.kind === 'suggestion' ? h('p', { class: 'muted' }, 'Suggested change') : null, h('pre', { class: 'mono' }, p.text)),
       )
-      return h('div', { class: 'agent' }, h('div', { class: 'band' }, icon('agent'), `Agent · ${c.agent}`, h('span', { class: 'when' }, when)), h('div', { class: 'body' }, ...parts))
+      return h('div', { class: 'agent' }, h('div', { class: 'band' }, icon('agent'), `Agent · ${c.agent}`, h('span', { class: 'when' }, when)), h('div', { class: 'body' }, ...parts, rest(c)))
     }
     const mine = c.login === me
     return h(
@@ -874,6 +879,7 @@ function render(env: Env, ref: PullRequestRef, loaded: Loaded): Node[] {
         { class: 'bubble' },
         h('div', { class: 'who' }, h('b', {}, c.login), h('span', {}, mine ? 'you' : h('span', { title: 'Not marked by Tandem: a person or an agent' }, 'unknown'), ' · ', when)),
         body,
+        rest(c),
       ),
     )
   }

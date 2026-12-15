@@ -1,0 +1,67 @@
+{
+  "pagelen": 50,
+  "values": [
+    {
+      "id": 8,
+      "source": {
+        "branch": {
+          "name": "feature/widgets"
+        },
+        "commit": {
+          "type": "commit",
+          "hash": "333333333333"
+        },
+        "repository": {
+          "type": "repository",
+          "full_name": "fixture-owner/fixture-repo"
+        }
+      },
+      "destination": {
+        "branch": {
+          "name": "main"
+        },
+        "commit": {
+          "type": "commit",
+          "hash": "222222222222"
+        },
+        "repository": {
+          "type": "repository",
+          "full_name": "fixture-owner/fixture-repo"
+        }
+      },
+      "title": "Pull 8",
+      "updated_on": "2026-01-01T00:00:00+00:00"
+    },
+    {
+      "id": 7,
+      "source": {
+        "branch": {
+          "name": "feature/widgets"
+        },
+        "commit": {
+          "type": "commit",
+          "hash": "111111111111"
+        },
+        "repository": {
+          "type": "repository",
+          "full_name": "fixture-owner/fixture-repo"
+        }
+      },
+      "destination": {
+        "branch": {
+          "name": "main"
+        },
+        "commit": {
+          "type": "commit",
+          "hash": "222222222222"
+        },
+        "repository": {
+          "type": "repository",
+          "full_name": "fixture-owner/fixture-repo"
+        }
+      },
+      "title": "Pull 7",
+      "updated_on": "2026-01-01T00:00:00+00:00"
+    }
+  ]
+}

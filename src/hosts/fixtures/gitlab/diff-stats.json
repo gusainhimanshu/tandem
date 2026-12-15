@@ -1,6 +1,13 @@
 {
   "data": {
     "project": {
+      "mergeRequests": {
+        "pageInfo": { "hasNextPage": false },
+        "nodes": [
+          { "iid": "8", "title": "Pull 8", "updatedAt": "2026-01-01T00:00:00Z", "sourceBranch": "feature/widgets", "diffHeadSha": "3333333333333333333333333333333333333333", "sourceProjectId": 500, "targetProjectId": 500 },
+          { "iid": "7", "title": "Pull 7", "updatedAt": "2026-01-01T00:00:00Z", "sourceBranch": "feature/widgets", "diffHeadSha": "1111111111111111111111111111111111111111", "sourceProjectId": 500, "targetProjectId": 500 }
+        ]
+      },
       "mergeRequest": {
         "diffStats": [
           {
