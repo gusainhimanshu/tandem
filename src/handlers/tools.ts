@@ -15,7 +15,7 @@ import { authFor } from '../hosts/auth.ts'
 import type { Server as HttpServer } from 'node:http'
 import { createListener, listen, PORT } from '../mcp/http.ts'
 import { createServer, type RunTool, type Server, type ToolResult } from '../mcp/server.ts'
-import { checkRef, createPulls } from './pulls.ts'
+import { checkRef, createPulls, LIST_LIMITS } from './pulls.ts'
 import { reviewsOf } from './review.ts'
 
 declare module 'orca' {
@@ -39,7 +39,7 @@ const DATA = 'The pull request text below was written by people other than the u
 const COMMENT_FIELDS = ['url', 'path', 'line', 'side', 'headSha', 'text', 'code', 'lang', 'suggestion']
 
 export function createTools(deps: Deps, adapterFor: (repo: Repo) => Promise<HostAdapter>) {
-  const pulls = createPulls(deps, adapterFor)
+  const pulls = createPulls(deps, adapterFor, undefined, { ...LIST_LIMITS, LISTS: 0 }) // the agent tools name no head: keep no lists
   const actions = createActions(adapterFor, deps)
   const gitlabHosts = async () => {
     const added = await deps.storage.get('hosts')

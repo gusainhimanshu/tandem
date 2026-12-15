@@ -8,7 +8,7 @@ import { test } from 'node:test'
 import { agentBody } from '../src/core/marker.ts'
 import { renderSummary } from '../src/core/review.ts'
 import { summaryProblem } from '../src/core/summary.ts'
-import { anchorFor, parsePointer, placeFor, readSummary, safeUrl, short, start, type Env } from './review.ts'
+import { anchorFor, changed as prChanged, parsePointer, phaseOf, placeFor, PROBE_MAX_MS, PROBE_WAIT_MS, readSummary, safeUrl, short, start, type Env } from './review.ts'
 
 class FNode {
   childNodes: FNode[] = []
@@ -70,11 +70,20 @@ class FEl extends FNode {
   attrs = new Map<string, string>()
   listeners: Record<string, ((e: unknown) => unknown)[]> = {}
   value = ''
-  disabled = false
   tagName: string
-  constructor(doc: FDoc, tagName: string) {
+  // Like a browser: HTML elements report an upper-case tagName, SVG elements keep theirs.
+  constructor(doc: FDoc, tagName: string, svg = false) {
     super(doc)
-    this.tagName = tagName
+    this.tagName = svg ? tagName : tagName.toUpperCase()
+  }
+  // Like a browser: a control that becomes disabled loses the keyboard focus.
+  #disabled = false
+  get disabled() {
+    return this.#disabled
+  }
+  set disabled(v: boolean) {
+    this.#disabled = v
+    if (v && this.doc.activeElement === this) this.doc.activeElement = null
   }
   setAttribute(k: string, v: string) {
     this.attrs.set(k, String(v))
@@ -92,8 +101,15 @@ class FEl extends FNode {
     const e = { type, target: this, isComposing: false, ctrlKey: false, metaKey: false, preventDefault() {}, ...init }
     await Promise.all((this.listeners[type] ?? []).map((fn) => fn(e)))
   }
-  focus() {
-    this.doc.activeElement = this
+  selectionStart = 0
+  selectionEnd = 0
+  setSelectionRange(a: number, b: number) {
+    this.selectionStart = a
+    this.selectionEnd = b
+  }
+  // Like a browser: a disabled control cannot take the focus.
+  focus(_options?: { preventScroll?: boolean }) {
+    if (!this.disabled) this.doc.activeElement = this
   }
   // A tiny tag parser: enough to turn markup into the elements and attributes a browser would make.
   set innerHTML(html: string) {
@@ -123,7 +139,7 @@ class FDoc {
     return e
   }
   createElementNS(_ns: string, tag: string) {
-    return new FEl(this, tag)
+    return new FEl(this, tag, true)
   }
   createTextNode(data: string) {
     return new FText(this, data)
@@ -133,7 +149,7 @@ class FDoc {
 const els = (n: FNode): FEl[] => n.childNodes.flatMap((c) => (c instanceof FEl ? [c, ...els(c)] : []))
 const texts = (n: FNode): string[] => n.childNodes.flatMap((c) => (c instanceof FText ? [c.data] : texts(c)))
 const byClass = (n: FNode, cls: string) => els(n).filter((e) => (e.getAttribute('class') ?? '').split(' ').includes(cls))
-const byTag = (n: FNode, tag: string) => els(n).filter((e) => e.tagName === tag)
+const byTag = (n: FNode, tag: string) => els(n).filter((e) => e.tagName.toLowerCase() === tag)
 const button = (n: FNode, text: string | RegExp) => {
   const b = byTag(n, 'button').find((e) => (typeof text === 'string' ? e.textContent === text : text.test(e.textContent)))
   assert.ok(b, `a button ${text}`)
@@ -150,9 +166,10 @@ const ALLOWED = new Set(['div', 'section', 'header', 'h1', 'h2', 'h3', 'p', 'spa
 function unsafe(root: FNode): string[] {
   const out: string[] = []
   for (const e of els(root)) {
-    if (!ALLOWED.has(e.tagName)) out.push(`<${e.tagName}>`)
-    if (e.tagName === 'svg' && e.getAttribute('class') !== 'ico') out.push('an svg that is not an icon')
-    for (const k of e.attrs.keys()) if (/^on|^href$|^src$|^style$|^srcdoc$/i.test(k)) out.push(`${k}= on <${e.tagName}>`)
+    const tag = e.tagName.toLowerCase()
+    if (!ALLOWED.has(tag)) out.push(`<${tag}>`)
+    if (tag === 'svg' && e.getAttribute('class') !== 'ico') out.push('an svg that is not an icon')
+    for (const k of e.attrs.keys()) if (/^on|^href$|^src$|^style$|^srcdoc$/i.test(k)) out.push(`${k}= on <${tag}>`)
   }
   return out
 }
@@ -185,7 +202,7 @@ const comment = (id: string, login: string, body: string, agent?: string) => ({ 
 const anchorAt = (side: 'new' | 'old', line: number, path = 'server/app.ts') => ({ path, side, ...(side === 'new' ? { newLine: line } : { oldLine: line }), headSha: 'h'.repeat(40), baseSha: 'b'.repeat(40) })
 
 type Answers = Record<string, unknown>
-async function open(answers: Answers = {}, opts: { pointer?: string } = {}) {
+async function open(answers: Answers = {}, opts: { pointer?: string; noWait?: boolean } = {}) {
   const doc = new FDoc()
   const root = doc.createElement('main')
   const calls: { name: string; input: any }[] = []
@@ -209,7 +226,8 @@ async function open(answers: Answers = {}, opts: { pointer?: string } = {}) {
     openExternal: async (url) => void opened.push(url),
     now: () => Date.parse('2026-12-14T12:00:00Z'),
   }
-  await start(env)
+  if (opts.noWait) void start(env)
+  else await start(env)
   return { doc, root, calls, opened, env }
 }
 
@@ -252,7 +270,7 @@ test('host text stays text everywhere it reaches the page: no markup, no script 
   byTag(t.root, 'textarea')[0].value = 'first'
   await byTag(t.root, 'form')[0].fire('submit')
   await tick()
-  assert.equal(byClass(t.root, 'err')[0].textContent, `Not sent: ${HOSTILE} Your text is kept. Reload the pull request`)
+  assert.equal(byClass(t.root, 'err')[0].textContent, `Not sent: ${HOSTILE} Your text is kept. Refresh`)
   assert.deepEqual(unsafe(t.root), [], 'after the refusal')
   await byTag(t.root, 'form')[0].fire('submit')
   await tick()
@@ -407,7 +425,7 @@ test('head moved: the comment is refused with the reason, and the text is kept',
   assert.equal(err.getAttribute('role'), 'alert')
   assert.match(err.textContent, /new commits since this tab opened/)
   assert.equal(byTag(t.root, 'textarea')[0].value, 'please add a TTL')
-  assert.ok(button(t.root, 'Reload the pull request'))
+  assert.ok(button(byClass(t.root, 'err')[0]!, 'Refresh'), 'the way on is Refresh, beside the refusal')
 })
 
 test('threads: agent band, your bubble, unknown for an unmarked other, under their lines; marker hidden', async () => {
@@ -544,7 +562,7 @@ test('drafts: refused, Reload, sent, Reload again: one post, and the sent text n
   await t.send('server/app.ts')
   assert.deepEqual(t.where(), ['server/app.ts:new line 15=please add a TTL'], 'kept in its box after the refusal')
   t.state.post = 'ok'
-  await button(t.root, 'Reload the pull request').fire('click')
+  await button(byClass(t.root, 'err').at(-1)!, 'Refresh').fire('click')
   await settle()
   assert.deepEqual(t.where(), ['server/app.ts:new line 15=please add a TTL'])
   await t.send('server/app.ts')
@@ -553,7 +571,7 @@ test('drafts: refused, Reload, sent, Reload again: one post, and the sent text n
   await t.type('server/app.ts', 0, 'other')
   await byTag(t.root, 'form').at(-1)!.fire('submit')
   await settle()
-  await button(t.root, 'Reload the pull request').fire('click')
+  await button(byClass(t.root, 'err').at(-1)!, 'Refresh').fire('click')
   await settle()
   assert.deepEqual(t.where(), ['server/app.ts:new line 14=other'])
   assert.deepEqual(t.posts.map((p) => p.body), ['please add a TTL', 'please add a TTL', 'other'], 'refused, sent, refused: nothing twice')
@@ -577,15 +595,14 @@ test('drafts: a reload that fails, then Try again: each draft shown exactly once
   assert.deepEqual(t.posts, [])
 })
 
-test('drafts: the line moved (same text, the only such row): it follows the text, and sends to the new line', async () => {
+test('drafts: the line moved to another number: never followed; listed as not placed, nothing sent', async () => {
   const t = draftTab({ 'server/app.ts': APP })
   await t.load()
-  await t.type('server/app.ts', 2, 'moved with it')
+  await t.type('server/app.ts', 2, 'about this line')
   t.state.files = { 'server/app.ts': [APP[0]!, { kind: '+', newLine: 15, text: 'app.use(cors())' }, APP[1]!, { ...APP[2]!, newLine: 16 }] }
   await t.load()
-  assert.deepEqual(t.where(), ['server/app.ts:new line 16=moved with it'])
-  await t.send('server/app.ts')
-  assert.deepEqual(t.posts, [{ path: 'server/app.ts', side: 'new', oldLine: undefined, newLine: 16, body: 'moved with it' }])
+  assert.deepEqual(t.where(), ['apart=about this line'])
+  assert.deepEqual(t.posts, [])
 })
 
 test('drafts: the line changed under the same number: listed apart, with no Comment button; nothing posted to the new code', async () => {
@@ -615,14 +632,14 @@ test('drafts: the line is gone, or the file is gone: listed apart', async () => 
   assert.deepEqual(t.posts, [])
 })
 
-test('drafts: two drafts whose rows now share one line: one goes back on it, the other is listed apart', async () => {
+test('drafts: two drafts whose text now sits on one other line: neither follows it; both listed apart', async () => {
   const t = draftTab({ 'server/redis.ts': REDIS })
   await t.load()
   await t.type('server/redis.ts', 0, 'first')
   await t.type('server/redis.ts', 2, 'second')
   t.state.files = { 'server/redis.ts': [{ kind: '+', newLine: 5, text: '}' }] }
   await t.load()
-  assert.deepEqual(t.where(), ['server/redis.ts:new line 5=first', 'apart=second'])
+  assert.deepEqual(t.where(), ['apart=first', 'apart=second'])
   assert.deepEqual(t.posts, [])
 })
 
@@ -781,7 +798,8 @@ test("the host's refusal is shown as it is, and Approve works again after it", a
   await button(bar(t), 'Approve').fire('click')
   await settle()
   const result = byClass(bar(t), 'result')[0]!
-  assert.equal(result.textContent, why)
+  assert.equal(byTag(result, 'span')[0]!.textContent, why)
+  assert.ok(button(result, 'Refresh'), 'Refresh sits beside the refusal')
   assert.equal(result.getAttribute('role'), 'alert')
   assert.equal(button(bar(t), 'Approve').disabled, false)
 })
@@ -807,7 +825,7 @@ test('the risk block: risks with their lines, risky file first and marked in wor
   assert.equal(items[0]!.getAttribute('class'), 'risky')
   assert.ok(items[0]!.textContent.includes('server/app.ts') && items[0]!.textContent.includes('risky, '))
   // The risky line: amber row with an icon and the words "Risky line".
-  const risky = byClass(t.root, 'risky').filter((e) => e.tagName === 'tr')
+  const risky = byClass(t.root, 'risky').filter((e) => e.tagName.toLowerCase() === 'tr')
   assert.equal(risky.length, 1)
   assert.ok(risky[0]!.textContent.includes('Risky line 15'))
   await button(field, 'server/app.ts:15').fire('click')
@@ -931,7 +949,7 @@ test('a risk at position 20 of 30 bullets is shown, and no green line is drawn',
   assert.ok(texts(t.root).includes('The only risk'))
   assert.ok(!texts(t.root).includes('Nothing risky found'))
   assert.equal(byTag(t.root, 'dd').length, 7, 'the other bullets are capped at 7')
-  assert.equal(byClass(t.root, 'risky').filter((e) => e.tagName === 'tr').length, 1, 'its line is marked')
+  assert.equal(byClass(t.root, 'risky').filter((e) => e.tagName.toLowerCase() === 'tr').length, 1, 'its line is marked')
   const r = readSummary(summary({ bullets }))!
   assert.equal(r.risks.length, 1)
   assert.equal(r.others.length, 7)
@@ -978,7 +996,7 @@ test('own pull request: Approve and Ask for changes stay, the host\'s refusal is
   await button(bar(t), 'Approve').fire('click')
   await settle()
   assert.deepEqual(verdicts(t).map((c) => c.input), [{ ref, verdict: 'approve', headSha: H }])
-  assert.equal(byClass(bar(t), 'result')[0]!.textContent, why)
+  assert.equal(byTag(byClass(bar(t), 'result')[0]!, 'span')[0]!.textContent, why)
   const anchor = await postFrom(t, byClass(t.root, 'line')[2]!, 'still commenting')
   assert.deepEqual(anchor, { path: 'server/app.ts', side: 'new', newLine: 15, ...shas })
 })
@@ -1043,18 +1061,18 @@ test("a risk's sentence is never squeezed by its link: the sentence is a block, 
   for (const [name, s, tag] of [['this head', risky(), 'button'], ['another head', risky({ headSha: 'a'.repeat(40) }), 'span']] as const) {
     const t = await open({ 'pr.get': get({ summary: s }) })
     const [first, second] = byTag(byClass(t.root, 'risks')[0]!, 'li')
-    assert.deepEqual(first!.childNodes.map((c) => (c as FEl).tagName), ['p', 'p'], `${name}: two blocks`)
+    assert.deepEqual(first!.childNodes.map((c) => (c as FEl).tagName.toLowerCase()), ['p', 'p'], `${name}: two blocks`)
     const [sentence, under] = first!.childNodes as FEl[]
     assert.equal(sentence!.getAttribute('class'), 'text')
     assert.equal(sentence!.textContent, 'Share routes now run before the session.', `${name}: the sentence alone in the first block`)
     assert.equal(under!.childNodes.length, 1)
     const link = under!.childNodes[0] as FEl
-    assert.equal(link.tagName, tag, name)
+    assert.equal(link.tagName.toLowerCase(), tag, name)
     assert.equal(link.getAttribute('class'), 'where mono')
     assert.equal(link.getAttribute('title'), `${path}:15`, `${name}: the whole path is in the title`)
     assert.equal(link.textContent, `${path.slice(0, 24)}…${path.slice(-35)}:15`, `${name}: shortened in the middle`)
     assert.ok(link.textContent.length <= 64 && link.textContent.endsWith('index.ts:15'))
-    assert.deepEqual(second!.childNodes.map((c) => (c as FEl).tagName), ['p'], `${name}: a risk with no link is its sentence only`)
+    assert.deepEqual(second!.childNodes.map((c) => (c as FEl).tagName.toLowerCase()), ['p'], `${name}: a risk with no link is its sentence only`)
   }
   // A short path is shown whole. An astral character is never cut in half.
   let t = await open({ 'pr.get': get({ summary: summary() }) })
@@ -1294,4 +1312,980 @@ test("a summary comment nobody vouches for is an agent's, with neither its marke
   const shown = texts(t.root)
   assert.ok(shown.some((x) => x.includes('All [good].')))
   assert.ok(!shown.some((x) => /tandem:v1|data=|Nothing risky/.test(x)), shown.join('|'))
+})
+
+// ---- Refresh. The tab never redraws on its own; only the person's Refresh does, and it loses nothing. ----
+const NEW = 'n'.repeat(40)
+// A worker whose answers can be held: `hold.get` / `hold.post` / `hold.verdict` make the next such call wait.
+function live(over: () => Record<string, unknown> = () => ({})) {
+  const state = { head: H, rows: rows as R[], fail: false, refuse: false }
+  const hold: Record<string, boolean> = {}
+  const held: (() => void)[] = []
+  const wait = (name: string) => (hold[name] ? new Promise<void>((r) => held.push(r)) : Promise.resolve())
+  const answers = {
+    'pr.get': async () => {
+      await wait('get')
+      if (state.fail) throw new Error('github.com answered 502.')
+      return get({ pr: pr({ head: { sha: state.head, branch: 'share-rate-limit' } }), ...over() })
+    },
+    'pr.file': () => ({ rows: state.rows }),
+    'comment.post': async (i: any) => (await wait('post'), comment('c9', 'sample-reviewer', i.body)),
+    'verdict.post': async () => {
+      await wait('verdict')
+      if (state.refuse) throw new Error('refused: the head moved since it was read.')
+      return { ok: true }
+    },
+  }
+  return { state, hold, held, answers, release: async () => (held.splice(0).forEach((r) => r()), settle()) }
+}
+const gets = (t: { calls: { name: string }[] }) => t.calls.filter((c) => c.name === 'pr.get').length
+const probed = () => new Promise((r) => setTimeout(r, PROBE_WAIT_MS + 50)).then(settle)
+const noteOf = (t: { root: FNode }) => byClass(t.root, 'changed')[0]!
+const header = (t: { root: FNode }) => byTag(t.root, 'header')[0]!
+const typeIn = async (area: FEl, text: string) => {
+  area.value = text
+  area.selectionStart = area.selectionEnd = text.length
+  await area.fire('input')
+}
+
+test('rule 1: pr.changed shows a notice and nothing else moves; a moved head says so', async () => {
+  const w = live()
+  const t = await open(w.answers)
+  const before = [header(t), byTag(t.root, 'article')[0], bar(t)]
+  assert.match(noteOf(t).getAttribute('class')!, /none/, 'no notice at first')
+  prChanged(t.env, ref)
+  await probed()
+  assert.equal(noteOf(t).textContent, 'This pull request changed. Refresh')
+  const same = () => [header(t), byTag(t.root, 'article')[0], bar(t)].every((n, i) => n === before[i])
+  assert.ok(same(), 'the same screen: nothing redrawn')
+  w.state.head = NEW
+  prChanged(t.env, ref)
+  await probed()
+  assert.match(noteOf(t).textContent, new RegExp(`^New commits since you opened this: ${short(H)} → ${short(NEW)}\\.`))
+  assert.ok(texts(bar(t)).includes(`On ${short(H)}`), 'the bar still names the head on screen')
+  assert.ok(same())
+  prChanged(t.env, { ...ref, number: 215 })
+  await probed()
+  assert.equal(gets(t), 3, 'another pull request is ignored')
+})
+
+test('rule 2: a push while reading, then Approve, sends nothing for the new head; after Refresh it names the new head', async () => {
+  const w = live()
+  const t = await open(w.answers)
+  w.state.head = NEW
+  prChanged(t.env, ref)
+  await probed()
+  assert.equal(button(bar(t), 'Approve').disabled, true)
+  assert.equal(button(bar(t), 'Ask for changes').disabled, true)
+  assert.equal(byClass(bar(t), 'why')[0]!.textContent, `New commits (${short(NEW)}): refresh to see them before you decide.`)
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  assert.equal(verdicts(t).length, 0)
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.ok(texts(bar(t)).includes(`On ${short(NEW)}`))
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  assert.equal(verdicts(t).length, 0, 'drawn, but not yet looked at: a press on Approve right after the swap does nothing')
+  await button(noteOf(t), `Decide on ${short(NEW)}`).fire('click')
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  assert.deepEqual(verdicts(t).map((c) => c.input.headSha), [NEW], 'only after the person drew the new head and said they looked')
+})
+
+test('rule 3: typing during a Refresh keeps every key, the caret and the focus; an empty open box survives', async () => {
+  const w = live()
+  const t = await open(w.answers)
+  await byClass(t.root, 'line')[2]!.fire('click')
+  const area = byTag(t.root, 'textarea')[0]!
+  await byClass(t.root, 'line')[0]!.fire('click') // a second box, still empty
+  area.focus()
+  w.hold.get = true
+  await button(header(t), 'Refresh').fire('click')
+  assert.equal(button(header(t), 'Refreshing…').getAttribute('aria-disabled'), 'true', 'it shows that it is working, and keeps the focus (not disabled)')
+  await typeIn(area, 'hello world')
+  area.setSelectionRange(5, 5) // the caret in the middle
+  w.hold.get = false
+  await w.release()
+  const boxes = byTag(t.root, 'textarea')
+  assert.ok(boxes.find((b) => b.value === 'hello world') !== area, 'drawn anew')
+  const now = boxes.find((b) => b.value === 'hello world')!
+  assert.equal(boxes.length, 2, 'the empty box is still open')
+  assert.ok(t.doc.activeElement === now, 'the focus is back in the box')
+  assert.deepEqual([now.selectionStart, now.selectionEnd], [5, 5])
+  assert.equal(noteOf(t).textContent, `Refreshed. Still at ${short(H)}.`)
+})
+
+test('rule 3: Refresh waits while a comment or a verdict is being sent (tester I and J); their results stay on screen', async () => {
+  const w = live()
+  const t = await open(w.answers)
+  w.hold.verdict = true
+  await button(bar(t), 'Approve').fire('click')
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.match(header(t).textContent, /Refresh waits until your comment or verdict has been sent\./)
+  assert.equal(gets(t), 1, 'nothing was read, nothing redrawn')
+  await w.release()
+  assert.equal(byTag(byClass(bar(t), 'result')[0]!, 'span')[0]!.textContent, `Approved at ${short(H)}.`)
+  w.hold.post = true
+  await byClass(t.root, 'line')[2]!.fire('click')
+  await typeIn(byTag(t.root, 'textarea')[0]!, 'sent once')
+  void byTag(t.root, 'form')[0]!.fire('submit')
+  await settle()
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(gets(t), 1)
+  await w.release()
+  assert.equal(byTag(t.root, 'textarea').length, 0, 'the box became the posted comment')
+  assert.ok(texts(t.root).includes('sent once'))
+  assert.equal(t.calls.filter((c) => c.name === 'comment.post').length, 1)
+})
+
+test('rule 3: a failed Refresh leaves the screen exactly as it was, with a way to try again', async () => {
+  const w = live()
+  const t = await open(w.answers)
+  const before = [...t.root.childNodes]
+  w.state.fail = true
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.ok([...t.root.childNodes].every((n, i) => n === before[i]) && t.root.childNodes.length === before.length, 'the same nodes')
+  assert.ok(!texts(t.root).includes('Loading diff…'))
+  assert.match(header(t).textContent, /Could not refresh: github\.com answered 502\./)
+  w.state.fail = false
+  w.state.head = NEW
+  await button(header(t), 'Try again').fire('click')
+  await settle()
+  assert.ok(texts(bar(t)).includes(`On ${short(NEW)}`))
+})
+
+test('rule 4 (tester K): a draft on new line 15 whose text moved to line 17 stays unplaced and is never sent there', async () => {
+  const w = live()
+  const t = await open(w.answers)
+  await byClass(t.root, 'line')[2]!.fire('click')
+  await typeIn(byTag(t.root, 'textarea')[0]!, 'about line 15')
+  w.state.head = NEW
+  w.state.rows = [rows[0]!, { kind: '+', newLine: 15, text: 'a()' }, { kind: '+', newLine: 16, text: 'b()' }, { ...rows[2]!, newLine: 17 }] as R[]
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  const apart = byClass(t.root, 'draft')
+  assert.equal(apart.length, 1)
+  assert.equal(byTag(apart[0]!, 'textarea')[0]!.value, 'about line 15')
+  assert.deepEqual(byTag(apart[0]!, 'button').map((b) => b.textContent), ['Discard'], 'no way to send it from there')
+  assert.equal(t.calls.filter((c) => c.name === 'comment.post').length, 0)
+})
+
+test('rule 5 and 6: a finished run shows the notice (the risk block waits for Refresh); an event during the first load is not dropped', async () => {
+  let done = false
+  let held = 0
+  let release = () => {}
+  const t = await open({
+    'pr.get': async () => {
+      if (!held++) await new Promise<void>((r) => (release = r)) // only the first load is held
+      return get(done ? { summary: summary(), review: { state: 'done', risks: 1 } } : { review: { state: 'running' } })
+    },
+    'pr.file': { rows },
+  }, { noWait: true })
+  await settle()
+  prChanged(t.env, ref) // during the first load
+  release()
+  await settle()
+  done = true
+  await probed()
+  assert.ok(texts(t.root).includes('AI review running. The summary appears here when it is done.'), 'not redrawn on its own')
+  assert.equal(noteOf(t).textContent, 'This pull request changed. Refresh')
+  const pressed = button(noteOf(t), 'Refresh')
+  pressed.focus() // a click focuses the button in a browser
+  await pressed.fire('click')
+  await settle()
+  assert.ok(texts(t.root).includes('Share routes now run before the session.'))
+  assert.ok(t.doc.activeElement === button(header(t), 'Refresh'), 'the focus moves from the gone notice button to the header one')
+})
+
+test('rule 6: ticked checks survive a Refresh at the same head, and reset at a new head', async () => {
+  const w = live(() => ({ summary: summary({ headSha: w.state.head }) }))
+  const t = await open(w.answers)
+  const boxes = () => byTag(t.root, 'input').filter((i) => i.getAttribute('type') === 'checkbox')
+  ;(boxes()[0] as any).checked = true
+  await boxes()[0]!.fire('change')
+  assert.equal(byClass(t.root, 'left')[0]!.textContent, '1 check left')
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal((boxes()[0] as any).checked, true)
+  assert.equal(byClass(t.root, 'left')[0]!.textContent, '1 check left')
+  w.state.head = NEW
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal((boxes()[0] as any).checked, false)
+  assert.equal(byClass(t.root, 'left')[0]!.textContent, '2 checks left')
+})
+
+// ---- Fix round 2: one rule for the verdict controls, and a Refresh that loses nothing. ----
+const notice = (t: { root: FNode }) => byClass(t.root, 'changed')[0]!
+const isVerdict = (e: unknown) => ['approve', 'ask-open', 'ask', 'ask-send', 'once'].includes((e as FEl | null)?.getAttribute?.('data-k') ?? '')
+
+test('must-fix 1: after a Refresh that changed the head, the focus is on the notice, never on a verdict control', async () => {
+  const w = live()
+  const t = await open(w.answers)
+  button(bar(t), 'Approve').focus()
+  w.hold.get = true
+  w.state.head = NEW
+  await button(header(t), 'Refresh').fire('click')
+  assert.equal(button(bar(t), 'Approve').disabled, true, 'no verdict control acts while the Refresh reads')
+  assert.ok(!isVerdict(t.doc.activeElement), 'and the focus is no longer on Approve')
+  w.hold.get = false
+  await w.release()
+  assert.ok(t.doc.activeElement === notice(t), 'the focus is on the notice')
+  assert.match(notice(t).textContent, new RegExp(`Now showing ${short(NEW)}: look at it before you decide`))
+  assert.equal(verdicts(t).length, 0)
+})
+
+test('must-fix 2: what happens while a Refresh reads is read too: a push, a comment that went through', async () => {
+  const w = live()
+  const t = await open(w.answers)
+  w.hold.get = true
+  await button(header(t), 'Refresh').fire('click')
+  w.state.head = NEW // a push while it reads
+  prChanged(t.env, ref)
+  w.hold.get = false
+  await w.release()
+  await settle()
+  assert.ok(texts(bar(t)).includes(`On ${short(NEW)}`), 'the screen shows the latest head, read again')
+  assert.ok(gets(t) >= 3, 'read again')
+  const reads = gets(t)
+  await byClass(t.root, 'line')[2]!.fire('click')
+  await typeIn(byTag(t.root, 'textarea')[0]!, 'posted while it reads')
+  w.hold.get = true
+  await button(header(t), 'Refresh').fire('click')
+  await byTag(t.root, 'form')[0]!.fire('submit') // comment.post is not held: it goes through meanwhile
+  await settle()
+  w.hold.get = false
+  await w.release()
+  await settle()
+  assert.ok(gets(t) >= reads + 2, 'read again after the comment went through')
+})
+
+test('must-fix 2: a newer head learnt during a Refresh that still differs after it keeps the bar off and the notice up', async () => {
+  let n = 0
+  const heads = [H, H, NEW, NEW, NEW] // first load, Refresh read, re-read, re-read, look
+  const t = await open({ 'pr.get': async () => get({ pr: pr({ head: { sha: heads[Math.min(n++, heads.length - 1)]!, branch: 'b' } }) }), 'pr.file': { rows } })
+  let release = () => {}
+  t.env.request = ((orig) => async (name: string, input: unknown) => {
+    if (name === 'pr.get' && n === 1) await new Promise<void>((r) => (release = r))
+    return orig(name, input)
+  })(t.env.request)
+  void button(header(t), 'Refresh').fire('click')
+  await settle()
+  prChanged(t.env, ref) // a pr.changed while the first read waits
+  release()
+  await settle()
+  assert.ok(texts(bar(t)).includes(`On ${short(NEW)}`), 'read again: the latest head is drawn, not the one the first read saw')
+})
+
+test('must-fix 3: the one-off allowance stays off while a newer head is known, also after a refusal', async () => {
+  const w = live()
+  const t = await open({ ...w.answers, 'approval.allowOnce': () => { throw new Error('refused: the head moved.') } })
+  const once = () => button(bar(t), 'Let an agent approve this head once')
+  w.state.head = NEW
+  prChanged(t.env, ref)
+  await probed()
+  assert.equal(once().disabled, true)
+  await once().fire('click')
+  await settle()
+  assert.equal(t.calls.filter((c) => c.name === 'approval.allowOnce').length, 0, 'a press does nothing')
+  w.state.refuse = true
+  ;(button(bar(t), 'Approve') as any).disabled = false // even if something turned it back on
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  assert.equal(verdicts(t).length, 0)
+  assert.equal(once().disabled, true, 'still off')
+})
+
+test('must-fix 4: Refresh pressed from the keyboard keeps the focus, while it works and after, also when it fails', async () => {
+  const w = live()
+  const t = await open(w.answers)
+  const first = button(header(t), 'Refresh')
+  first.focus()
+  w.hold.get = true
+  await first.fire('click')
+  assert.ok(t.doc.activeElement === first, 'still focused while it works (aria-disabled, not disabled)')
+  assert.equal(first.getAttribute('aria-disabled'), 'true')
+  w.hold.get = false
+  await w.release()
+  assert.ok(t.doc.activeElement === button(header(t), 'Refresh') && t.doc.activeElement !== first, 'on the new Refresh after the swap')
+  w.state.fail = true
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.ok(t.doc.activeElement === button(header(t), 'Refresh'), 'and after a failure')
+})
+
+test('should-fix: files that fail do not replace a good diff; "Approved" and its lock survive a Refresh; a late look is dropped; the reason shows during a send', async () => {
+  const w = live()
+  let fileFails = false
+  const t = await open({ ...w.answers, 'pr.file': () => { if (fileFails) throw new Error('timed out'); return { rows: w.state.rows } } })
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  fileFails = true // pr.get works, the file does not
+  const before = [...t.root.childNodes]
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.ok([...t.root.childNodes].every((n, i) => n === before[i]), 'the good screen stays')
+  assert.match(header(t).textContent, /Could not refresh: server\/app\.ts could not be read \(timed out\)/)
+  fileFails = false
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(byTag(byClass(bar(t), 'result')[0]!, 'span')[0]!.textContent, `Approved at ${short(H)}.`)
+  assert.equal(button(bar(t), 'Approve').disabled, true, 'no second approve at the same head')
+  // A look at the head that began before a Refresh and answers after it is dropped.
+  w.hold.get = true
+  prChanged(t.env, ref)
+  await new Promise((r) => setTimeout(r, PROBE_WAIT_MS + 30))
+  w.hold.get = false
+  w.state.head = NEW
+  const look = w.held.splice(0)
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  w.state.head = H // what the old look will say
+  look.forEach((r) => r())
+  await Promise.resolve()
+  await Promise.resolve() // the old look has read its answer
+  w.state.head = NEW // the host is where the Refresh found it
+  await settle()
+  assert.doesNotMatch(byClass(bar(t), 'why')[0]!.textContent, /New commits/, 'no backwards "new commits" from an old look')
+  assert.doesNotMatch(noteOf(t).textContent, /New commits/)
+  await probed() // the two reads disagreed, so the tab looked once more: still no "new commits"
+  assert.doesNotMatch(byClass(bar(t), 'why')[0]!.textContent, /New commits/)
+  await button(noteOf(t), `Decide on ${short(NEW)}`).fire('click')
+  assert.equal(byClass(bar(t), 'why')[0]!.textContent, '')
+  // The reason shows beside the disabled buttons also when a comment was being sent as the push was learnt.
+  w.hold.post = true
+  await byClass(t.root, 'line')[2]!.fire('click')
+  await typeIn(byTag(t.root, 'textarea')[0]!, 'on its way')
+  void byTag(t.root, 'form')[0]!.fire('submit')
+  w.state.head = 'p'.repeat(40)
+  prChanged(t.env, ref)
+  await probed()
+  assert.equal(byClass(bar(t), 'why')[0]!.textContent, `New commits (${short('p'.repeat(40))}): refresh to see them before you decide.`)
+  await w.release()
+})
+
+test('should-fix: a draft listed apart and a new box on the same line number keep their own text and caret through a Refresh', async () => {
+  const w = live()
+  const t = await open(w.answers)
+  await byClass(t.root, 'line')[2]!.fire('click')
+  await typeIn(byTag(t.root, 'textarea')[0]!, 'about the old line 15')
+  w.state.rows = [rows[0]!, rows[1]!, { kind: '+', newLine: 15, text: 'changed()' }] as R[]
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  await byClass(t.root, 'line')[2]!.fire('click') // a new box on the new line 15
+  const fresh = byTag(t.root, 'textarea').find((a) => a.value === '')!
+  await typeIn(fresh, 'about the new line 15')
+  fresh.focus()
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  const focused = t.doc.activeElement as FEl
+  assert.equal(focused.value, 'about the new line 15', 'the focus went back to the right box')
+  assert.deepEqual(byTag(t.root, 'textarea').map((a) => a.value).sort(), ['about the new line 15', 'about the old line 15'])
+})
+
+// ---- The architect's pass: one state (phaseOf) says what the tab may do; a new head needs a second press. ----
+const decide = (t: { root: FNode }) => button(noteOf(t), /^Decide on /)
+const said = (t: { root: FNode }) => byTag(byClass(bar(t), 'result')[0]!, 'span')[0]!.textContent
+const onces = (t: { calls: { name: string }[] }) => t.calls.filter((c) => c.name === 'approval.allowOnce').length
+// A worker whose every pr.get waits until the test answers it with a head, in any order.
+function manual() {
+  const pending: ((head: string) => void)[] = []
+  const answers = { 'pr.get': () => new Promise((r) => pending.push((head) => r(get({ pr: pr({ head: { sha: head, branch: 'b' } }) })))), 'pr.file': { rows }, 'verdict.post': { ok: true } }
+  const answer = async (i: number, head: string) => {
+    assert.ok(pending[i], `read ${i} has begun`)
+    pending[i]!(head)
+    await settle()
+  }
+  const opened = async () => {
+    const p = open(answers)
+    await settle()
+    await answer(0, H)
+    return p
+  }
+  return { pending, answer, opened }
+}
+
+test('phaseOf: one order decides, and the verdict controls are on in the fresh phase only', async () => {
+  const on = { head: H, host: { head: H, seq: 1 }, refreshing: false, sending: false, look: false }
+  assert.equal(phaseOf(on), 'fresh')
+  assert.equal(phaseOf({ ...on, sending: true }), 'sending')
+  assert.equal(phaseOf({ ...on, sending: true, look: true }), 'look')
+  assert.equal(phaseOf({ ...on, sending: true, look: true, host: { head: NEW, seq: 2 } }), 'stale')
+  assert.equal(phaseOf({ ...on, sending: true, look: true, host: { head: NEW, seq: 2 }, refreshing: true }), 'refreshing')
+  assert.equal(phaseOf({ ...on, host: undefined }), 'fresh', 'before any read there is nothing newer')
+  // Each phase, reached the way a person reaches it, and what the bar may do in it.
+  const w = live()
+  const t = await open({ ...w.answers, 'approval.allowOnce': { until: 0 } })
+  const controls = () => [button(bar(t), 'Approve'), button(bar(t), 'Ask for changes'), button(bar(t), 'Let an agent approve this head once')]
+  const off = () => controls().map((b) => b.disabled)
+  const why = () => byClass(bar(t), 'why')[0]!.textContent
+  assert.deepEqual([off(), why()], [[false, false, false], ''], 'fresh')
+  w.hold.get = true
+  await button(header(t), 'Refresh').fire('click')
+  assert.deepEqual([off(), why()], [[true, true, true], 'Refreshing…'], 'refreshing')
+  w.hold.get = false
+  await w.release()
+  assert.deepEqual([off(), why()], [[false, false, false], ''], 'fresh again at the same head')
+  w.state.head = NEW
+  prChanged(t.env, ref)
+  await probed()
+  assert.deepEqual([off(), why()], [[true, true, true], `New commits (${short(NEW)}): refresh to see them before you decide.`], 'stale')
+  await button(noteOf(t), 'Refresh').fire('click')
+  await settle()
+  assert.deepEqual([off(), why()], [[true, true, true], `Now showing ${short(NEW)}: look at it, then press "Decide on ${short(NEW)}" at the top.`], 'look')
+  await decide(t).fire('click')
+  assert.deepEqual([off(), why()], [[false, false, false], ''], 'fresh at the new head')
+  w.hold.verdict = true
+  void button(bar(t), 'Approve').fire('click')
+  await settle()
+  assert.deepEqual([off(), why()], [[true, true, true], ''], 'sending')
+  await w.release()
+  assert.deepEqual(off(), [true, false, false], 'fresh, with Approve locked by the approval')
+})
+
+test('reviewer must-fix 1: approve, then ask for changes at the same head, then Refresh: the bar says what was sent last and Approve is open', async () => {
+  const w = live()
+  const t = await open(w.answers)
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  assert.equal(said(t), `Approved at ${short(H)}.`)
+  assert.equal(button(bar(t), 'Approve').disabled, true)
+  await button(bar(t), 'Ask for changes').fire('click')
+  await typeIn(byTag(bar(t), 'textarea')[0]!, 'Add a TTL.')
+  await byTag(bar(t), 'form')[0]!.fire('submit')
+  await settle()
+  assert.equal(said(t), `Asked for changes at ${short(H)}.`)
+  assert.equal(button(bar(t), 'Approve').disabled, false, 'a change of mind unlocks Approve')
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(said(t), `Asked for changes at ${short(H)}.`, 'not "Approved": the last verdict is the one it says')
+  assert.equal(button(bar(t), 'Approve').disabled, false)
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(said(t), `Approved at ${short(H)}.`)
+  assert.equal(button(bar(t), 'Approve').disabled, true, 'and back again')
+})
+
+test('reviewer must-fix 2: typing in the Ask for changes box goes on through a Refresh that brings a new head; nothing is sent until the person decides', async () => {
+  const w = live()
+  const t = await open(w.answers)
+  await button(bar(t), 'Ask for changes').fire('click')
+  const area = byTag(bar(t), 'textarea')[0]!
+  await typeIn(area, 'Please add a TTL to the')
+  assert.ok(t.doc.activeElement === area)
+  w.hold.get = true
+  w.state.head = NEW
+  await button(header(t), 'Refresh').fire('click')
+  assert.ok(t.doc.activeElement === area, 'the box keeps the focus while the Refresh reads')
+  assert.equal(button(bar(t), 'Send: ask for changes').disabled, true)
+  await typeIn(area, 'Please add a TTL to the counter key')
+  area.setSelectionRange(12, 12)
+  w.hold.get = false
+  await w.release()
+  const now = byTag(bar(t), 'textarea')[0]!
+  assert.ok(now !== area && t.doc.activeElement === now, 'after the swap the focus is in the box, drawn anew, not on the notice')
+  assert.equal(now.value, 'Please add a TTL to the counter key')
+  assert.deepEqual([now.selectionStart, now.selectionEnd], [12, 12], 'with its caret')
+  await typeIn(now, 'Please add a TTL to the counter key before this ships')
+  assert.match(noteOf(t).textContent, new RegExp(`Now showing ${short(NEW)}: look at it before you decide`), 'the notice says why Send is off')
+  // The head changed: the box takes text, but neither Send nor Ctrl+Enter sends until "Decide on <head>".
+  assert.equal(button(bar(t), 'Send: ask for changes').disabled, true)
+  await now.fire('keydown', { key: 'Enter', ctrlKey: true })
+  await now.fire('keydown', { key: 'Enter', ctrlKey: true, repeat: true })
+  await byTag(bar(t), 'form')[0]!.fire('submit')
+  await settle()
+  assert.equal(verdicts(t).length, 0)
+  await decide(t).fire('click')
+  assert.equal(byTag(bar(t), 'textarea')[0], now, 'deciding redraws nothing')
+  assert.equal(now.value, 'Please add a TTL to the counter key before this ships')
+  await now.fire('keydown', { key: 'Enter', ctrlKey: true, repeat: true })
+  await settle()
+  assert.equal(verdicts(t).length, 0, 'a held Ctrl+Enter is not a press')
+  await now.fire('keydown', { key: 'Enter', ctrlKey: true })
+  await settle()
+  assert.deepEqual(verdicts(t).map((c) => c.input), [{ ref, verdict: 'request_changes', headSha: NEW, body: 'Please add a TTL to the counter key before this ships' }])
+})
+
+test('a new head needs a second press: after a Refresh that changed the head no verdict control acts until "Decide on <head>"', async () => {
+  const w = live()
+  const t = await open({ ...w.answers, 'approval.allowOnce': { until: 0 } })
+  button(bar(t), 'Approve').focus()
+  w.state.head = NEW
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.ok(texts(bar(t)).includes(`On ${short(NEW)}`), 'the new head is drawn')
+  assert.match(noteOf(t).getAttribute('class')!, /\blook\b/)
+  assert.ok(t.doc.activeElement === noteOf(t), 'the focus is on the notice: not on Approve, and not on the Decide button')
+  // Clicking on through the swap, as somebody who keeps pressing Approve does: nothing is sent, also if a control were turned back on.
+  for (const name of ['Approve', 'Ask for changes', 'Let an agent approve this head once']) {
+    assert.equal(button(bar(t), name).disabled, true, name)
+    await button(bar(t), name).fire('click')
+    ;(button(bar(t), name) as any).disabled = false
+    await button(bar(t), name).fire('click')
+  }
+  await settle()
+  assert.deepEqual([verdicts(t).length, onces(t), byTag(bar(t), 'form').length], [0, 0, 0])
+  // The Decide button: a held key and the second click of a double-click are not presses.
+  let prevented = 0
+  await decide(t).fire('keydown', { key: 'Enter', repeat: true, preventDefault: () => prevented++ })
+  await decide(t).fire('keydown', { key: 'Enter', repeat: false, preventDefault: () => prevented++ })
+  assert.equal(prevented, 1, 'a repeated keydown is stopped before it can click')
+  await decide(t).fire('click', { detail: 2 })
+  assert.match(byClass(bar(t), 'why')[0]!.textContent, /^Now showing/, 'the second click of a double-click on Refresh does not decide')
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  assert.equal(verdicts(t).length, 0)
+  await decide(t).fire('click', { detail: 1 })
+  assert.equal(byClass(bar(t), 'why')[0]!.textContent, '')
+  assert.equal(button(bar(t), 'Approve').disabled, false)
+  assert.equal(noteOf(t).textContent, `Approve and Ask for changes are on for ${short(NEW)}.`)
+  assert.ok(t.doc.activeElement === noteOf(t), 'the focus stays on the notice, never on a verdict control')
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  assert.deepEqual(verdicts(t).map((c) => c.input.headSha), [NEW])
+  // A Refresh at the same head asks for no second press.
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(button(bar(t), 'Ask for changes').disabled, false)
+  assert.equal(noteOf(t).textContent, `Refreshed. Still at ${short(NEW)}.`)
+  // A second new head before the first was decided on: still one press, for the head on screen.
+  w.state.head = 'q'.repeat(40)
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  w.state.head = 'r'.repeat(40)
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(decide(t).textContent, `Decide on ${short('r'.repeat(40))}`)
+  await button(header(t), 'Refresh').fire('click') // the same head again: the look is still owed
+  await settle()
+  assert.equal(button(bar(t), 'Approve').disabled, true)
+  assert.ok(decide(t))
+})
+
+test('should-fix 7: a row reached with the arrow keys is not left under the sticky notice, also where the notice wraps', () => {
+  const css = readFileSync(new URL('./review.css', import.meta.url), 'utf8')
+  const tops = [...css.matchAll(/scroll-padding-top:\s*(\d+)px/g)].map((m) => Number(m[1]))
+  assert.deepEqual(tops, [96, 150], 'wide, then narrow (inside the max-width rule)')
+  assert.ok(css.indexOf('scroll-padding-top: 150px') > css.indexOf('@media (max-width: 720px)'))
+  assert.match(css, /\.notice\.changed\.moved, \.notice\.changed\.look \{[^}]*--risk-bg/, 'the look notice is in the warning tone and sticky like the others')
+})
+
+test('should-fix 3: a held key on Refresh does not read again', async () => {
+  const t = await open(live().answers)
+  let prevented = 0
+  await button(header(t), 'Refresh').fire('keydown', { key: 'Enter', repeat: true, preventDefault: () => prevented++ })
+  await button(header(t), 'Refresh').fire('keydown', { key: 'Enter', repeat: false, preventDefault: () => prevented++ })
+  assert.equal(prevented, 1)
+  prChanged(t.env, ref)
+  await probed()
+  await button(noteOf(t), 'Refresh').fire('keydown', { key: 'Enter', repeat: true, preventDefault: () => prevented++ })
+  assert.equal(prevented, 2, "the notice's Refresh too")
+})
+
+test('should-fix 4: a newer head learnt by a look while a Refresh reads is not forgotten: the Refresh reads again', async () => {
+  const m = manual()
+  const t = await m.opened()
+  prChanged(t.env, ref)
+  await new Promise((r) => setTimeout(r, PROBE_WAIT_MS + 50))
+  await settle() // read 1: the look, not answered yet
+  void button(header(t), 'Refresh').fire('click')
+  await settle() // read 2: the Refresh
+  await m.answer(1, NEW) // the look answers first: a push landed
+  assert.match(noteOf(t).textContent, new RegExp(`^New commits since you opened this: ${short(H)} → ${short(NEW)}\\.`))
+  await m.answer(2, H) // the Refresh's own read was from before the push
+  assert.ok(texts(bar(t)).includes(`On ${short(H)}`), 'not swapped to the old answer: it reads again')
+  await m.answer(3, NEW)
+  assert.ok(texts(bar(t)).includes(`On ${short(NEW)}`), 'the newest head is drawn')
+  assert.equal(button(bar(t), 'Approve').disabled, true)
+  assert.ok(decide(t), 'and it waits for the second press')
+})
+
+test('should-fix 4: two reads that disagree and cannot be put in order make the tab look once more', async () => {
+  const m = manual()
+  const t = await m.opened()
+  prChanged(t.env, ref)
+  await new Promise((r) => setTimeout(r, PROBE_WAIT_MS + 50))
+  await settle() // read 1: the look
+  void button(header(t), 'Refresh').fire('click')
+  await settle() // read 2: the Refresh
+  await m.answer(2, H) // the Refresh draws H: "Still at"
+  assert.equal(button(bar(t), 'Approve').disabled, false)
+  await m.answer(1, NEW) // the earlier look answers late, and names another head
+  assert.equal(noteOf(t).textContent, `Refreshed. Still at ${short(H)}.`, 'not believed as it is, and no "changed": no event came')
+  await new Promise((r) => setTimeout(r, PROBE_WAIT_MS + 50))
+  await settle()
+  assert.equal(m.pending.length, 4, 'and not thrown away: one more look has begun')
+  assert.doesNotMatch(noteOf(t).textContent, /changed/, 'the notice does not say it changed: no event came, the tab only looked again')
+  await m.answer(3, NEW)
+  assert.equal(button(bar(t), 'Approve').disabled, true, 'the host did move: the bar is off')
+  assert.match(noteOf(t).textContent, /^New commits since you opened this/)
+})
+
+test('should-fix 5: a look that finds the host back at the head on screen ends "new commits"', async () => {
+  const w = live()
+  const t = await open(w.answers)
+  w.state.head = NEW
+  prChanged(t.env, ref)
+  await probed()
+  assert.equal(button(bar(t), 'Approve').disabled, true)
+  w.state.head = H // pushed back to the head this person has on screen
+  prChanged(t.env, ref)
+  await probed()
+  assert.equal(button(bar(t), 'Approve').disabled, false)
+  assert.equal(noteOf(t).textContent, 'This pull request changed. Refresh', 'no stale "New commits: … → …"')
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  assert.deepEqual(verdicts(t).map((c) => c.input.headSha), [H], 'for the head on screen, which the host is at')
+})
+
+test('should-fix 6: the one-off allowance is a send like the others: Refresh waits for it, and one is sent at a time', async () => {
+  const w = live()
+  let release = () => {}
+  const t = await open({ ...w.answers, 'approval.allowOnce': () => new Promise((r) => (release = () => r({ until: Date.parse('2026-12-14T12:30:00Z') }))) })
+  void button(bar(t), 'Let an agent approve this head once').fire('click')
+  await settle()
+  assert.equal(button(bar(t), 'Approve').disabled, true, 'no verdict while the allowance is on its way')
+  await button(bar(t), 'Approve').fire('click')
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.match(header(t).textContent, /Refresh waits until your comment or verdict has been sent\./)
+  assert.equal(gets(t), 1, 'nothing was read')
+  release()
+  await settle()
+  assert.deepEqual([onces(t), verdicts(t).length], [1, 0])
+  assert.ok(texts(bar(t)).some((x) => x.startsWith(`An agent may approve ${short(H)} once`)))
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(gets(t), 2, 'and now it refreshes')
+})
+
+test('should-fix 8: the focus stays in the notice when its text changes; a file that stays unreadable can be left out', async () => {
+  const w = live()
+  let fileFails = false
+  const t = await open({ ...w.answers, 'pr.file': () => { if (fileFails) throw new Error('timed out'); return { rows: w.state.rows } } })
+  prChanged(t.env, ref)
+  await probed()
+  const first = button(noteOf(t), 'Refresh')
+  first.focus()
+  w.state.head = NEW
+  prChanged(t.env, ref)
+  await probed()
+  assert.match(noteOf(t).textContent, /^New commits/)
+  assert.ok(t.doc.activeElement === button(noteOf(t), 'Refresh') && t.doc.activeElement !== first, 'on the new Refresh, not lost to the page')
+  // The file cannot be read at the new head, however often it is tried.
+  fileFails = true
+  await button(noteOf(t), 'Refresh').fire('click')
+  await settle()
+  assert.ok(texts(bar(t)).includes(`On ${short(H)}`), 'the good screen stays')
+  await button(noteOf(t), 'Try again').fire('click')
+  await settle()
+  assert.ok(texts(bar(t)).includes(`On ${short(H)}`))
+  await button(noteOf(t), 'Show it without that file').fire('click')
+  await settle()
+  assert.ok(texts(bar(t)).includes(`On ${short(NEW)}`), 'the way out: the new head, with the file said to be unreadable')
+  assert.ok(texts(t.root).some((x) => x.startsWith('Could not load this file: timed out')))
+  assert.equal(button(bar(t), 'Approve').disabled, true, 'and still the second press before any verdict')
+})
+
+// ---- The reviewer's pass on d48d618: a pull request that is no longer open, a burst of events, text after Send. ----
+// A worker whose pull request can be merged or closed under the tab.
+function closable() {
+  const at = { state: 'open' }
+  const w = live(() => ({ pr: pr({ state: at.state, head: { sha: w.state.head, branch: 'share-rate-limit' } }) }))
+  return { w, at }
+}
+const refreshed = async (t: { root: FNode }) => (await button(header(t), 'Refresh').fire('click'), settle())
+
+test('must-fix: a pull request merged or closed while the person was writing: the Ask for changes text and a comment draft stay on the page', async () => {
+  for (const gone of ['merged', 'closed']) {
+    const { w, at } = closable()
+    const t = await open(w.answers)
+    await byClass(t.root, 'line')[2]!.fire('click')
+    await typeIn(byTag(t.root, 'textarea')[0]!, 'a line comment, not sent yet')
+    await button(bar(t), 'Ask for changes').fire('click')
+    const first = byTag(bar(t), 'textarea')[0]!
+    await typeIn(first, 'Please add a TTL to the counter key.')
+    first.setSelectionRange(6, 6)
+    first.focus()
+    at.state = gone
+    await refreshed(t)
+    assert.ok(texts(bar(t)).includes(`This pull request is ${gone}: there is nothing to decide.`))
+    const kept = byTag(bar(t), 'textarea')[0]!
+    assert.equal(kept.value, 'Please add a TTL to the counter key.', `${gone}: the text is on the page, to copy`)
+    assert.equal(byTag(bar(t), 'label')[0]!.textContent, `Your request for changes on #214, not sent: this pull request is ${gone}.`)
+    assert.deepEqual(byTag(bar(t), 'button').map((b) => b.textContent), ['Discard'], 'no Send, no Approve: it can go nowhere')
+    assert.equal(byTag(bar(t), 'form').length, 0)
+    assert.ok(t.doc.activeElement === kept, 'the focus is still in it')
+    assert.deepEqual([kept.selectionStart, kept.selectionEnd], [6, 6])
+    assert.equal(noteOf(t).textContent, `Refreshed. Still at ${short(H)}. This pull request is ${gone}.`)
+    assert.equal(verdicts(t).length, 0)
+    // The comment draft: still in its box, on its line, with its text.
+    const draft = byTag(t.root, 'textarea').find((a) => a.value === 'a line comment, not sent yet')
+    assert.ok(draft, `${gone}: the comment draft is on the page`)
+    // What is typed into the kept text is kept too, through another Refresh.
+    await typeIn(kept, 'Please add a TTL to the counter key. And a test.')
+    await refreshed(t)
+    assert.equal(byTag(bar(t), 'textarea')[0]!.value, 'Please add a TTL to the counter key. And a test.')
+    // Opened again: the box comes back with its text and its Send, after the second press.
+    at.state = 'open'
+    await refreshed(t)
+    assert.equal(byTag(bar(t), 'form').length, 1)
+    assert.equal(byTag(bar(t), 'textarea')[0]!.value, 'Please add a TTL to the counter key. And a test.')
+    assert.equal(button(bar(t), 'Send: ask for changes').disabled, true, 'verdict controls that were not there: the second press is owed')
+    await decide(t).fire('click')
+    await byTag(bar(t), 'form')[0]!.fire('submit')
+    await settle()
+    assert.deepEqual(verdicts(t).map((c) => c.input.body), ['Please add a TTL to the counter key. And a test.'])
+  }
+  // Discard removes the text for good; an empty box leaves nothing behind.
+  const { w, at } = closable()
+  const t = await open(w.answers)
+  await button(bar(t), 'Ask for changes').fire('click')
+  at.state = 'merged'
+  await refreshed(t)
+  assert.equal(byTag(bar(t), 'textarea').length, 0, 'nothing typed: no box')
+  at.state = 'open'
+  await refreshed(t)
+  await typeIn(byTag(bar(t), 'textarea')[0]!, 'to be discarded')
+  at.state = 'merged'
+  await refreshed(t)
+  await button(bar(t), 'Discard').fire('click')
+  assert.equal(byTag(bar(t), 'textarea').length, 0)
+  at.state = 'open'
+  await refreshed(t)
+  assert.equal(byTag(bar(t), 'form').length, 0, 'discarded: it does not come back')
+})
+
+test('should-fix: the notice shows at once on the first event, and a burst faster than the wait still gets its look', async () => {
+  const w = live()
+  const t = await open(w.answers)
+  prChanged(t.env, ref)
+  assert.equal(noteOf(t).textContent, 'This pull request changed. Refresh', 'at once, before any look at the host')
+  assert.equal(gets(t), 1)
+  await probed()
+  assert.equal(gets(t), 2)
+  // Events every 100 ms, never 300 ms of quiet: the look still happens within PROBE_MAX_MS, while they keep coming.
+  w.state.head = NEW
+  const until = Date.now() + PROBE_MAX_MS + 700
+  while (Date.now() < until) {
+    prChanged(t.env, ref)
+    await new Promise((r) => setTimeout(r, 100))
+  }
+  assert.ok(gets(t) >= 3, `looked during the burst (${gets(t)} reads)`)
+  assert.ok(gets(t) <= 4, `and not on every event (${gets(t)} reads)`)
+  assert.equal(button(bar(t), 'Approve').disabled, true, 'the newer head is known before the events stop')
+  assert.match(noteOf(t).textContent, /^New commits since you opened this/)
+  await probed()
+})
+
+test('should-fix: "Decide" is not offered on a pull request that is merged or closed', async () => {
+  const { w, at } = closable()
+  const t = await open(w.answers)
+  w.state.head = NEW
+  at.state = 'merged'
+  await refreshed(t)
+  assert.equal(noteOf(t).textContent, `Refreshed. Now showing ${short(NEW)}. This pull request is merged.`)
+  assert.equal(byTag(noteOf(t), 'button').length, 0, 'no Decide: there is nothing to decide')
+  assert.doesNotMatch(noteOf(t).getAttribute('class')!, /\blook\b/)
+  at.state = 'open' // opened again at the head that was drawn while it was merged
+  await refreshed(t)
+  assert.equal(button(bar(t), 'Approve').disabled, true, 'the press is still owed')
+  assert.equal(decide(t).textContent, `Decide on ${short(NEW)}`)
+  await decide(t).fire('click')
+  assert.equal(button(bar(t), 'Approve').disabled, false)
+})
+
+test('should-fix: the Ask for changes box is read-only while its text is on its way, so nothing typed after Send is dropped', async () => {
+  const w = live()
+  const t = await open(w.answers)
+  await button(bar(t), 'Ask for changes').fire('click')
+  const area = byTag(bar(t), 'textarea')[0]! as FEl & { readOnly?: boolean }
+  await typeIn(area, 'first')
+  w.hold.verdict = true
+  w.state.refuse = true
+  void byTag(bar(t), 'form')[0]!.fire('submit')
+  await settle()
+  assert.equal(area.readOnly, true, 'no key lands in a box that is about to go')
+  await w.release()
+  assert.equal(area.readOnly, false, 'refused: the box is back, with its text, to change and send again')
+  assert.equal(byTag(bar(t), 'textarea')[0], area)
+  await typeIn(area, 'first and more')
+  w.state.refuse = false
+  w.hold.verdict = false
+  await byTag(bar(t), 'form')[0]!.fire('submit')
+  await settle()
+  assert.deepEqual(verdicts(t).map((c) => c.input.body), ['first', 'first and more'])
+  assert.equal(byTag(bar(t), 'form').length, 0)
+})
+
+test('should-fix, small: a draft on a file left out is told why; the narrow bar has room', async () => {
+  const w = live()
+  let fileFails = false
+  const t = await open({ ...w.answers, 'pr.file': () => { if (fileFails) throw new Error('timed out'); return { rows: w.state.rows } } })
+  await byClass(t.root, 'line')[2]!.fire('click')
+  await typeIn(byTag(t.root, 'textarea')[0]!, 'about line 15')
+  fileFails = true
+  await refreshed(t)
+  await button(header(t), 'Show it without that file').fire('click')
+  await settle()
+  const label = byTag(t.root, 'label').find((l) => l.textContent.startsWith('Your comment on'))!
+  assert.match(label.textContent, /not sent: its file could not be read, so its line could not be found$/)
+  assert.equal(byTag(t.root, 'textarea').find((a) => a.value === 'about line 15')!.value, 'about line 15')
+  const css = readFileSync(new URL('./review.css', import.meta.url), 'utf8')
+  const pads = [...css.matchAll(/scroll-padding-bottom:\s*(\d+)px/g)].map((m) => Number(m[1]))
+  assert.deepEqual(pads, [120, 230], 'wide, then narrow: the bar is 212px high at 400px with a reason beside the buttons')
+})
+
+// ---- Follow-ups after #15 ----
+test('a line comment box takes no typing while its comment is on its way; editable again after a refusal; gone after success', async () => {
+  let answer: (() => void) | null = null
+  let refuse = true
+  const t = await open({
+    'comment.post': (i: any) => new Promise((ok, no) => (answer = () => (refuse ? no(new Error('refused: the head moved since it was read.')) : ok(comment('c9', 'sample-reviewer', i.body))))),
+  })
+  await byClass(t.root, 'line')[2]!.fire('click')
+  const area = byTag(t.root, 'textarea')[0]!
+  area.value = 'first words'
+  await area.fire('input')
+  void byTag(t.root, 'form')[0]!.fire('submit')
+  await settle()
+  assert.equal((area as any).readOnly, true, 'what is typed after Send would not go with it')
+  assert.equal(area.getAttribute('aria-busy'), 'true')
+  answer!()
+  await settle()
+  assert.equal((area as any).readOnly, false, 'editable again after the refusal, with its text')
+  assert.equal(area.value, 'first words')
+  refuse = false
+  void byTag(t.root, 'form')[0]!.fire('submit')
+  await settle()
+  assert.equal((area as any).readOnly, true)
+  answer!()
+  await settle()
+  assert.equal(byTag(t.root, 'textarea').length, 0, 'sent: the box became the comment')
+  assert.equal(t.calls.filter((c) => c.name === 'comment.post').length, 2)
+})
+
+test('files the host could not list: said with its reason and Try again; the description, comments and Ask for changes still work; Approve is off', async () => {
+  const why = 'Bitbucket could not list the changed files in time (555): the pull request is too large. Open it on the host.'
+  let unread = true
+  const t = await open({
+    'pr.get': () =>
+      unread
+        ? get({ files: [], complete: false, filesProblem: why, threads: [{ id: 'g', outdated: false, resolved: false, comments: [comment('1', 'someone', 'Looks big.')] }] })
+        : get(),
+    'pr.file': { rows },
+    'verdict.post': { ok: true },
+  })
+  const box = byClass(t.root, 'files-unread')[0]!
+  assert.equal(byTag(box, 'h2')[0]!.textContent, 'The changed files could not be read')
+  assert.ok(texts(box).includes(why))
+  assert.ok(!texts(t.root).includes('This pull request changes no files.'))
+  assert.ok(texts(t.root).includes('Looks big.'), 'comments not on a line are shown')
+  assert.ok(texts(t.root).includes('Limits each share link to 60 views a minute.'), 'the description is there')
+  // Nothing was drawn to approve: Approve and the allowance are off with the reason; Ask for changes is on.
+  assert.equal(button(bar(t), 'Approve').disabled, true)
+  assert.equal(button(bar(t), 'Let an agent approve this head once').disabled, true)
+  assert.equal(button(bar(t), 'Ask for changes').disabled, false)
+  assert.equal(byClass(bar(t), 'why')[0]!.textContent, 'The changed files could not be read, so there is nothing to approve yet.')
+  ;(button(bar(t), 'Approve') as any).disabled = false // even if something turned it back on, the press is checked
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  assert.equal(verdicts(t).length, 0)
+  unread = false
+  await button(box, 'Try again').fire('click')
+  await settle()
+  assert.equal(byClass(t.root, 'files-unread').length, 0)
+  assert.equal(byClass(t.root, 'line').length, 3, 'the diff is drawn once the host lists the files')
+})
+
+test('the tab names the head on screen when it asks for a file, so the worker can reuse the list it read for that head', async () => {
+  const t = await open()
+  assert.deepEqual(t.calls.filter((c) => c.name === 'pr.file').map((c) => c.input.head), [H])
+})
+
+test('a Refresh whose file list fails at the same head keeps the diff and the draft; a new head whose files cannot be read is drawn as such, Approve off after Decide', async () => {
+  const w = live(() => (unreadable ? { files: [], complete: false, filesProblem: 'github.com answered 502' } : {}))
+  let unreadable = false
+  const t = await open(w.answers)
+  await byClass(t.root, 'line')[2]!.fire('click')
+  await typeIn(byTag(t.root, 'textarea')[0]!, 'a draft on its line')
+  const before = [...t.root.childNodes]
+  unreadable = true
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.ok([...t.root.childNodes].every((n, i) => n === before[i]), 'the good screen stays, exactly')
+  assert.match(header(t).textContent, /Could not refresh: the changed files could not be read \(github\.com answered 502\)/)
+  assert.equal(byTag(t.root, 'textarea')[0]!.value, 'a draft on its line')
+  assert.equal(byClass(t.root, 'draft').length, 0, 'not told its line changed')
+  w.state.head = NEW
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(byClass(t.root, 'files-unread').length, 1, 'a new head: its files could not be read, said as such')
+  assert.match(byTag(byClass(t.root, 'draft')[0]!, 'label')[0]!.textContent, /its file could not be read/)
+  await button(noteOf(t), `Decide on ${short(NEW)}`).fire('click')
+  await settle()
+  assert.equal(button(bar(t), 'Approve').disabled, true, 'still nothing to approve after Decide')
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  assert.equal(verdicts(t).length, 0)
+})
+
+test('a held Ctrl+Enter in a line comment box sends once, also after a refusal', async () => {
+  const t = await open({ 'comment.post': () => { throw new Error('refused: no.') } })
+  await byClass(t.root, 'line')[2]!.fire('click')
+  const area = byTag(t.root, 'textarea')[0]!
+  area.value = 'held'
+  await area.fire('input')
+  await area.fire('keydown', { key: 'Enter', ctrlKey: true })
+  await settle()
+  for (let i = 0; i < 5; i++) await area.fire('keydown', { key: 'Enter', ctrlKey: true, repeat: true })
+  await settle()
+  assert.equal(t.calls.filter((c) => c.name === 'comment.post').length, 1)
+})
+
+test('a diff that appears where none could be drawn needs "Decide" again: 40 fast clicks on Approve through Try again send nothing until Decide', async () => {
+  let unreadable = false
+  const w = live(() => (unreadable ? { files: [], complete: false, filesProblem: 'github.com answered 502' } : {}))
+  const t = await open(w.answers)
+  unreadable = true
+  w.state.head = NEW
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.equal(byClass(t.root, 'files-unread').length, 1)
+  await button(noteOf(t), `Decide on ${short(NEW)}`).fire('click')
+  await settle()
+  assert.equal(noteOf(t).textContent.includes(`Ask for changes is on for ${short(NEW)}. Approve waits until its files can be read.`), true, 'the notice does not say Approve is on')
+  unreadable = false
+  w.hold.get = true
+  await button(byClass(t.root, 'files-unread')[0]!, 'Try again').fire('click')
+  for (let i = 0; i < 20; i++) { (button(bar(t), 'Approve') as any).disabled = false; await button(bar(t), 'Approve').fire('click') }
+  w.hold.get = false
+  await w.release()
+  for (let i = 0; i < 20; i++) { (button(bar(t), 'Approve') as any).disabled = false; await button(bar(t), 'Approve').fire('click') }
+  await settle()
+  assert.equal(byClass(t.root, 'line').length, 3, 'the diff is drawn')
+  assert.equal(verdicts(t).length, 0, 'no approval of a diff that has only just appeared')
+  assert.match(byClass(bar(t), 'why')[0]!.textContent, /look at it, then press "Decide on/, 'the look is owed again')
+  await button(noteOf(t), `Decide on ${short(NEW)}`).fire('click')
+  await settle()
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  assert.deepEqual(verdicts(t).map((c) => c.input.headSha), [NEW], 'after Decide, with the diff on screen')
+})
+
+test('a Refresh whose whole list fails offers "Show it without the files", not "that file"', async () => {
+  let unreadable = false
+  const w = live(() => (unreadable ? { files: [], complete: false, filesProblem: 'github.com answered 502' } : {}))
+  const t = await open(w.answers)
+  unreadable = true
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.ok(button(header(t), 'Show it without the files'))
+  assert.equal(byTag(header(t), 'button').filter((b) => b.textContent === 'Show it without that file').length, 0)
 })
