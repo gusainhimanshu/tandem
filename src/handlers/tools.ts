@@ -5,6 +5,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { createActions, refused } from '../core/actions.ts'
 import type { Deps, Json } from '../core/deps.ts'
 import type { AgentText } from '../core/marker.ts'
+import { isReviewTerminal } from '../core/policy.ts'
 import type { Anchor, PullRequestRef, Repo } from '../core/model.ts'
 import { repoFromRemote } from '../core/repos.ts'
 import type { HostAdapter } from '../hosts/adapter.ts'
@@ -35,7 +36,7 @@ const COMMENT_FIELDS = ['url', 'path', 'line', 'side', 'headSha', 'text', 'code'
 
 export function createTools(deps: Deps, adapterFor: (repo: Repo) => Promise<HostAdapter>) {
   const pulls = createPulls(deps, adapterFor)
-  const actions = createActions(adapterFor)
+  const actions = createActions(adapterFor, deps)
   const gitlabHosts = async () => {
     const added = await deps.storage.get('hosts')
     return (Array.isArray(added) ? added : []).flatMap((h: any) => (typeof h?.host === 'string' ? [h.host] : []))
@@ -50,7 +51,7 @@ export function createTools(deps: Deps, adapterFor: (repo: Repo) => Promise<Host
     const ref = refFromUrl(i.url, await gitlabHosts())
     switch (name) {
       case 'tandem_get_pull_request': {
-        const { agentsMayApprove: _, ...read } = await pulls.get({ ref })
+        const { agentsMayApprove: _, allowanceUntil: __, ...read } = await pulls.get({ ref }) // what a person allowed is not an agent's to read
         return text(DATA + JSON.stringify(read))
       }
       case 'tandem_get_diff':
@@ -66,6 +67,16 @@ export function createTools(deps: Deps, adapterFor: (repo: Repo) => Promise<Host
         const login = await (await adapterFor(ref)).me()
         const posted = await actions.comment({ kind: 'agent', name: ticket.agent, login }, ref, anchor, agentText)
         return text({ posted: posted.url })
+      }
+      case 'tandem_approve': {
+        const unknown = Object.keys(i).filter((k) => k !== 'url' && k !== 'headSha')
+        if (unknown.length > 0) throw refused(`unknown field ${unknown.join(', ')}: an approval is url and headSha`)
+        if (!ticket.terminalId) throw refused('approving needs an agent in an Orca terminal')
+        if (await isReviewTerminal(deps, ticket.terminalId)) throw refused('a review terminal never approves')
+        if (typeof i.headSha !== 'string' || i.headSha === '') throw refused('headSha is the head commit you read, from tandem_get_pull_request')
+        const login = await (await adapterFor(ref)).me()
+        await actions.approve({ kind: 'agent', name: ticket.agent, login }, ref, i.headSha)
+        return text({ approved: i.headSha })
       }
       default:
         throw refused(`no tool ${name}`)

@@ -4,6 +4,7 @@ import { isAbsolute, join, resolve } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { Deps, Workspace } from '../core/deps.ts'
 import { parsePatch } from '../core/diff.ts'
+import { allowanceUntil, repoKey, switchesOn, switchOn } from '../core/policy.ts'
 import { readMarker } from '../core/marker.ts'
 import type { ChangedFile, HostKind, PullRequest, PullRequestRef, Repo, ReviewState, Row, Summary, Thread } from '../core/model.ts'
 import { repoFromRemote } from '../core/repos.ts'
@@ -15,7 +16,8 @@ import { toolsOff } from './tools.ts'
 declare module 'orca' {
   interface PluginRequests {
     // unchecked: workspaces not looked at before the answer was due; the panel can say the list may be incomplete.
-    'prs.list': { output: { mine: Row[]; waiting: Row[]; nextCheckAt: number; toolsOff?: 'port' | 'tripwire'; unchecked?: number } }
+    // repos: one per distinct repository among the rows, and every repository whose switch is on (filled by task 7); absent = no switch shown.
+    'prs.list': { output: { mine: Row[]; waiting: Row[]; nextCheckAt: number; toolsOff?: 'port' | 'tripwire'; unchecked?: number; repos?: { repo: Repo; agentsMayApprove: boolean }[] } }
     'review.open': { input: { ref: PullRequestRef }; output: { opened: true } }
     'pr.get': {
       input: { ref: PullRequestRef }
@@ -104,7 +106,7 @@ export function createPulls(
 
   return {
     // The open pull request of each local workspace's branch. The waiting list is task 10's.
-    async list(): Promise<{ mine: Row[]; waiting: Row[]; nextCheckAt: number; unchecked?: number }> {
+    async list(): Promise<{ mine: Row[]; waiting: Row[]; nextCheckAt: number; unchecked?: number; repos: { repo: Repo; agentsMayApprove: boolean }[] }> {
       const added = await deps.storage.get('hosts')
       const gitlabHosts = (Array.isArray(added) ? added : []).flatMap((h: any) => (typeof h?.host === 'string' ? [h.host] : []))
       const first = await focused().catch(() => undefined)
@@ -157,19 +159,25 @@ export function createPulls(
         if (row && key && !mine.has(key)) mine.set(key, row)
       }
       const unchecked = found.filter((row) => row === undefined).length
-      return { mine: [...mine.values()], waiting: [], nextCheckAt: 0, ...(unchecked > 0 ? { unchecked } : {}) }
+      // A switch that is on is always listed, so it can always be seen and turned off.
+      const repos = new Map<string, Repo>()
+      for (const repo of await switchesOn(deps)) repos.set(repoKey(repo), repo)
+      for (const { ref: { kind, host, path } } of mine.values()) if (!repos.has(repoKey({ kind, host, path }))) repos.set(repoKey({ kind, host, path }), { kind, host, path })
+      const switches = await Promise.all([...repos.values()].map(async (repo) => ({ repo, agentsMayApprove: await switchOn(deps, repo) })))
+      return { mine: [...mine.values()], waiting: [], nextCheckAt: 0, ...(unchecked > 0 ? { unchecked } : {}), repos: switches }
     },
 
     async get(input: unknown) {
       const ref = checkRef(input)
       const adapter = await adapterFor(ref)
-      const [pr, { files, complete }, { threads, more }, me, switchValue] = await Promise.all([
+      const [pr, { files, complete }, { threads, more }, me, agentsMayApprove] = await Promise.all([
         adapter.pullRequest(ref),
         adapter.files(ref),
         adapter.threads(ref),
         adapter.me(),
-        deps.storage.get(`repo:${ref.host}/${ref.path}`)
+        switchOn(deps, ref)
       ])
+      const until = await allowanceUntil(deps, ref, pr.head.sha)
       for (const thread of threads) {
         thread.comments = thread.comments.map(({ agent: _, ...c }) => {
           const { agent } = readMarker(c.body) // only Tandem's exact last-line marker; no marker = not known to be an agent
@@ -183,7 +191,8 @@ export function createPulls(
         threads,
         moreComments: more,
         me,
-        agentsMayApprove: (switchValue as { agentsMayApprove?: unknown } | null)?.agentsMayApprove === true
+        agentsMayApprove,
+        ...(until === undefined ? {} : { allowanceUntil: until })
       }
     },
 

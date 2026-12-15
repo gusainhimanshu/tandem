@@ -172,7 +172,7 @@ test('initialize, ping and tools/list need no ticket; other methods and notifica
   assert.equal(init.result.protocolVersion, '2025-06-18')
   assert.deepEqual(((await server.handle({ jsonrpc: '2.0', id: 1, method: 'ping' })) as any).result, {})
   const names = ((await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/list' })) as any).result.tools.map((t: any) => t.name)
-  assert.deepEqual(names, ['tandem_get_pull_request', 'tandem_get_diff', 'tandem_comment'])
+  assert.deepEqual(names, ['tandem_get_pull_request', 'tandem_get_diff', 'tandem_comment', 'tandem_approve'])
   assert.equal(((await server.handle({ jsonrpc: '2.0', id: 1, method: 'server/discover' })) as any).error.code, -32601)
   assert.equal(await server.handle({ jsonrpc: '2.0', method: 'notifications/initialized' }), null)
   assert.equal(trips(), 0)
@@ -347,7 +347,7 @@ function fakeWorker(store = new Map<string, unknown>()) {
   const orca = { panels: { handle: (name: string, h: any) => void (handlers[name] = h) }, host: { call: async () => ({}) } } as any
   const d = {
     now: () => 0, log() {}, post() {}, setStatus: async (p: any) => void statuses.push(p), workspaces: async () => [],
-    storage: { get: async (k: string) => store.get(k) ?? null, set: async (k: string, v: unknown) => void store.set(k, v), delete: async (k: string) => void store.delete(k) }
+    storage: { get: async (k: string) => store.get(k) ?? null, set: async (k: string, v: unknown) => void store.set(k, v), delete: async (k: string) => void store.delete(k), keys: async () => [...store.keys()] }
   } as unknown as Deps
   return { orca, d, handlers, statuses, store }
 }
