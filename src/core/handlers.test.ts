@@ -499,3 +499,49 @@ test('review.open: a look-alike letter (the Kelvin sign) in a repository name is
   await assert.rejects(pulls.open({ ref: { ...ref, path: 'o/k8s' } }), /as a local project first/)
   assert.deepEqual(opened, [])
 })
+
+test('a 300-file pull request reads its file list once per head: pr.get reads it, pr.file reuses it for that head only', async () => {
+  const many = Array.from({ length: 300 }, (_, i) => ({ path: `f${i}.ts`, status: 'modified' as const, additions: 1, deletions: 0, patch: '@@ -1,0 +1,1 @@\n+x' }))
+  let head = HEAD
+  let reads = 0
+  let fail = false
+  const adapter = fakeAdapter({
+    files: async () => {
+      reads++
+      if (fail) throw new HostError('github.com answered 502')
+      return { files: many, complete: true }
+    },
+    pullRequest: async (r) => ({ ref: r, title: 'Big', head: { sha: head, branch: 'b' }, base: { sha: 'd'.repeat(40), branch: 'main' } }) as never,
+  })
+  const { deps } = fakeDeps([])
+  const pulls = createPulls(deps, async () => adapter)
+  await pulls.get({ ref })
+  for (const f of many) await pulls.file({ ref, path: f.path, head })
+  assert.equal(reads, 1, 'one list read for the screen and its 300 files')
+  await pulls.file({ ref, path: 'f0.ts', head: 'e'.repeat(40) })
+  assert.equal(reads, 2, 'another head is read again, not answered from the kept list')
+  await pulls.file({ ref, path: 'f0.ts' })
+  assert.equal(reads, 3, 'a caller that names no head (an agent tool) reads the list')
+  await pulls.file({ ref: { ...ref, number: 8 }, path: 'f0.ts', head })
+  assert.equal(reads, 4, 'nothing is reused across pull requests')
+  head = 'f'.repeat(40)
+  await pulls.get({ ref }) // a Refresh: read again, for the new head
+  await pulls.file({ ref, path: 'f1.ts', head })
+  assert.equal(reads, 5)
+  fail = true
+  const out = await pulls.get({ ref })
+  assert.equal(out.filesProblem, 'github.com answered 502')
+  fail = false
+  await pulls.file({ ref, path: 'f1.ts', head })
+  assert.equal(reads, 7, 'after a failed read nothing is kept: the next file reads the list')
+})
+
+test('pr.get with a file list the host cannot give: no files, incomplete, the host\'s reason, and the rest is still read', async () => {
+  const { deps } = fakeDeps([])
+  const out = await createPulls(deps, async () =>
+    fakeAdapter({ files: async () => { throw new HostError('Bitbucket could not list the changed files in time (555): the pull request is too large. Open it on the host.', 555) } })
+  ).get({ ref })
+  assert.deepEqual([out.files, out.complete, out.filesProblem], [[], false, 'Bitbucket could not list the changed files in time (555): the pull request is too large. Open it on the host.'])
+  assert.equal(out.pr.title, 'Fix it')
+  assert.equal(out.me, 'me')
+})

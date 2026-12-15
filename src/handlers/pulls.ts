@@ -29,6 +29,7 @@ declare module 'orca' {
         pr: PullRequest
         files: ChangedFile[]
         complete: boolean
+        filesProblem?: string // the file list could not be read: the host's reason (files is then empty and complete false)
         threads: Thread[]
         moreComments: number | null // comments not read: 0 none; n exactly n; null some, count unknown. The tab links to pr.url
         me: string
@@ -39,7 +40,7 @@ declare module 'orca' {
       }
     }
     'pr.file': {
-      input: { ref: PullRequestRef; path: string }
+      input: { ref: PullRequestRef; path: string; head?: string } // head: the one on screen; the list pr.get read for it is reused
       output: { rows: { kind: '+' | '-' | ' '; oldLine?: number; newLine?: number; text: string }[]; notShown?: string }
     }
   }
@@ -112,6 +113,12 @@ export function createPulls(
   async function filesOf(ref: PullRequestRef) {
     return (await adapterFor(ref)).files(ref)
   }
+  // The file list pr.get read, per pull request and for its head only: pr.file reuses it for that head, so a screen
+  // costs one list read and not one per file. pr.get (a first load or a Refresh) always reads it again; a failed
+  // read leaves nothing to reuse. shortcut: at most LISTS pull requests kept; raise it if several tabs are open.
+  const LISTS = 20
+  const lists = new Map<string, { head: string; files: ChangedFile[] }>()
+  const listKey = (ref: PullRequestRef) => `${ref.kind}:${ref.host}/${ref.path}#${ref.number}`.toLowerCase()
 
   // At most LOOKUPS at once, each within its own limit. Each item ends in exactly one state: an answer, or undefined: a
   // timeout, an error, or still running at ALL_MS. Nothing arriving later changes the answer.
@@ -231,13 +238,22 @@ export function createPulls(
     async get(input: unknown) {
       const ref = checkRef(input)
       const adapter = await adapterFor(ref)
-      const [pr, { files, complete }, { threads, more }, me, agentsMayApprove] = await Promise.all([
+      lists.delete(listKey(ref))
+      const [pr, { files, complete, problem }, { threads, more }, me, agentsMayApprove] = await Promise.all([
         adapter.pullRequest(ref),
-        adapter.files(ref),
+        // A list the host cannot give (too large, a deleted fork) is said, not taken as "no files", and the rest is still read.
+        adapter.files(ref).then(
+          (l): { files: ChangedFile[]; complete: boolean; problem?: string } => l,
+          (e) => ({ files: [], complete: false, problem: e instanceof HostError ? e.message : 'The host gave no reason.' })
+        ),
         adapter.threads(ref),
         adapter.me(),
         switchOn(deps, ref)
       ])
+      if (problem === undefined) {
+        lists.set(listKey(ref), { head: pr.head.sha, files })
+        if (lists.size > LISTS) lists.delete(lists.keys().next().value!)
+      }
       const until = await allowanceUntil(deps, ref, pr.head.sha)
       const { summary, commentId, review } = await reviewsOf(deps, adapterFor).view(ref, pr.head.sha, threads, more, me)
       for (const thread of threads) {
@@ -254,6 +270,7 @@ export function createPulls(
         pr,
         files: files.map(({ patch: _, ...f }) => f), // diffs come one file at a time (pr.file): answers stay under 1 MiB
         complete,
+        ...(problem === undefined ? {} : { filesProblem: problem }),
         threads: threads.filter((t) => t.comments.length > 0),
         moreComments: more,
         me,
@@ -268,8 +285,10 @@ export function createPulls(
       const ref = checkRef(input)
       const path = (input as { path?: unknown }).path
       if (typeof path !== 'string' || path === '') throw new HostError('refused: not a file path')
-      // shortcut: the file list is read again for each file; cache it per head if the tab feels slow.
-      const file = (await filesOf(ref)).files.find((f) => f.path === path)
+      const head = (input as { head?: unknown }).head
+      const kept = lists.get(listKey(ref))
+      const files = typeof head === 'string' && kept?.head === head ? kept.files : (await filesOf(ref)).files
+      const file = files.find((f) => f.path === path)
       if (!file) throw new HostError('refused: that file is not in this pull request')
       return parsePatch(file)
     },

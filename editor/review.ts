@@ -154,6 +154,15 @@ export type Phase = 'refreshing' | 'stale' | 'look' | 'sending' | 'fresh'
 type PhaseOf = Pick<Tab, 'refreshing' | 'sending' | 'look' | 'head' | 'host'>
 const newerOf = (t: PhaseOf) => (t.head && t.host && t.host.head !== t.head ? t.host.head : undefined)
 export const phaseOf = (t: PhaseOf): Phase => (t.refreshing ? 'refreshing' : newerOf(t) ? 'stale' : t.look ? 'look' : t.sending ? 'sending' : 'fresh')
+// A box whose text is on its way (the "Ask for changes" box while the tab's phase is 'sending', a line comment while
+// its comment.post is out) takes no more typing: what is typed after Send would not go with it. Editable again when
+// the answer is a refusal; on success the box is gone. One rule for both boxes; a comment send is not a verdict, so it
+// does not switch the bar to 'sending'.
+export function holdTyping(area: HTMLTextAreaElement, sending: boolean) {
+  area.readOnly = sending
+  if (sending) area.setAttribute('aria-busy', 'true')
+  else area.removeAttribute('aria-busy')
+}
 const whyNot = (t: Tab): string => {
   const phase = phaseOf(t)
   return phase === 'refreshing' ? 'Refreshing…'
@@ -511,7 +520,7 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
     const off = phaseOf(tab) !== 'fresh'
     setText(why, whyNot(tab))
     for (const b of [ask, sendBtn, onceBtn]) if (b) (b as HTMLButtonElement).disabled = off
-    if (askArea) askArea.readOnly = tab.sending // what is typed after Send would go with the box: it waits for the answer
+    if (askArea) holdTyping(askArea, tab.sending)
     ;(approve as HTMLButtonElement).disabled = off || (tab.verdict?.kind === 'approve' && tab.verdict.head === head)
   }
   // Every send from the bar: in the fresh phase only, one at a time, and a Refresh waits for it and reads what it changed.
@@ -664,7 +673,7 @@ async function load(env: Env, ref: PullRequestRef, alive: () => boolean): Promis
   for (const f of data.files) {
     if (!alive()) throw new Error('superseded')
     try {
-      files.set(f.path, (await env.request('pr.file', { ref, path: f.path })) as PluginRequestOutput<'pr.file'>)
+      files.set(f.path, (await env.request('pr.file', { ref, path: f.path, head: data.pr.head.sha })) as PluginRequestOutput<'pr.file'>)
     } catch (e) {
       files.set(f.path, { failed: message(e) })
     }
@@ -905,7 +914,14 @@ function render(env: Env, ref: PullRequestRef, loaded: Loaded): Node[] {
   const top = h('div', { class: 'notice changed none', role: 'status', 'aria-live': 'polite' })
   tab.note = top
   drawNote(env)
-  const screen: Node[] = [top, header, brief, moreNote, loose, files.length ? work : h('div', { class: 'state' }, h('h2', {}, 'No changed files'), h('p', {}, 'This pull request changes no files.')), bar].filter((x): x is HTMLElement => !!x)
+  // No files: either the pull request changes none, or the host could not list them (then say why, and offer to try again).
+  const noFiles = () => {
+    if (data.complete) return h('div', { class: 'state' }, h('h2', {}, 'No changed files'), h('p', {}, 'This pull request changes no files.'))
+    const box = h('div', { class: 'state files-unread', role: 'alert' }, h('h2', {}, 'The changed files could not be read'), h('p', {}, data.filesProblem ?? 'The host did not list them.'))
+    append(box, [refreshButton(env, box, 'Try again')])
+    return box
+  }
+  const screen: Node[] = [top, header, brief, moreNote, loose, files.length ? work : noFiles(), bar].filter((x): x is HTMLElement => !!x)
 
   const articles = ordered.map((f, i) => {
     const id = `f${i}`
@@ -1037,6 +1053,7 @@ function render(env: Env, ref: PullRequestRef, loaded: Loaded): Node[] {
         if (!d.text.trim() || send.disabled || d.sending || !drafts.has(d)) return
         send.disabled = true
         d.sending = true
+        holdTyping(area, true)
         tab.busy++
         err.replaceChildren()
         try {
@@ -1052,6 +1069,7 @@ function render(env: Env, ref: PullRequestRef, loaded: Loaded): Node[] {
           send.disabled = false
         } finally {
           d.sending = false
+          holdTyping(area, false)
           tab.busy--
         }
       }

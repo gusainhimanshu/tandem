@@ -2141,3 +2141,64 @@ test('should-fix, small: a draft on a file left out is told why; the narrow bar 
   const pads = [...css.matchAll(/scroll-padding-bottom:\s*(\d+)px/g)].map((m) => Number(m[1]))
   assert.deepEqual(pads, [120, 230], 'wide, then narrow: the bar is 212px high at 400px with a reason beside the buttons')
 })
+
+// ---- Follow-ups after #15 ----
+test('a line comment box takes no typing while its comment is on its way; editable again after a refusal; gone after success', async () => {
+  let answer: (() => void) | null = null
+  let refuse = true
+  const t = await open({
+    'comment.post': (i: any) => new Promise((ok, no) => (answer = () => (refuse ? no(new Error('refused: the head moved since it was read.')) : ok(comment('c9', 'sample-reviewer', i.body))))),
+  })
+  await byClass(t.root, 'line')[2]!.fire('click')
+  const area = byTag(t.root, 'textarea')[0]!
+  area.value = 'first words'
+  await area.fire('input')
+  void byTag(t.root, 'form')[0]!.fire('submit')
+  await settle()
+  assert.equal((area as any).readOnly, true, 'what is typed after Send would not go with it')
+  assert.equal(area.getAttribute('aria-busy'), 'true')
+  answer!()
+  await settle()
+  assert.equal((area as any).readOnly, false, 'editable again after the refusal, with its text')
+  assert.equal(area.value, 'first words')
+  refuse = false
+  void byTag(t.root, 'form')[0]!.fire('submit')
+  await settle()
+  assert.equal((area as any).readOnly, true)
+  answer!()
+  await settle()
+  assert.equal(byTag(t.root, 'textarea').length, 0, 'sent: the box became the comment')
+  assert.equal(t.calls.filter((c) => c.name === 'comment.post').length, 2)
+})
+
+test('files the host could not list: said with its reason and Try again; the description, comments and the bar still work', async () => {
+  const why = 'Bitbucket could not list the changed files in time (555): the pull request is too large. Open it on the host.'
+  let unread = true
+  const t = await open({
+    'pr.get': () =>
+      unread
+        ? get({ files: [], complete: false, filesProblem: why, threads: [{ id: 'g', outdated: false, resolved: false, comments: [comment('1', 'someone', 'Looks big.')] }] })
+        : get(),
+    'pr.file': { rows },
+    'verdict.post': { ok: true },
+  })
+  const box = byClass(t.root, 'files-unread')[0]!
+  assert.equal(byTag(box, 'h2')[0]!.textContent, 'The changed files could not be read')
+  assert.ok(texts(box).includes(why))
+  assert.ok(!texts(t.root).includes('This pull request changes no files.'))
+  assert.ok(texts(t.root).includes('Looks big.'), 'comments not on a line are shown')
+  assert.ok(texts(t.root).includes('Limits each share link to 60 views a minute.'), 'the description is there')
+  await button(bar(t), 'Approve').fire('click')
+  await settle()
+  assert.deepEqual(verdicts(t).map((c) => c.input.headSha), [H], 'the bar works under the usual rules')
+  unread = false
+  await button(box, 'Try again').fire('click')
+  await settle()
+  assert.equal(byClass(t.root, 'files-unread').length, 0)
+  assert.equal(byClass(t.root, 'line').length, 3, 'the diff is drawn once the host lists the files')
+})
+
+test('the tab names the head on screen when it asks for a file, so the worker can reuse the list it read for that head', async () => {
+  const t = await open()
+  assert.deepEqual(t.calls.filter((c) => c.name === 'pr.file').map((c) => c.input.head), [H])
+})
