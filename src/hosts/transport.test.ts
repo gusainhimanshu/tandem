@@ -237,3 +237,20 @@ test('a write with no answer says it may have been posted, never only "no answer
     await assert.rejects(t({ method, path: '/x', body: {} }), /no answer in time\. It may have been posted: look on the host before you send it again\./)
   }
 })
+
+test('"may have been posted" is for writes only, on both transports: not for GitHub GraphQL reads, and also for a stopped gh or glab', async () => {
+  const silent = (async () => {
+    throw new Error('timed out')
+  }) as typeof fetch
+  const https = httpsTransport(silent, 'https://a.test', `Bearer ${TOKEN}`)
+  await assert.rejects(https({ method: 'POST', path: '/graphql', body: { query: 'q' } }), /^HostError: POST a.test failed: no answer$/)
+  const stopped: Run = async () => ({ code: null, stdout: '', stderr: '' }) // killed when its time ran out
+  for (const cmd of ['gh', 'glab'] as const) {
+    const cli = cliTransport(stopped, cmd, 'github.com')
+    await assert.rejects(cli({ method: 'POST', path: '/repos/o/r/issues/1/comments', body: { body: 'x' } }), new RegExp(`^HostError: ${cmd} api POST failed: no answer in time\\. It may have been posted: look on the host before you send it again\\.$`))
+    await assert.rejects(cli({ method: 'GET', path: '/user' }), new RegExp(`^HostError: ${cmd} api GET failed: no answer$`))
+    await assert.rejects(cli({ method: 'POST', path: '/graphql', body: { query: 'q' } }), new RegExp(`^HostError: ${cmd} api POST failed: no answer$`))
+  }
+  const exited: Run = async () => ({ code: 1, stdout: '', stderr: '' })
+  await assert.rejects(cliTransport(exited, 'gh', 'github.com')({ method: 'POST', path: '/x', body: {} }), /^HostError: gh api POST failed \(exit 1\)$/)
+})

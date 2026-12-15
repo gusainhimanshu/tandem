@@ -128,7 +128,7 @@ test('a token is refused for a host the user did not add, or of another kind; no
   assert.equal(f.fetches.length, 0)
   assert.equal(f.secretSets.length, 0)
   // Once added, the host is known, and its token goes there and nowhere else.
-  assert.deepEqual(await auth.addHost({ webUrl: 'https://git.fixture.test/' }), { host: 'git.fixture.test' })
+  assert.deepEqual(await auth.addHost({ webUrl: 'https://git.fixture.test/' }), { host: 'git.fixture.test', added: true })
   await auth.setToken({ host: 'git.fixture.test', kind: 'gitlab', token: TOKEN })
   assert.deepEqual(f.fetches.map((x) => x.url), ['https://git.fixture.test/api/v4/user'])
   assert.deepEqual(f.secretSets, [tokenKey('https://git.fixture.test')])
@@ -143,8 +143,8 @@ test('hosts.add takes only an https web address that is not a built-in host', as
   ]) {
     await assert.rejects(auth.addHost({ webUrl }))
   }
-  assert.deepEqual(await auth.addHost({ webUrl: 'https://Git.Fixture.test:8443/gitlab/' }), { host: 'git.fixture.test:8443' })
-  assert.deepEqual(await auth.addHost({ webUrl: 'https://git2.fixture.test.:8443' }), { host: 'git2.fixture.test:8443' })
+  assert.deepEqual(await auth.addHost({ webUrl: 'https://Git.Fixture.test:8443/gitlab/' }), { host: 'git.fixture.test:8443', added: true })
+  assert.deepEqual(await auth.addHost({ webUrl: 'https://git2.fixture.test.:8443' }), { host: 'git2.fixture.test:8443', added: true })
 })
 
 test('a token is checked with me(); a refused one is not kept', async () => {
@@ -393,5 +393,56 @@ test('an added host whose name repeats a built-in host as labels is refused', as
   for (const webUrl of ['https://gitlab.com.evil.example', 'https://github.com.x.example', 'https://code.bitbucket.org.example']) {
     await assert.rejects(auth.addHost({ webUrl }), /belongs to a host Tandem already knows|repeats/, webUrl)
   }
-  assert.deepEqual(await auth.addHost({ webUrl: 'https://gitlab.example.com' }), { host: 'gitlab.example.com' })
+  assert.deepEqual(await auth.addHost({ webUrl: 'https://gitlab.example.com' }), { host: 'gitlab.example.com', added: true })
+})
+
+test('a person asking (fresh) gets past a kept "not signed in" at once: at 1 s, 4 s and 9.999 s; a passive load still shares it', async () => {
+  for (const later of [1000, 4000, NONE_MS - 1]) {
+    const o: Options = { gh: 'out' }
+    const f = fakeDeps(o)
+    const auth = createAuth(f.deps)
+    const asks = () => f.runs.filter((r) => r.cmd === 'gh' && r.args[0] === 'auth').length
+    const github = async (input?: unknown) => (await auth.status(input)).find((r) => r.host === 'github.com')!
+    const repo = { kind: 'github' as const, host: 'github.com', path: 'fixture-owner/fixture-repo' }
+    // A signed-out panel load with 150 workspaces: one gh ask.
+    assert.equal((await github()).source, 'none')
+    await Promise.all(Array.from({ length: 150 }, () => auth.adapter(repo).catch(() => null)))
+    assert.equal(asks(), 1)
+    o.gh = 'in' // `gh auth login`
+    f.clock.t = later
+    assert.equal((await github()).source, 'none', 'a passive load shares the kept answer')
+    assert.equal(asks(), 1)
+    assert.deepEqual([(await github({ fresh: true })).source, asks()], ['cli', 2], `Check now at ${later} ms`)
+    assert.equal(await (await auth.adapter(repo)).me(), 'cli-fixture')
+  }
+})
+
+test('hosts.add says whether the host is new: listed already, with a trailing dot or other case, is not', async () => {
+  const auth = createAuth(fakeDeps().deps)
+  assert.deepEqual(await auth.addHost({ webUrl: 'https://git.fixture.test' }), { host: 'git.fixture.test', added: true })
+  for (const webUrl of ['https://git.fixture.test.', 'https://GIT.fixture.test/', 'https://git.fixture.test./']) {
+    assert.deepEqual(await auth.addHost({ webUrl }), { host: 'git.fixture.test', added: false }, webUrl)
+  }
+})
+
+test('Forget does not say done when the keychain cannot be read; with no keychain at all it may', async () => {
+  for (const protection of ['os-keyring', 'unavailable'] as const) {
+    const f = fakeDeps({ glab: 'out', protection })
+    f.deps.secrets.delete = async () => {
+      throw new Error('locked')
+    }
+    f.deps.secrets.get = async () => {
+      throw new Error('locked')
+    }
+    const auth = createAuth(f.deps)
+    await auth.addHost({ webUrl: 'https://git.fixture.test' })
+    const forget = auth.clearToken({ host: 'git.fixture.test' })
+    if (protection === 'os-keyring') {
+      await assert.rejects(forget, /the keychain could not be read, so Tandem cannot tell whether it is gone/)
+      assert.deepEqual(((await f.deps.storage.get('hosts')) as { host: string }[]).map((h) => h.host), ['git.fixture.test'])
+    } else {
+      assert.deepEqual(await forget, { ok: true })
+      assert.deepEqual(await f.deps.storage.get('hosts'), [])
+    }
+  }
 })

@@ -41,7 +41,7 @@ const urlOf = (text: string) => {
     return null
   }
 }
-const hostOf = (text: string) => urlOf(text)?.host.toLowerCase() ?? ''
+const hostOf = (text: string) => urlOf(text)?.host.toLowerCase().replace(/\.(?=:|$)/, '') ?? '' // as the worker names it: no trailing dot
 // A host the user added (a GitLab of their own): forgetting its token forgets the host too.
 const added = (h: { host: string }) => !Object.values(KIND).some((k) => k.host === h.host)
 const canForget = (h: Host) => h.tokenStored || added(h) // every added host can be taken out again
@@ -49,10 +49,11 @@ const canForget = (h: Host) => h.tokenStored || added(h) // every added host can
 // Only the answer to the latest request counts: an older one that arrives late is dropped.
 let authSeq = 0
 let prsSeq = 0
-async function loadAuth() {
+// fresh: a person asked (Check now, Try again, Connect), so the worker asks a "not signed in" host again.
+async function loadAuth(fresh = false) {
   const n = ++authSeq
   try {
-    const hosts = (await plugin.request('auth.status')).hosts
+    const hosts = (await plugin.request('auth.status', { fresh })).hosts
     if (n === authSeq) set(auth, { state: 'ok', value: hosts })
   } catch (e) {
     if (n === authSeq) set(auth, { state: 'error', message: message(e) })
@@ -67,10 +68,10 @@ async function loadPrs() {
     if (n === prsSeq) set(prs, { state: 'error', message: message(e) })
   }
 }
-function reload() {
+function reload(fresh = true) {
   set(auth, { state: 'loading' })
   set(prs, { state: 'loading' })
-  return Promise.all([loadAuth(), loadPrs()])
+  return Promise.all([loadAuth(fresh), loadPrs()])
 }
 
 const clearToken = () => set(token, { value: '', for: '' })
@@ -78,7 +79,7 @@ const clearToken = () => set(token, { value: '', for: '' })
 export function setup(ctx: PanelContext) {
   clearToken()
   ctx.subscriptions.push(plugin.on('prs.changed', () => void loadPrs()))
-  void reload()
+  void reload(false) // opening the panel is a load, not a person asking again
   return clearToken
 }
 
@@ -107,13 +108,17 @@ async function connect() {
     if (f.kind === 'gitlab' && !(known.state === 'ok' && known.value.some((h) => h.host === host))) {
       // A GitLab may live under a path (https://code.example.org/gitlab): keep it.
       const path = urlOf(f.host)?.pathname.replace(/\/+$/, '') ?? ''
-      host = (await plugin.request('hosts.add', { webUrl: `https://${host}${path}` })).host
-      addedNow = true
+      const answer = await plugin.request('hosts.add', { webUrl: `https://${host}${path}` })
+      host = answer.host
+      addedNow = answer.added // false when the worker had it listed already (an out-of-date list here)
     }
     if (noToken) {
       // With no token, glab must be signed in to exactly this host; else nothing is kept and the form says why.
-      const row = (await plugin.request('auth.status')).hosts.find((h) => h.host === host)
-      if (row?.source !== 'cli') throw new Error(`glab is not signed in to ${host}. Paste a token for it, or run glab auth login --hostname ${host} and connect again.`)
+      const row = (await plugin.request('auth.status', { fresh: true })).hosts.find((h) => h.host === host)
+      if (row?.source !== 'cli') {
+        // A host that did not answer says so; only a real "no" says glab is not signed in.
+        throw new Error(row?.problem ?? `glab is not signed in to ${host}. Paste a token for it, or run glab auth login --hostname ${host} and connect again.`)
+      }
     } else {
       await plugin.request('auth.setToken', { host, kind: f.kind, token: secret, ...(f.kind === 'bitbucket' ? { email } : {}) })
     }
@@ -124,7 +129,7 @@ async function connect() {
     if (addedNow) await plugin.request('auth.clearToken', { host }).catch(() => {}) // also forgets the host it added
     // A worker message should never hold the token; mask it here too, so a slip cannot reach the screen.
     update(form, (p) => ({ ...p, busy: false, error: secret ? message(e).split(secret).join('•••') : message(e) }))
-    await loadAuth() // the panel's list is the worker's again, whatever happened
+    await loadAuth(true) // the panel's list is the worker's again, whatever happened
   }
 }
 
@@ -212,7 +217,7 @@ function Failed({ what, why }: { what: string; why: string }) {
     <Box border="danger" radius="md" padding="sm" gap="xs">
       <Text weight="semibold">{what}</Text>
       <Text muted>{why}</Text>
-      <Row gap="sm"><Button size="xs" variant="outline" icon="refresh" onPress={reload}>Try again</Button></Row>
+      <Row gap="sm"><Button size="xs" variant="outline" icon="refresh" onPress={() => reload()}>Try again</Button></Row>
     </Box>
   )
 }
@@ -344,7 +349,7 @@ function Pulls({ anySignedIn }: { anySignedIn: boolean }) {
       ) : null}
       <Row justify="between" align="center">
         <Text muted size="xs">Next hourly check <RelativeTime at={nextCheckAt} /></Text>
-        <Button size="xs" variant="ghost" icon="refresh" onPress={reload}>Check now</Button>
+        <Button size="xs" variant="ghost" icon="refresh" onPress={() => reload()}>Check now</Button>
       </Row>
       {repos?.length ? <Approvals repos={repos} /> : null}
     </Stack>

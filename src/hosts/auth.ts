@@ -171,8 +171,13 @@ export function createAuth(deps: Deps, hostMs = STATUS_HOST_MS) {
   }
 
   return {
-    async status(): Promise<HostStatus[]> {
+    // fresh: a person asked (Check now, Try again, Connect), so a kept "not signed in" is asked again.
+    // A passive load shares it with the other callers of the same load.
+    async status(input?: unknown): Promise<HostStatus[]> {
       const list = await entries()
+      if ((input as { fresh?: unknown } | undefined)?.fresh === true) {
+        for (const e of list) if (noneAt.has(e.host)) resolved.delete(e.host)
+      }
       const used = new Set<string>()
       const reading = inUse(list, used)
       const late = <T,>(value: T) => new Promise<T>((r) => setTimeout(r, hostMs, value).unref?.())
@@ -235,14 +240,26 @@ export function createAuth(deps: Deps, hostMs = STATUS_HOST_MS) {
       memory.delete(key)
       await deps.secrets.delete(key).catch(() => {}) // none stored, or no keychain: read back below
       resolved.delete(entry.host)
-      if (await readToken(entry).catch(() => null)) throw new HostError(`could not forget the token for ${entry.host}: it is still stored`)
+      // Read back: a token still there, or a keychain that cannot be read, is not "forgotten".
+      let left: 'stored' | 'unread' | null = memory.has(key) ? 'stored' : null
+      if (!left) {
+        try {
+          if ((await deps.secrets.get(key)) !== null) left = 'stored'
+        } catch {
+          if ((await deps.secrets.protection().catch(() => 'os-keyring')) !== 'unavailable') left = 'unread'
+        }
+      }
+      if (left === 'stored') throw new HostError(`could not forget the token for ${entry.host}: it is still stored`)
+      if (left === 'unread') throw new HostError(`could not forget the token for ${entry.host}: the keychain could not be read, so Tandem cannot tell whether it is gone`)
       if (!BUILT_IN.includes(entry)) await dropHost(entry.host) // Forget on an added host forgets the host too
       return { ok: true }
     },
 
     // A self-hosted GitLab, by its web address (it may carry a path).
     // shortcut: not confirmed with GET <url>/api/v4/version here (that needs a token); setToken's me() confirms it. Upgrade if this form ever takes the token too.
-    async addHost(input: unknown): Promise<{ host: string }> {
+    // added: false when the host was listed already (as typed, or with a trailing dot or other case), so a
+    // panel that takes a host out after a failed connect takes out only one it really added.
+    async addHost(input: unknown): Promise<{ host: string; added: boolean }> {
       const webUrl = (input as Record<string, unknown> | null)?.webUrl
       let url: URL
       try {
@@ -262,10 +279,11 @@ export function createAuth(deps: Deps, hostMs = STATUS_HOST_MS) {
       const host = url.port ? `${hostname}:${url.port}` : hostname
       const web = `https://${host}${url.pathname.replace(/\/+$/, '')}`
       const current = await deps.storage.get('hosts')
-      const list = (Array.isArray(current) ? current : []).filter((h: any) => h?.host !== host)
+      const all = Array.isArray(current) ? current : []
+      const list = all.filter((h: any) => h?.host !== host)
       await deps.storage.set('hosts', [...list, { host, web }])
       resolved.delete(host)
-      return { host }
+      return { host, added: list.length === all.length }
     },
 
     // The adapter for a repository, through the first source in the auth order.
