@@ -358,7 +358,9 @@ function Pulls({ anySignedIn }: { anySignedIn: boolean }) {
       {hiddenWaiting ? (
         <Text size="xs">{`${hiddenWaiting} more ${hiddenWaiting === 1 ? 'waits' : 'wait'} for your review in a project hidden in Orca. Show the project in Orca to list ${hiddenWaiting === 1 ? 'it' : 'them'}.`}</Text>
       ) : null}
-      {hiddenUnknown && anySignedIn ? <Text size="xs">Could not find out which projects are hidden in Orca, so pull requests of hidden ones may be listed. Check now tries again.</Text> : null}
+      {hiddenUnknown && anySignedIn ? (
+        <Text size="xs">{`${hiddenUnknown === 'orca' ? 'Orca did not say which projects are hidden' : 'Git did not answer in time for a project hidden in Orca'}, so pull requests of hidden projects may be listed. Check now tries again.`}</Text>
+      ) : null}
       {partial ? (
         <Text size="xs">{`${unchecked} ${unchecked === 1 ? 'workspace was' : 'workspaces were'} not checked in time, so the list may be incomplete. Check now tries again.`}</Text>
       ) : null}

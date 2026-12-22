@@ -22,12 +22,15 @@ declare module 'orca' {
     // unchecked: workspaces not looked at before the answer was due; the panel can say the list may be incomplete.
     // waitingIncomplete: some host's waiting list was not read whole, so more may be waiting.
     // hiddenWaiting: pull requests waiting for your review left out because their project is hidden in Orca.
-    // hiddenUnknown: Orca did not say which projects are hidden, so some of them may be listed.
+    // hiddenUnknown: some hidden ones may be listed, because Orca did not say which projects are hidden ('orca'), or git did
+    // not say in time which repository a hidden project is ('git').
     // repos: one per distinct repository among the rows, and every repository whose switch is on (filled by task 7); absent = no switch shown.
-    'prs.list': { output: { mine: Row[]; waiting: Row[]; nextCheckAt: number; toolsOff?: 'port' | 'tripwire'; unchecked?: number; waitingIncomplete?: true; hiddenWaiting?: number; hiddenUnknown?: true; repos?: { repo: Repo; agentsMayApprove: boolean }[] } }
+    'prs.list': { output: { mine: Row[]; waiting: Row[]; nextCheckAt: number; toolsOff?: 'port' | 'tripwire'; unchecked?: number; waitingIncomplete?: true; hiddenWaiting?: number; hiddenUnknown?: 'orca' | 'git'; repos?: { repo: Repo; agentsMayApprove: boolean }[] } }
     'review.open': { input: { ref: PullRequestRef }; output: { opened: true } }
     'pr.get': {
-      input: { ref: PullRequestRef }
+      // look: the tab only wants the head, after a pr.changed. Nothing it would not draw is asked of the host then: no
+      // merging, no mayWrite.
+      input: { ref: PullRequestRef; look?: true }
       output: {
         pr: PullRequest
         files: ChangedFile[]
@@ -142,7 +145,8 @@ export function createPulls(
   const limits = { ...LIST_LIMITS, ...given }
   // Local workspaces, `first` in front, with the repository their origin remote points at: null for none on a host Tandem
   // knows, undefined when git did not say in time.
-  // Of a project in `hidden` only one workspace is read, last: its repository is the same in all of them.
+  // Of a project in `hidden` only one workspace is read: its repository is the same in all of them. Those come first and
+  // may use all there is: when time runs out, a shown project is "not checked", never a hidden one listed.
   async function localRepos(first?: string, allMs = limits.ALL_MS, hidden = new Set<string>()): Promise<{ ws: Workspace; repo: Repo | null | undefined; hidden: boolean }[]> {
     const added = await gitlabHosts(deps)
     // On this machine: 'local' for a worktree, null for a project-group folder. Not SSH or a remote runtime.
@@ -150,8 +154,8 @@ export function createPulls(
     const seen = new Set<string>()
     const local = (await deps.workspaces())
       .filter((w) => (w.hostId === null || w.hostId === 'local') && !(isHidden(w) && (seen.has(w.projectId!) || !seen.add(w.projectId!))))
-      .sort((x, y) => Number(isHidden(x)) - Number(isHidden(y)) || Number(y.id === first) - Number(x.id === first))
-    const msOf = (ws: Workspace) => (ws.id === first ? limits.ALL_MS : Math.min(limits.GIT_MS, limits.EACH_MS)) // the focused workspace may use all there is
+      .sort((x, y) => Number(isHidden(y)) - Number(isHidden(x)) || Number(y.id === first) - Number(x.id === first))
+    const msOf = (ws: Workspace) => (ws.id === first || isHidden(ws) ? limits.ALL_MS : Math.min(limits.GIT_MS, limits.EACH_MS)) // the focused workspace may use all there is
     const repos = await each(local, 'a workspace', msOf, async (ws, ms) => {
       const remote = await deps.run('git', ['remote', 'get-url', 'origin'], { cwd: ws.path, timeoutMs: ms })
       if (remote.code === null) throw new HostError('timed out')
@@ -161,16 +165,17 @@ export function createPulls(
   }
 
   // What the lists are made from: the workspaces of projects shown in Orca, and the repositories that are only in hidden
-  // ones. unknown: Orca did not say which are hidden, or a hidden one's repository could not be read.
-  type Shown = { local: { ws: Workspace; repo: Repo | null | undefined }[]; hidden: Set<string>; unknown: boolean }
+  // ones. away: the repository of each hidden project, as read. unknown: who did not say what is hidden.
+  type Shown = { local: { ws: Workspace; repo: Repo | null | undefined }[]; away: (Repo | null | undefined)[]; hidden: Set<string>; unknown?: 'orca' | 'git' }
   async function shownRepos(first?: string, allMs?: number): Promise<Shown> {
     const ids = await within(limits.SOON_MS, (async () => (deps.hiddenProjects ? deps.hiddenProjects() : []))()).catch(() => null)
     if (ids === null) deps.log('prs.list: Orca did not say which projects are hidden')
     const all = await localRepos(first, allMs, new Set(ids))
     const local = all.filter((r) => !r.hidden)
     const shown = new Set(local.flatMap(({ repo }) => (repo ? [hostRepo(repo)] : [])))
-    const away = all.filter((r) => r.hidden)
-    return { local, hidden: new Set(away.flatMap(({ repo }) => (repo && !shown.has(hostRepo(repo)) ? [hostRepo(repo)] : []))), unknown: ids === null || away.some((r) => r.repo === undefined) }
+    const away = all.filter((r) => r.hidden).map((r) => r.repo)
+    const unknown = ids === null ? 'orca' : away.includes(undefined) ? 'git' : undefined
+    return { local, away, hidden: new Set(away.flatMap((repo) => (repo && !shown.has(hostRepo(repo)) ? [hostRepo(repo)] : []))), ...(unknown ? { unknown } : {}) }
   }
 
   async function filesOf(ref: PullRequestRef) {
@@ -237,8 +242,10 @@ export function createPulls(
     const lists = await Promise.all(
       hosts.map(async (host) => {
         // Bitbucket alone has no list across repositories: it gets those open in Orca. The others get the host that is asked.
-        // A workspace whose git did not answer may be one of them.
-        const read = host.kind === 'bitbucket' ? (await reading).local.map(({ repo }) => repo) : [host]
+        // A workspace whose git did not answer may be one of them. The hidden ones are asked about too: only so can the panel
+        // say how many it left out.
+        const { local, away } = await (host.kind === 'bitbucket' ? reading : { local: [], away: [] })
+        const read = host.kind === 'bitbucket' ? [...local.map(({ repo }) => repo), ...away] : [host]
         return within(limits.EACH_MS, ask(host, read.flatMap((repo) => (repo?.kind === host.kind ? [repo] : [])), !read.includes(undefined))).catch((error) => {
           deps.log(`waiting list: ${host.host} not read: ${error instanceof HostError ? error.message : 'error'}`)
           return { rows: [], complete: false }
@@ -347,7 +354,7 @@ export function createPulls(
     awaiting,
 
     // The open pull request of each local workspace's branch, and the ones waiting for the user's review.
-    async list(): Promise<{ mine: Row[]; waiting: Row[]; nextCheckAt: number; unchecked?: number; waitingIncomplete?: true; hiddenWaiting?: number; hiddenUnknown?: true; repos: { repo: Repo; agentsMayApprove: boolean }[] }> {
+    async list(): Promise<{ mine: Row[]; waiting: Row[]; nextCheckAt: number; unchecked?: number; waitingIncomplete?: true; hiddenWaiting?: number; hiddenUnknown?: 'orca' | 'git'; repos: { repo: Repo; agentsMayApprove: boolean }[] }> {
       const started = Date.now()
       const first = await focused().catch(() => undefined)
       const reading = shownRepos(first, limits.ALL_MS / 2)
@@ -363,13 +370,14 @@ export function createPulls(
         if (row && key && !listed.has(key)) listed.set(key, row)
       }
       const mine = await withReviews([...listed.values()])
+      const { unknown } = await reading
       const unchecked = found.filter((row) => row === undefined).length
       // A switch that is on is always listed, so it can always be seen and turned off.
       const repos = new Map<string, Repo>()
       for (const repo of await switchesOn(deps)) repos.set(repoKey(repo), repo)
       for (const { ref: { kind, host, path } } of mine) if (!repos.has(repoKey({ kind, host, path }))) repos.set(repoKey({ kind, host, path }), { kind, host, path })
       const switches = await Promise.all([...repos.values()].map(async (repo) => ({ repo, agentsMayApprove: await switchOn(deps, repo) })))
-      return { mine, waiting: waiting.rows, nextCheckAt: await nextCheckAt(deps), ...(unchecked > 0 ? { unchecked } : {}), ...(waiting.complete ? {} : { waitingIncomplete: true as const }), ...(waiting.hidden > 0 ? { hiddenWaiting: waiting.hidden } : {}), ...((await reading).unknown ? { hiddenUnknown: true as const } : {}), repos: switches }
+      return { mine, waiting: waiting.rows, nextCheckAt: await nextCheckAt(deps), ...(unchecked > 0 ? { unchecked } : {}), ...(waiting.complete ? {} : { waitingIncomplete: true as const }), ...(waiting.hidden > 0 ? { hiddenWaiting: waiting.hidden } : {}), ...(unknown ? { hiddenUnknown: unknown } : {}), repos: switches }
     },
 
     // A host that limits requests is waited for as it says, once, then read again; still limited, the tab is told when.
@@ -573,17 +581,19 @@ export function forTab(deps: Deps, pulls: Pick<ReturnType<typeof createPulls>, '
     const answer = await pulls.get(input)
     const { pr } = answer
     const ref = checkRef(input)
+    const looking = (input as { look?: unknown }).look === true
     const whole = answer.complete && answer.filesProblem === undefined
     if (whole) shown.add(shownKey(ref, pr.head.sha))
     if (pr.state !== 'open' || pr.author === '' || pr.author !== answer.me) {
       await openRequests(deps, ref, pr, false) // every read ends what has ended, here a closed pull request's requests
-      if (pr.state !== 'open') return answer
+      if (pr.state !== 'open' || looking) return answer
       // Known, or known to be unknown, before the tab can draw Approve. Only information: no verdict is refused for it.
       const mayWrite = await within(ms, adapterFor(ref).then((adapter) => adapter.mayWrite({ kind: ref.kind, host: ref.host, path: ref.path }))).catch((error) => ({
         problem: error instanceof HostError ? error.message : `${HOST_NAMES[ref.kind]} gave no reason`
       }))
       return { ...answer, mayWrite }
     }
+    if (looking) return (await openRequests(deps, ref, pr, false), answer)
     const host = HOST_NAMES[ref.kind]
     const merging: Merging & { chosen?: string } = await (await adapterFor(ref)).merging(ref, pr).catch((error) => {
       const why = error instanceof HostError ? error.message : `${host} gave no reason.`

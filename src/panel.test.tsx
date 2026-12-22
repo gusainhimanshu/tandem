@@ -618,12 +618,14 @@ test('projects hidden in Orca: a waiting pull request left out is counted, and "
   assert.equal(panel.find({ type: 'EmptyState' }), null)
 })
 
-test('Orca does not say which projects are hidden: the panel says hidden ones may be listed; with an answer it says nothing', async () => {
-  panel = await mount(panelModule, { host: host({ 'auth.status': signedIn, 'prs.list': { ...list, hiddenUnknown: true } }, []) })
-  await panel.settled()
-  assert.ok(panel.find({ text: /Could not find out which projects are hidden in Orca/ }))
-  panel.unmount()
+test('hidden projects may be listed: the panel says who did not answer, Orca or git; with an answer it says nothing', async () => {
+  for (const [hiddenUnknown, why] of [['orca', 'Orca did not say which projects are hidden'], ['git', 'Git did not answer in time for a project hidden in Orca']]) {
+    panel = await mount(panelModule, { host: host({ 'auth.status': signedIn, 'prs.list': { ...list, hiddenUnknown } }, []) })
+    await panel.settled()
+    assert.ok(panel.find({ text: `${why}, so pull requests of hidden projects may be listed. Check now tries again.` }), JSON.stringify(panel.summary()))
+    panel.unmount()
+  }
   panel = await mount(panelModule, { host: host({ 'auth.status': signedIn }, []) })
   await panel.settled()
-  assert.equal(panel.find({ text: /hidden in Orca/ }), null)
+  assert.equal(panel.find({ text: /hidden/ }), null)
 })

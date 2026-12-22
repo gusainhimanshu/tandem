@@ -240,7 +240,7 @@ async function probe(env: Env) {
   drawNote(env)
   const seq = ++t.seq
   try {
-    const head = ((await env.request('pr.get', { ref: t.ref })) as PrAnswer).pr.head.sha
+    const head = ((await env.request('pr.get', { ref: t.ref, look: true })) as PrAnswer).pr.head.sha
     // A later read has answered already. If the two disagree they cannot be put in order: look once more.
     if (t.host && seq < t.host.seq) return void (head !== t.host.head && lookSoon(env)) // not an event: the notice does not say "changed"
     if (heard(t, head, seq)) t.seen++ // the head moved: a Refresh that is reading reads again

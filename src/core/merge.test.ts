@@ -546,3 +546,22 @@ test('a repository the person cannot write to: information only, the verdict is 
   await s.verdicts.post({ ref: s.ref, verdict: 'approve', headSha: H1 })
   assert.deepEqual(approved, [H1])
 })
+
+test("the tab's look at the head asks the host neither about merging nor about writing, and still notes what ended", async () => {
+  for (const author of ['me', 'someone-else']) {
+    const s = setup({ author })
+    let asked = 0
+    s.adapter.mayWrite = async () => (asked++, true)
+    if (author === 'me') await s.ask('x')
+    s.calls.length = 0
+    const answer: any = await s.tab({ ref: s.ref, look: true })
+    assert.equal(answer.pr.head.sha, H1)
+    assert.deepEqual([asked, s.calls.includes('merging'), 'mayWrite' in answer, 'merging' in answer], [0, false, false, false], author)
+    s.host.state = 'closed'
+    await s.tab({ ref: s.ref, look: true })
+    assert.equal(s.store.has(`request:github.com/o/r#${s.ref.number}`), false)
+    s.host.state = 'open'
+    await s.tab({ ref: s.ref })
+    assert.equal(asked, author === 'me' ? 0 : 1, 'an open or a Refresh asks, once')
+  }
+})

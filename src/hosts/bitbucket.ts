@@ -421,12 +421,13 @@ export const bitbucket: MakeAdapter = (transport: Transport): HostAdapter => {
     },
 
     // The person's own list of repositories they were given access to in this workspace, which leaves out a public one they
-    // were given none in. So "not listed" means they cannot write, but only when the whole answer was seen. A person outside
-    // the workspace gets a 403, as a token with too few scopes does: that says nothing, so it is thrown.
+    // were given none in. So "not listed" means they cannot write, but only when the whole answer was seen. The filter is
+    // Bitbucket's "contains", which takes any letter case (an address may be typed in another one); the whole name is compared
+    // here. A person outside the workspace gets a 403, as a token with too few scopes does: that says nothing, so it is thrown.
     async mayWrite(repo) {
       repoPath(repo)
-      const q = encodeURIComponent(`repository.full_name="${repo.path}"`)
-      const { items, done } = await pages(`/user/workspaces/${repo.path.split('/')[0]}/permissions/repositories?q=${q}`, 1)
+      const q = encodeURIComponent(`repository.full_name~"${repo.path}"`)
+      const { items, done } = await pages(`/user/workspaces/${repo.path.split('/')[0]}/permissions/repositories?q=${q}&pagelen=100`, 1)
       const mine = items.find((p) => str(p?.repository?.full_name).toLowerCase() === repo.path.toLowerCase())
       if (!mine && done) return false
       const permission = str(mine?.permission)

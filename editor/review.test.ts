@@ -3002,6 +3002,17 @@ test('Tandem cannot find out whether you can write there: it says so with the re
   }
 })
 
+test('the look at the head after a pr.changed says that it is one; an open and a Refresh do not', async () => {
+  const w = live()
+  const t = await open(w.answers)
+  await settle()
+  prChanged(t.env, ref)
+  await probed()
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.deepEqual(t.calls.filter((c) => c.name === 'pr.get').map((c) => c.input.look), [undefined, true, undefined])
+})
+
 test('a repository you can write to, your own pull request and a closed one say nothing and take no extra step', async () => {
   for (const answer of [readOnly(true), mine(), readOnly(undefined, { pr: pr({ state: 'merged' }) })]) {
     const t = await open({ 'pr.get': answer })

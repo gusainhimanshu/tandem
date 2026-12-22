@@ -87,8 +87,18 @@ test('GitLab conflicts: has_conflicts false says nothing while GitLab has not lo
   assert.equal((await glConflicts({ has_conflicts: false, merge_status: 'checking' }, new HostError('GitLab answered 502', 502))).conflicts, 'not_yet')
 })
 
-test('GitLab conflicts: cannot be merged with no conflict named, or no status at all, is not known, never "none"', async () => {
-  assert.match(problem((await glConflicts({ has_conflicts: false, merge_status: 'cannot_be_merged', detailed_merge_status: 'commits_status' })).conflicts), /GitLab did not say/)
+test('GitLab conflicts: a missing source branch, or one with no commits, is not a conflict though has_conflicts is true', async () => {
+  for (const has_conflicts of [true, false])
+    assert.match(problem((await glConflicts({ has_conflicts, merge_status: 'cannot_be_merged', detailed_merge_status: 'commits_status' })).conflicts), /source branch is missing or has no commits/)
+})
+
+test('GitLab conflicts: a branch that needs a rebase with has_conflicts false has no conflict, also without merge_status (deprecated)', async () => {
+  for (const rest of [{ merge_status: 'can_be_merged' }, { merge_status: 'cannot_be_merged' }, {}])
+    assert.deepEqual(await glConflicts({ has_conflicts: false, detailed_merge_status: 'need_rebase', ...rest }), { conflicts: 'none', reads: 1 }, JSON.stringify(rest))
+  assert.equal((await glConflicts({ has_conflicts: false, merge_status: 'unchecked', detailed_merge_status: 'need_rebase' })).conflicts, 'not_yet')
+})
+
+test('GitLab conflicts: no status at all is not known, never "none"', async () => {
   assert.match(problem((await glConflicts({})).conflicts), /GitLab did not say/)
 })
 
@@ -151,7 +161,7 @@ test('Bitbucket: admin and write can write; read, none and a repository not on t
   for (const [values, may] of [[[permission('acme/kettle', 'admin')], true], [[permission('Acme/Kettle', 'write')], true], [[permission('acme/kettle', 'read')], false], [[permission('acme/kettle', 'none')], false], [[], false]] as const) {
     const host = fake(() => ({ values }))
     assert.equal(await bitbucket(host.transport).mayWrite(BB), may, JSON.stringify(values))
-    assert.deepEqual(host.sent.map((r) => decodeURIComponent(r.path)), ['/user/workspaces/acme/permissions/repositories?q=repository.full_name="acme/kettle"'])
+    assert.deepEqual(host.sent.map((r) => decodeURIComponent(r.path)), ['/user/workspaces/acme/permissions/repositories?q=repository.full_name~"acme/kettle"&pagelen=100'])
   }
 })
 
@@ -167,4 +177,16 @@ test('a repository address that is not one is refused on every host before anyth
     await assert.rejects(make(host.transport).mayWrite({ ...repo, path: 'acme/ket"tle?x' }), /refused/)
     assert.equal(host.sent.length, 0)
   }
+})
+
+test('Bitbucket: an address in another letter case finds the repository; one whose name only contains it is not it', async () => {
+  // As Bitbucket documents its filter: = compares as written, ~ is "case-insensitive text contains".
+  const all = [permission('acme/kettle', 'write'), permission('acme/kettle-docs', 'read')]
+  const host = fake((r) => {
+    const [, op, want] = /full_name(=|~)"([^"]+)"/.exec(decodeURIComponent(r.path))!
+    return { values: all.filter((p) => (op === '=' ? p.repository.full_name === want : p.repository.full_name.includes(want!.toLowerCase()))) }
+  })
+  assert.equal(await bitbucket(host.transport).mayWrite({ ...BB, path: 'Acme/Kettle' }), true)
+  assert.equal(await bitbucket(host.transport).mayWrite({ ...BB, path: 'acme/kettle-docs' }), false)
+  assert.equal(await bitbucket(host.transport).mayWrite({ ...BB, path: 'acme/kett' }), false)
 })

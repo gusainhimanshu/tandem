@@ -152,14 +152,17 @@ const WHY_NOT: Record<string, string> = {
   approvals_syncing: 'GitLab is still working out whether it can merge. Try again shortly.',
   mergeable: 'GitLab says it can be merged, but refused. Try again.'
 }
-// has_conflicts is false also while GitLab has not looked ("Returns false unless merge_status is cannot_be_merged"), so
-// "none" needs GitLab to say it can be merged. detailed_merge_status names one reason only (a draft hides a conflict), so
-// it is read for what it does say, and merge_status for the rest.
+// has_conflicts is GitLab's "cannot be merged" (its source): true also when the source branch is gone or has no commits,
+// which detailed_merge_status then names; and false while GitLab has not looked. detailed_merge_status says checking,
+// unchecked or preparing before any other reason, so with has_conflicts false a later reason (need_rebase, not_approved)
+// means that GitLab looked and found no conflict. It names one reason only: a draft hides a conflict, and hides a missing
+// branch, which then still reads as a conflict here.
 function conflictsOf(mr: any): Conflicts {
   const [detailed, status] = [str(mr?.detailed_merge_status), str(mr?.merge_status)]
+  if (detailed === 'commits_status') return { problem: 'its source branch is missing or has no commits.' }
   if (mr?.has_conflicts === true || detailed === 'conflict') return 'conflicts'
   if (['unchecked', 'checking', 'cannot_be_merged_recheck'].includes(status) || ['unchecked', 'checking', 'preparing'].includes(detailed)) return 'not_yet'
-  if (status === 'can_be_merged' || detailed === 'mergeable') return 'none'
+  if (status === 'can_be_merged' || (mr?.has_conflicts === false && detailed !== '' && detailed !== 'not_open')) return 'none'
   return { problem: 'GitLab did not say.' }
 }
 export function whyNotMerged(status: unknown): string {

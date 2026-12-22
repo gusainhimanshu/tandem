@@ -950,7 +950,7 @@ test('a comment author\'s login over 1,000 characters is cut like the other long
 
 // ---- Projects hidden in Orca (0.1.1) ----
 // Workspace i is of project p<i>, in repository o/r<i> unless `remote` says otherwise; the waiting list has one row in each of `waiting`.
-function withHidden(n: number, hidden: string[] | null | Error, opts: { waiting?: string[]; remote?: (i: number) => string | null; hang?: number } = {}) {
+function withHidden(n: number, hidden: string[] | null | Error, opts: { waiting?: string[]; remote?: (i: number) => string | null; hang?: number; delayMs?: number; allMs?: number } = {}) {
   const f = manyWorkspaces(n, opts)
   const { deps, logs } = fakeDeps(f.workspaces.map((w, i) => ({ ...w, projectId: `p${i}` })), {
     run: f.fakeRun,
@@ -965,7 +965,7 @@ function withHidden(n: number, hidden: string[] | null | Error, opts: { waiting?
     if (repo.kind !== 'github') throw new HostError('Not signed in', 401)
     return fakeAdapter({ awaitingMyReview: async () => ({ rows: (opts.waiting ?? []).map((path) => ({ ref: { ...ref, path, number: 9 }, title: path, updatedAt: 0 })), complete: true }) })
   }
-  return { pulls: createPulls(deps, adapterFor as never, async () => undefined, { ...LIST_LIMITS, GIT_MS: 100, ALL_MS: 2_000 }), asked, logs }
+  return { pulls: createPulls(deps, adapterFor as never, async () => undefined, { ...LIST_LIMITS, GIT_MS: 100, ALL_MS: opts.allMs ?? 2_000 }), asked, logs }
 }
 const paths = (rows: { ref: PullRequestRef }[]) => rows.map((r) => r.ref.path).sort()
 
@@ -991,8 +991,33 @@ test('prs.list: nothing hidden says nothing; a repository that is also in a show
 test("prs.list: Orca does not say which are hidden, fails, or a hidden one's repository cannot be read: everything is listed and the panel is told", async () => {
   for (const hidden of [null, new Error('unknown_method')]) {
     const out = await withHidden(2, hidden, { waiting: ['o/r1'] }).pulls.list()
-    assert.deepEqual([out.mine.length, out.waiting.length, out.hiddenUnknown], [2, 1, true])
+    assert.deepEqual([out.mine.length, out.waiting.length, out.hiddenUnknown], [2, 1, 'orca'])
   }
   const out = await withHidden(2, ['p1'], { waiting: ['o/r1'], hang: 1 }).pulls.list()
-  assert.deepEqual([out.mine.length, out.waiting.length, out.hiddenUnknown], [1, 1, true])
+  assert.deepEqual([out.mine.length, out.waiting.length, out.hiddenUnknown], [1, 1, 'git'])
+})
+
+test('prs.list: a waiting pull request in a hidden project is left out and counted on every host, Bitbucket included, which is asked about the hidden repository too', async () => {
+  for (const [kind, host] of [['github', 'github.com'], ['gitlab', 'gitlab.com'], ['bitbucket', 'bitbucket.org']] as const) {
+    const f = manyWorkspaces(2, { remote: (i) => `https://${host}/o/r${i}` })
+    const { deps } = fakeDeps(f.workspaces.map((w, i) => ({ ...w, projectId: `p${i}` })), { run: f.fakeRun, hiddenProjects: async () => ['p1'] })
+    const row = (path: string) => ({ ref: { kind, host, path, number: 9 }, title: path, updatedAt: 0 })
+    const adapterFor = async (repo: { kind: string; path: string }) => {
+      if (repo.kind !== kind) throw new HostError('Not signed in', 401)
+      return fakeAdapter({
+        pullRequestForBranch: async () => null,
+        // As the real ones: Bitbucket answers for the repositories it is asked about, the others for all there are.
+        awaitingMyReview: async (repos) => ({ rows: kind === 'bitbucket' ? repos.map((r) => row(r.path)) : [row('o/r0'), row('o/r1')], complete: true })
+      })
+    }
+    const out = await createPulls(deps, adapterFor as never).list()
+    assert.deepEqual([paths(out.waiting), out.hiddenWaiting, out.hiddenUnknown], [['o/r0'], 1, undefined], kind)
+  }
+})
+
+test('prs.list on a full, slow computer: the hidden projects are read before the shown ones, so what is cut is "not checked", never the filter', async () => {
+  const w = withHidden(60, ['p59'], { waiting: ['o/r59'], delayMs: 60, allMs: 400 })
+  const out = await w.pulls.list()
+  assert.ok((out.unchecked ?? 0) > 0, 'time did run out')
+  assert.deepEqual([out.waiting, out.hiddenWaiting, out.hiddenUnknown], [[], 1, undefined])
 })
