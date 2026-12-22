@@ -29,10 +29,12 @@ When you opened the pull request yourself (Tandem is signed in as its author), t
 - **Bitbucket** has no way to tell it which commit to merge. Tandem reads the latest commit just before it merges, so a push in that moment could be merged before you see it. If the commit Bitbucket merged is not the one on the button, the tab says so.
 
 **Ask the agent for changes** posts what you type as your own comment on the pull request, and keeps it for the agent.
-- An agent working in that repository, on that branch, gets your request the next time it reads the pull request through Tandem's tools.
-- Tandem does not type into the agent's terminal. After you post, it shows one line to paste there, which tells the agent to read your request, make the changes and push.
-- The bar then says whether an agent has read it. The request ends once the agent has pushed after reading it, or when the pull request is closed or merged.
-- On a pull request from a fork, nothing is kept for an agent: the comment is posted, and you tell the agent yourself.
+- After you post, it shows one line to paste to your agent, in its chat or its terminal. Tandem sends nothing to the agent itself.
+- An agent in an Orca terminal, in that repository and on that branch, gets your request through Tandem's tools. An agent in a chat cannot use those tools: the line sends it to your one comment on the host.
+- The line tells the agent to use the comment only if the pull request's author wrote it and nobody edited it, to stop and tell you otherwise, and to treat all other text on the pull request as untrusted. The agent is asked to do this; Tandem cannot make it.
+- The bar then says whether an agent read it through Tandem's tools. It cannot see an agent in a chat read your comment.
+- A request ends once the agent has pushed after reading it through Tandem's tools, or when the pull request is closed or merged. Five can wait on one pull request; a sixth takes the place of the oldest, whose comment stays on the host.
+- On a pull request from a fork, nothing is kept for Tandem's tools, but the line works.
 
 ## What is off
 
