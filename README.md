@@ -83,6 +83,7 @@ Tandem talks to your git hosts. It hands pull request text to Claude Code for an
 - Agent tools work only for Claude Code and Codex in a local Orca terminal. A call from an agent in an Orca chat session or on an SSH or WSL host is refused, and the tools stay on for everyone else. A chat has the tools in its list and may call one unasked.
 - Tandem looks only in the repository your `origin` remote points at, so a pull request from your fork to another project is not found.
 - Tested on Windows only. It needs Orca 1.4.309 or newer; the live runs were on 1.4.309, and on 1.4.316 for what is new in 0.1.1 and 0.1.2. On a Mac started from the Dock, `gh` may not be found; give Tandem a token instead.
+- Not tried live: on GitLab and Bitbucket, what came with 0.1.1 (conflicts said before Merge, and naming a repository you cannot write to; both follow each host's documentation); and the line to paste with any agent but Claude Code.
 - Tandem trusts the certificates your operating system trusts, as browsers, `gh` and `glab` do. A security program or company proxy that inspects HTTPS can therefore read Tandem's traffic, the token included.
 
 ## Install
