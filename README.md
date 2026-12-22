@@ -2,6 +2,15 @@
 
 An [Orca](https://github.com/stablyai/orca) plugin where people and AI agents review pull requests together, on GitHub, GitLab and Bitbucket Cloud. See [docs/brief.md](docs/brief.md) for why and [docs/architecture.md](docs/architecture.md) for how.
 
+## New in 0.1.1
+
+- **Conflicts are said before you merge**, and Merge is off while the host says there is one.
+- **A repository you cannot write to is named before you can approve**, with one extra press.
+- **Projects hidden in Orca are left out** of the pull request list.
+- **The line to paste after "Ask the agent for changes" works in an agent's chat** as well as in its terminal.
+
+It asks for no new permission. **Not tried live:** the parts new in 0.1.1 on GitLab and Bitbucket (they follow each host's documentation), and the line to paste with any agent but Claude Code.
+
 ## What works
 
 On GitHub, GitLab and Bitbucket Cloud:
@@ -63,7 +72,7 @@ Automatic reviews are off in this version. The **Review automatically** setting 
 - **In Tandem's plugin storage in Orca:** the review ledger (which pull request and head was reviewed, and the summary comment's id), the text of a review that is not fully posted yet, the per-repository switches, one-off approvals, the GitLab addresses you added, and the ids of review terminals, the text of each request to the agent until it ends (it is the same as your posted comment), and the way you last merged with in each repository (one word, such as "squash").
 - **A pointer file** under `.tandem/` in each repository whose review you opened (see Install), and a **folder per review run** (`tandem-reviews` under your local app data on Windows, or the temp folder elsewhere), removed when the run ends.
 
-To remove Tandem: first press **Forget token** in the panel for each host with a token, and **Forget host** for each GitLab you added. Uninstalling may not remove the plugin's secrets or storage. Then run `orca plugin uninstall` with the key `orca plugin list` shows for Tandem, and delete the `.tandem/` folders yourself. A request to the agent is deleted when it ends: after the agent pushes, or when the pull request is merged or closed. The remembered way to merge has no button of its own; it goes with Tandem's plugin storage.
+To remove Tandem: first press **Forget token** in the panel for each host with a token, and **Forget host** for each GitLab you added. Then run `orca plugin uninstall` with the key `orca plugin list` shows for Tandem, and delete the `.tandem/` folders yourself. Uninstalling deletes Tandem's storage and its encrypted secrets file (read in Orca 1.4.316's code, not tried). A request to the agent is deleted when it ends: after the agent pushes, or when the pull request is merged or closed. The remembered way to merge has no button of its own; it goes with Tandem's plugin storage.
 
 Tandem talks to your git hosts. It hands pull request text to Claude Code for an AI review, and through the agent tools to whichever agent calls them, Codex included. It sends nothing anywhere else and has no telemetry.
 
@@ -74,15 +83,17 @@ Tandem talks to your git hosts. It hands pull request text to Claude Code for an
 - Agent tools are an HTTP endpoint on `127.0.0.1:47811`, on this computer only. Tandem answers a call only when Orca announced it, and turns them all off on one it did not.
 - Agent tools work only for Claude Code and Codex in a local Orca terminal. A call from an agent in an Orca chat session or on an SSH or WSL host turns all agent tools off, for every agent and for AI reviews, until you press **Resume agent tools** in the panel. A chat has the tools in its list and may call one unasked.
 - Tandem looks only in the repository your `origin` remote points at, so a pull request from your fork to another project is not found.
-- Tested on Windows only. It needs Orca 1.4.309 or newer; the live runs were on 1.4.309. On a Mac started from the Dock, `gh` may not be found; give Tandem a token instead.
+- Tested on Windows only. It needs Orca 1.4.309 or newer; the live runs were on 1.4.309, and on 1.4.316 for what is new in 0.1.1. On a Mac started from the Dock, `gh` may not be found; give Tandem a token instead.
 - Tandem trusts the certificates your operating system trusts, as browsers, `gh` and `glab` do. A security program or company proxy that inspects HTTPS can therefore read Tandem's traffic, the token included.
 
 ## Install
 
 1. Install Orca 1.4.309 or newer, and turn plugins on in Settings → Plugins.
-2. Once 0.1.0 is released, run `orca plugin install gusainhimanshu/tandem@v0.1.0`. Before that, `orca plugin install gusainhimanshu/tandem` installs the current `main`, pinned to its commit; after it, the same line takes the newest release. Orca lists the access Tandem asks for; read it before you approve.
+2. Run `orca plugin install gusainhimanshu/tandem@v0.1.1`. Orca lists the access Tandem asks for; read it before you approve.
 3. Open a repository as an Orca project, open the Tandem panel in the right sidebar, and sign in to its host there (or sign in to `gh` or `glab`).
 4. Press a pull request to open its review.
+
+**To update from 0.1.0,** run `orca plugin update gusainhimanshu.tandem`. Orca moves an install made from a version tag to the newest one, and asks for no new approval, because 0.1.1 asks for no new access. Your sign-ins, settings, switches and open requests are kept. Do not uninstall first: that deletes them.
 
 To try a copy of this repository instead: `git clone https://github.com/gusainhimanshu/tandem`, then `orca plugin dev load ./tandem` (there is nothing to build), and `orca plugin dev unload ./tandem` to stop. A development copy can be driven from any terminal on the computer through Orca's command line, an agent's included, so try it on a test repository.
 
