@@ -143,26 +143,27 @@ export function merge(
 
 // The person's send-back: their comment on the host (the built line, a blank line, the text as typed), then the request
 // kept for an agent. Nothing is kept for a fork's pull request. Refused before anything is posted when it cannot be done.
+// At MAX_REQUESTS the oldest makes room and `dropped` says so: an agent in a chat never reads one through Tandem's tools,
+// so with such an agent none would end. Its comment stays on the host.
 export function sendBack(
   deps: Pick<Deps, 'storage' | 'now'>,
   adapterFor: (repo: Repo) => Promise<HostAdapter>,
   ref: PullRequestRef,
   expectedHead: string,
   typed: unknown
-): Promise<{ comment: Comment; kept: boolean; why?: string }> {
+): Promise<{ comment: Comment; kept: boolean; why?: string; dropped?: true }> {
   if (typeof typed !== 'string' || typed.trim() === '') return Promise.reject(refused('say what the agent should change'))
   return oneAtATime(ref, async () => {
     const adapter = await adapterFor(ref)
     const pr = await ownAtHead(adapter, ref, expectedHead)
     const all = await readRequests(deps, ref)
     const open = all.filter((r) => !ended(pr, r))
-    if (open.length >= MAX_REQUESTS) throw refused('Five requests are already waiting for an agent on this pull request.')
     const text = textOf({ kind: 'person' }, `Asked the agent for changes at ${expectedHead.slice(0, 7)}, through Tandem:\n\n${typed}`)
     const comment = await adapter.comment(ref, null, text)
     if (pr.fromFork) return { comment, kept: false }
     try {
-      await deps.storage.set(requestKey(ref), [...open, { headSha: expectedHead, at: deps.now(), text: typed }] as unknown as Json)
-      return { comment, kept: true }
+      await deps.storage.set(requestKey(ref), [...open.slice(1 - MAX_REQUESTS), { headSha: expectedHead, at: deps.now(), text: typed }] as unknown as Json)
+      return { comment, kept: true, ...(open.length >= MAX_REQUESTS ? { dropped: true as const } : {}) }
     } catch (error) {
       return { comment, kept: false, why: error instanceof Error ? error.message : 'storage failed' }
     }
