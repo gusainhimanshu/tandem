@@ -3,8 +3,8 @@
 import type { Json } from '../core/deps.ts'
 import { parsePatch } from '../core/diff.ts'
 import { readMarker } from '../core/marker.ts'
-import type { ChangedFile, Checks, Comment, PullRequestRef, Repo, Row, Thread, Verdict } from '../core/model.ts'
-import { countChecks, ownWords, refusedByHost, type HostAdapter, type MakeAdapter, type OpenPull } from './adapter.ts'
+import type { ChangedFile, Checks, Comment, Conflicts, PullRequestRef, Repo, Row, Thread, Verdict } from '../core/model.ts'
+import { countChecks, onceMore, ownWords, refusedByHost, type HostAdapter, type MakeAdapter, type OpenPull } from './adapter.ts'
 import { CONTEXT, THREAD_PAGES } from './github.ts'
 import { HostError, type Request, type Response, type Transport } from './transport.ts'
 
@@ -151,6 +151,23 @@ const WHY_NOT: Record<string, string> = {
   preparing: 'GitLab is still working out whether it can merge. Try again shortly.',
   approvals_syncing: 'GitLab is still working out whether it can merge. Try again shortly.',
   mergeable: 'GitLab says it can be merged, but refused. Try again.'
+}
+// has_conflicts is GitLab's "cannot be merged" (its source): true also when the source branch is gone or has no commits,
+// which detailed_merge_status then names; and false while GitLab has not looked. detailed_merge_status says checking,
+// unchecked or preparing before any other reason, so with has_conflicts false a later reason (need_rebase, not_approved)
+// means that GitLab looked and found no conflict. It names one reason only: a draft hides a conflict, and hides a missing
+// branch, which then still reads as a conflict here. A reason that is not one of these says nothing: not known.
+const LOOKED = new Set(
+  ('mergeable need_rebase draft_status ci_must_pass ci_still_running not_approved approvals_syncing requested_changes discussions_not_resolved merge_request_blocked merge_time ' +
+    'jira_association_missing security_policy_pipeline_check security_policy_violations status_checks_must_pass locked_paths locked_lfs_files title_regex').split(' ')
+)
+function conflictsOf(mr: any): Conflicts {
+  const [detailed, status] = [str(mr?.detailed_merge_status), str(mr?.merge_status)]
+  if (detailed === 'commits_status') return { problem: 'its source branch is missing or has no commits.' }
+  if (mr?.has_conflicts === true || detailed === 'conflict') return 'conflicts'
+  if (['unchecked', 'checking', 'cannot_be_merged_recheck'].includes(status) || ['unchecked', 'checking', 'preparing'].includes(detailed)) return 'not_yet'
+  if (status === 'can_be_merged' || (mr?.has_conflicts === false && LOOKED.has(detailed))) return 'none'
+  return { problem: 'GitLab did not say.' }
 }
 export function whyNotMerged(status: unknown): string {
   const value = typeof status === 'string' && /^[a-z_]{1,60}$/.test(status) ? status : 'unknown'
@@ -517,7 +534,17 @@ export const gitlab: MakeAdapter = (transport: Transport): HostAdapter => {
       const off = project?.merge_trains_enabled === true
         ? `${pr.base.branch} merges through GitLab's merge queue. Tandem does not add to a queue: merge on GitLab.`
         : ways.length === 0 ? `GitLab names a way to merge that Tandem does not know (${/^[a-z_]{1,40}$/.test(method) ? method : 'none'}). Merge on GitLab.` : undefined
-      return { ways, checks, ...(off ? { off } : {}) }
+      const conflicts = await onceMore(conflictsOf(mr), async () => conflictsOf(await get(mrPath(ref))))
+      return { ways, checks, conflicts, ...(off ? { off } : {}) }
+    },
+
+    // push_code, GitLab's own rule: a role from a group or a shared group counts, which the project's REST answer can miss.
+    async mayWrite(repo) {
+      projectPath(repo)
+      const { json } = await send({ method: 'POST', path: GRAPHQL, body: { query: 'query($path:ID!){project(fullPath:$path){userPermissions{pushCode}}}', variables: { path: repo.path } } })
+      const may = json?.data?.project?.userPermissions?.pushCode
+      if (typeof may !== 'boolean') throw new HostError('GitLab did not say')
+      return may
     },
 
     // Only the head goes with it (409 if it moved): the project's method and the merge request's squash setting apply, and

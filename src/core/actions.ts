@@ -134,6 +134,8 @@ export function merge(
     if (!shown(expectedHead)) throw refused('The changed files of this commit were not all read, so there is nothing to merge yet. Refresh.')
     const merging = await adapter.merging(ref, pr)
     if (merging.off) throw refused(merging.off)
+    // Known to fail, so not sent. "Not yet" and "could not find out" are sent: the host's own answer is the last word.
+    if (merging.conflicts === 'conflicts') throw refused('This pull request conflicts with its target branch. Ask the agent to rebase it, then press Refresh.')
     if (typeof way !== 'string' || !merging.ways.some((w) => w.id === way)) throw refused('This repository no longer allows that way to merge. Refresh.')
     if (gate.late) throw refused('Tandem took too long to check this pull request, so nothing was sent. Try again.')
     gate.sent = true

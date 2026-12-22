@@ -69,6 +69,7 @@ export default defineCheck({
       'prs.list': list,
     },
   },
+  'hidden in Orca: one left out, and not known': { requests: { 'auth.status': signedIn, 'prs.list': { ...list, hiddenWaiting: 1, hiddenUnknown: 'git' as const } } },
   'some workspaces not checked': { requests: { 'auth.status': signedIn, 'prs.list': { ...list, unchecked: 41 } } },
   'tools off (port)': { requests: { 'auth.status': signedIn, 'prs.list': { ...list, toolsOff: 'port' as const } } },
   'tools off (tripwire)': { requests: { 'auth.status': signedIn, 'prs.list': { ...list, toolsOff: 'tripwire' as const } } },

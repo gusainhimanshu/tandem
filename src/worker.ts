@@ -71,6 +71,10 @@ export function makeDeps(orca: OrcaWorkerApi): Deps {
       const { workspaces, truncated } = await call('workspace.list')
       return truncated ? null : workspaces.map((w) => w.id)
     },
+    hiddenProjects: async () => {
+      const { projects, truncated } = await call('project.list')
+      return truncated ? null : projects.filter((p) => p.hidden === true && (p.hostId === null || p.hostId === 'local')).map((p) => p.id)
+    },
     terminals: async (workspaceId) => (await call('terminal.list', { workspaceId })).terminals,
     launchAgent: (params) => call('agent.launch', params),
     openEditor: async (params) => {

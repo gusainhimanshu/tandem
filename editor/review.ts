@@ -3,7 +3,7 @@
 // page only as text nodes or ordinary attributes through h() below: never parsed as HTML, never an href,
 // never an event attribute (Threats, T8). Links open only https URLs on the pull request's own host.
 import type { PluginRequestOutput } from 'orca'
-import type { Anchor, Bullet, ChangedFile, Checks, Comment, HostKind, MergeOutcome, PullRequestRef, ReviewState, Summary, Thread } from '../src/core/model.ts'
+import type { Anchor, Bullet, ChangedFile, Checks, Comment, Conflicts, HostKind, MergeOutcome, PullRequestRef, ReviewState, Summary, Thread } from '../src/core/model.ts'
 import { summaryProblem, TOPIC_MAX } from '../src/core/summary.ts'
 
 type PrAnswer = PluginRequestOutput<'pr.get'>
@@ -144,6 +144,7 @@ export type Tab = {
   noteSig?: string // what the notice says now: it is not rebuilt (nor its focus lost) when nothing changed
   gate?: () => void // draws the phase onto the bar's verdict controls; run again when the phase may have changed
   asks?: { text: string; open: boolean } // the "Ask for changes" text while its box is open
+  outside?: string // someone else's open pull request in a repository you cannot write to, or Tandem could not find out: the short sentence that says so
   own?: boolean // the pull request on screen is your own (pr.get gave merging): Merge and "Ask the agent for changes"
   way?: string // the way chosen in "Merge as", kept across a Refresh while the repository still allows it
   // A merge sent from this tab, kept until the host says what became of it (merged or closed) or Merge is pressed again.
@@ -165,8 +166,10 @@ const newerOf = (t: PhaseOf) => (t.head && t.host && t.host.head !== t.head ? t.
 // When a Refresh puts the tab in 'look': whenever it draws something to decide on that the person has not had on
 // screen: a new head; verdict controls that were not there (merged or closed, open again); or a diff where none could
 // be drawn (the files were unread, and now are read). A "Decide" pressed with no diff on screen does not count for it.
-export const lookOwed = (before: { head?: string; open?: boolean; unread?: boolean }, after: { head: string; open: boolean; unread: boolean }) =>
-  after.head !== before.head || (before.open === false && after.open) || (!!before.unread && !after.unread)
+// Also when it says for the first time that the person cannot write to the repository, or that this is not known: a first
+// open too (start), so Approve is never on before "Decide on" was pressed beside that sentence.
+export const lookOwed = (before: { head?: string; open?: boolean; unread?: boolean; outside?: string }, after: { head: string; open: boolean; unread: boolean; outside?: string }) =>
+  after.head !== before.head || (before.open === false && after.open) || (!!before.unread && !after.unread) || (!!after.outside && !before.outside)
 export const phaseOf = (t: PhaseOf): Phase => (t.refreshing ? 'refreshing' : newerOf(t) ? 'stale' : t.look ? 'look' : t.sending ? 'sending' : 'fresh')
 // A box whose text is on its way (the "Ask for changes" box while the tab's phase is 'sending', a line comment while
 // its comment.post is out) takes no more typing: what is typed after Send would not go with it. Editable again when
@@ -237,7 +240,7 @@ async function probe(env: Env) {
   drawNote(env)
   const seq = ++t.seq
   try {
-    const head = ((await env.request('pr.get', { ref: t.ref })) as PrAnswer).pr.head.sha
+    const head = ((await env.request('pr.get', { ref: t.ref, look: true })) as PrAnswer).pr.head.sha
     // A later read has answered already. If the two disagree they cannot be put in order: look once more.
     if (t.host && seq < t.host.seq) return void (head !== t.host.head && lookSoon(env)) // not an event: the notice does not say "changed"
     if (heard(t, head, seq)) t.seen++ // the head moved: a Refresh that is reading reads again
@@ -253,7 +256,7 @@ function drawNote(env: Env, status?: string) {
   if (!n) return
   const newer = newerOf(t)
   const look = t.look && !!t.open // a pull request that is not open has nothing to decide: the press stays owed
-  const sig = `${t.head}|${newer}|${t.changed}|${look}|${status}`
+  const sig = `${t.head}|${newer}|${t.changed}|${look}|${status}|${t.outside}`
   if (sig === t.noteSig) return
   t.noteSig = sig
   // The focus may be on a button of the notice that is about to be replaced: it goes to its successor, or stays on the notice.
@@ -263,7 +266,7 @@ function drawNote(env: Env, status?: string) {
   if (newer) append(n, [h('strong', {}, 'New commits since you opened this: '), `${short(t.head!)} → ${short(newer)}. ${t.own ? 'Merge and Ask the agent for changes' : 'Approve and Ask for changes'} wait until you refresh. `, refreshButton(env, n)])
   else {
     // A head drawn by Refresh that the person has not looked at yet: the verdict controls wait for this second press.
-    if (look) append(n, [h('strong', {}, `Now showing ${short(t.head!)}: look at it before you decide. `), decideButton(env), ' '])
+    if (look) append(n, [t.outside ? h('strong', { class: 'outside' }, icon('risk'), t.outside) : null, h('strong', {}, `Now showing ${short(t.head!)}: look at it before you decide. `), decideButton(env), ' '])
     if (t.changed) append(n, [look ? 'It changed again. ' : 'This pull request changed. ', refreshButton(env, n)])
     else if (status && !look) append(n, [status])
   }
@@ -339,6 +342,24 @@ export function checksSentence(c: Checks, host: string): { text: string; warn: b
   }
   return c.passed ? { text: `${host}'s checks: all ${c.passed} passed.`, warn: false } : { text: `${host}'s checks: none ran on this commit.`, warn: false }
 }
+// What the host says about conflicts with the target branch, or null when there are none. "Not yet" and "could not find
+// out" are said, never left silent; they do not turn Merge off, because the host answers the press itself.
+export function conflictSentence(c: Conflicts | undefined, host: string, branch: string): string | null {
+  const into = branchText(branch)
+  if (c === 'none') return null
+  if (c === 'conflicts') return `This conflicts with ${into}, so ${host} cannot merge it. Ask the agent to rebase it onto ${into}, then press Refresh.`
+  if (c === 'not_yet') return `${host} has not worked out yet whether this conflicts with ${into}. Refresh in a moment to see.`
+  return `Tandem could not find out whether this conflicts with ${into}: ${c?.problem ?? `${host} did not say.`}`
+}
+// Whether the person can write to someone else's repository, as the host says: null when they can. short: the notice at the
+// top; long: the line that stays in the bar. Not writable is all the host says: whose it is, it does not.
+export function outsideSentence(may: PrAnswer['mayWrite'], repo: string): { short: string; long: string } | null {
+  if (may === true) return null
+  const shown = 'what you post there, an approval too, shows under your name to everyone who can see it.'
+  if (may === false) return { short: `You cannot write to ${repo}.`, long: `You cannot write to ${repo}: it is someone else's repository, or you may only read it. W${shown.slice(1)}` }
+  return { short: `Tandem could not find out whether you can write to ${repo}.`, long: `Tandem could not find out whether you can write to ${repo} (${(may?.problem ?? 'no reason was given').replace(/\.$/, '')}). If it is someone else's, ${shown}` }
+}
+const outsideOf = (data: PrAnswer, ref: PullRequestRef) => (data.pr.state === 'open' && !data.merging ? outsideSentence(data.mayWrite, ref.path) : null)
 // "Merged …" for the head that was named, or the alarm when the host merged another commit. Bitbucket names a commit by
 // its first 12 characters: the same commit when the named head starts with it, and only then.
 export function mergedSentence(named: string, actual: string, branch: string): string {
@@ -575,7 +596,8 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
     if (failed) append(result, [' ', refreshButton(env, result)])
   }
   const acts = h('div', { class: 'acts' })
-  append(bar, [rec, left, acts, result])
+  const outside = outsideOf(data, ref)
+  append(bar, [outside ? h('p', { class: 'outside' }, icon('risk'), h('span', {}, outside.long)) : null, rec, left, acts, result])
 
   // What the person was writing in "Ask for changes" is not lost with the box: its text, with no Send, to copy or
   // discard. If the pull request is opened again, a Refresh brings the box back with it.
@@ -608,7 +630,7 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
   // The way sent: the only one, or the one chosen while it is still allowed; none when the repository allows none.
   const way = () => (!mine ? undefined : mine.ways.length === 1 ? mine.ways[0]!.id : mine.ways.some((w) => w.id === tab.way) ? tab.way : undefined)
   const mergeWhy = () => (!mine || tab.merge?.hold ? ''
-    : mine.off ?? (!mine.ways.length ? `${HOST_NAME[ref.kind]} allows no way to merge this that Tandem can use. Merge on ${HOST_NAME[ref.kind]}.` : way() ? '' : 'Choose how to merge first.'))
+    : mine.off ?? (!mine.ways.length ? `${HOST_NAME[ref.kind]} allows no way to merge this that Tandem can use. Merge on ${HOST_NAME[ref.kind]}.` : mine.conflicts === 'conflicts' ? `It conflicts with ${branchText(pr.base.branch ?? '')}.` : way() ? '' : 'Choose how to merge first.'))
   tab.mergeOff = mine ? mergeWhy : undefined
   const gate = () => {
     if (!ready) return // still being drawn
@@ -710,7 +732,8 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
       wayRow = h('span', { class: 'way' }, h('label', { for: id }, 'Merge as'), list)
     }
     const checks = checksSentence(mine.checks, host)
-    const where = h('span', { class: 'mergeto' }, into, wayRow, h('span', { class: checks.warn ? 'mergechecks warn' : 'mergechecks muted' }, checks.text))
+    const clash = conflictSentence(mine.conflicts, host, branch)
+    const where = h('span', { class: 'mergeto' }, into, wayRow, clash ? h('span', { class: 'mergechecks warn' }, clash) : null, h('span', { class: checks.warn ? 'mergechecks warn' : 'mergechecks muted' }, checks.text))
     // One press, with the head on the button. A held key and the second click of a double-click are not presses.
     mergeBtn = h('button', {
       class: 'btn btn-primary', type: 'button', 'data-k': 'merge', onkeydown: onePress,
@@ -916,6 +939,7 @@ export async function start(env: Env): Promise<void> {
   }
   if (runId !== run) return
   root.removeAttribute('aria-busy')
+  if (outsideOf(loaded.data, ref)) tab.look = true
   show(...render(env, ref, loaded))
   tab.ready = true
   if (tab.changed) void probe(env) // a pr.changed during the load: the notice, and a look at the head
@@ -983,7 +1007,7 @@ async function refresh(env: Env, at: HTMLElement, button: HTMLButtonElement, any
   const state = loaded.data.pr.state
   // A head this person has not seen, or verdict controls that were not there (it was merged or closed, and is open
   // again): 'look' until they press "Decide on <head>".
-  if (lookOwed(tab, { head: newHead, open: state === 'open', unread: !loaded.data.files.length && !loaded.data.complete })) tab.look = true
+  if (lookOwed(tab, { head: newHead, open: state === 'open', unread: !loaded.data.files.length && !loaded.data.complete, outside: outsideOf(loaded.data, tab.ref!)?.short })) tab.look = true
   const status = `Refreshed. ${newHead === tab.head ? 'Still at' : 'Now showing'} ${short(newHead)}.${state === 'open' ? '' : ` This pull request is ${state}.`}`
   tab.refreshing = false
   const nodes = render(env, tab.ref!, loaded)
@@ -1021,6 +1045,7 @@ function render(env: Env, ref: PullRequestRef, loaded: Loaded): Node[] {
   const { data } = loaded
   tab.head = data.pr.head.sha
   tab.open = data.pr.state === 'open'
+  tab.outside = outsideOf(data, ref)?.short
   tab.decided = false
   heard(tab, tab.head, loaded.seq) // a look that began after this read and named another head still stands: 'stale'
   tab.readable = new Set([...loaded.files].filter(([, got]) => !('failed' in got)).map(([path]) => path))

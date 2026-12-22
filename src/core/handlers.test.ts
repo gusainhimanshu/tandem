@@ -947,3 +947,84 @@ test('a comment author\'s login over 1,000 characters is cut like the other long
   const login = out.threads[0]!.comments[0]!.login
   assert.ok(login.length < 1100 && login.startsWith('x'.repeat(1000)) && login.endsWith('[cut: open it on the host]'), String(login.length))
 })
+
+// ---- Projects hidden in Orca (0.1.1) ----
+// Workspace i is of project p<i>, in repository o/r<i> unless `remote` says otherwise; the waiting list has one row in each of `waiting`.
+function withHidden(n: number, hidden: string[] | null | Error, opts: { waiting?: string[]; remote?: (i: number) => string | null; hang?: number; delayMs?: number; delayOf?: (i: number) => number; allMs?: number } = {}) {
+  const f = manyWorkspaces(n, opts)
+  const { deps, logs } = fakeDeps(f.workspaces.map((w, i) => ({ ...w, projectId: `p${i}` })), {
+    run: f.fakeRun,
+    hiddenProjects: async () => {
+      if (hidden instanceof Error) throw hidden
+      return hidden
+    }
+  })
+  const asked: string[] = []
+  const adapterFor = async (repo: { kind: string; path: string }) => {
+    if (repo.path !== '') return (asked.push(repo.path), f.adapterFor(repo))
+    if (repo.kind !== 'github') throw new HostError('Not signed in', 401)
+    return fakeAdapter({ awaitingMyReview: async () => ({ rows: (opts.waiting ?? []).map((path) => ({ ref: { ...ref, path, number: 9 }, title: path, updatedAt: 0 })), complete: true }) })
+  }
+  return { pulls: createPulls(deps, adapterFor as never, async () => undefined, { ...LIST_LIMITS, GIT_MS: 100, ALL_MS: opts.allMs ?? 2_000 }), asked, logs }
+}
+const paths = (rows: { ref: PullRequestRef }[]) => rows.map((r) => r.ref.path).sort()
+
+test('prs.list skips projects hidden in Orca: neither yours nor waiting, the host is not asked about them, and what was left out is counted', async () => {
+  const w = withHidden(3, ['p1'], { waiting: ['o/r0', 'O/R1', 'x/y'] })
+  const out = await w.pulls.list()
+  assert.deepEqual(paths(out.mine), ['o/r0', 'o/r2'])
+  assert.deepEqual(paths(out.waiting), ['o/r0', 'x/y'], 'a repository not in Orca at all is still listed')
+  assert.equal(out.hiddenWaiting, 1)
+  assert.equal(out.hiddenUnknown, undefined)
+  assert.equal(out.unchecked, undefined, 'a hidden workspace is not "not checked"')
+  assert.ok(!w.asked.includes('o/r1'))
+  assert.deepEqual(paths((await w.pulls.awaiting()).rows), ['o/r0', 'x/y'], 'the hourly check leaves them out too')
+})
+
+test('prs.list: nothing hidden says nothing; a repository that is also in a shown project stays', async () => {
+  const none = await withHidden(2, [], { waiting: ['o/r1'] }).pulls.list()
+  assert.deepEqual([none.hiddenWaiting, none.hiddenUnknown, none.waiting.length, none.mine.length], [undefined, undefined, 1, 2])
+  const twice = await withHidden(2, ['p1'], { waiting: ['o/r7'], remote: () => 'https://github.com/o/r7' }).pulls.list()
+  assert.deepEqual([twice.waiting.length, twice.mine.length, twice.hiddenWaiting], [1, 1, undefined])
+})
+
+test("prs.list: Orca does not say which are hidden, fails, or a hidden one's repository cannot be read: everything is listed and the panel is told", async () => {
+  for (const hidden of [null, new Error('unknown_method')]) {
+    const out = await withHidden(2, hidden, { waiting: ['o/r1'] }).pulls.list()
+    assert.deepEqual([out.mine.length, out.waiting.length, out.hiddenUnknown], [2, 1, 'orca'])
+  }
+  const out = await withHidden(2, ['p1'], { waiting: ['o/r1'], hang: 1 }).pulls.list()
+  assert.deepEqual([out.mine.length, out.waiting.length, out.hiddenUnknown], [1, 1, 'git'])
+})
+
+test('prs.list: a waiting pull request in a hidden project is left out and counted on every host, Bitbucket included, which is asked about the hidden repository too', async () => {
+  for (const [kind, host] of [['github', 'github.com'], ['gitlab', 'gitlab.com'], ['bitbucket', 'bitbucket.org']] as const) {
+    const f = manyWorkspaces(2, { remote: (i) => `https://${host}/o/r${i}` })
+    const { deps } = fakeDeps(f.workspaces.map((w, i) => ({ ...w, projectId: `p${i}` })), { run: f.fakeRun, hiddenProjects: async () => ['p1'] })
+    const row = (path: string) => ({ ref: { kind, host, path, number: 9 }, title: path, updatedAt: 0 })
+    const adapterFor = async (repo: { kind: string; path: string }) => {
+      if (repo.kind !== kind) throw new HostError('Not signed in', 401)
+      return fakeAdapter({
+        pullRequestForBranch: async () => null,
+        // As the real ones: Bitbucket answers for the repositories it is asked about, the others for all there are.
+        awaitingMyReview: async (repos) => ({ rows: kind === 'bitbucket' ? repos.map((r) => row(r.path)) : [row('o/r0'), row('o/r1')], complete: true })
+      })
+    }
+    const out = await createPulls(deps, adapterFor as never).list()
+    assert.deepEqual([paths(out.waiting), out.hiddenWaiting, out.hiddenUnknown], [['o/r0'], 1, undefined], kind)
+  }
+})
+
+test("prs.list: a hidden project's git may take longer than a shown one's before it is given up, so the filter holds", async () => {
+  const slow = () => 300 // over GIT_MS (100 here), within the time the list has
+  const out = await withHidden(2, ['p1'], { waiting: ['o/r1'], delayOf: slow }).pulls.list()
+  assert.equal(out.unchecked, 1, 'the shown one was given up')
+  assert.deepEqual([out.waiting, out.hiddenWaiting, out.hiddenUnknown], [[], 1, undefined])
+})
+
+test('prs.list on a full, slow computer: the hidden projects are read before the shown ones, so what is cut is "not checked", never the filter', async () => {
+  const w = withHidden(60, ['p59'], { waiting: ['o/r59'], delayMs: 60, allMs: 400 })
+  const out = await w.pulls.list()
+  assert.ok((out.unchecked ?? 0) > 0, 'time did run out')
+  assert.deepEqual([out.waiting, out.hiddenWaiting, out.hiddenUnknown], [[], 1, undefined])
+})

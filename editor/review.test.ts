@@ -8,7 +8,7 @@ import { test } from 'node:test'
 import { agentBody } from '../src/core/marker.ts'
 import { renderSummary } from '../src/core/review.ts'
 import { summaryProblem } from '../src/core/summary.ts'
-import { agentParts, anchorFor, changed as prChanged, checksSentence, COMMENT_WAIT_MS, CUT_NOTE, mergedSentence, sentBackSentence, parsePointer, phaseOf, placeFor, PROBE_MAX_MS, PROBE_WAIT_MS, readSummary, safeUrl, short, start, type Env } from './review.ts'
+import { agentParts, anchorFor, changed as prChanged, checksSentence, COMMENT_WAIT_MS, conflictSentence, CUT_NOTE, outsideSentence, mergedSentence, sentBackSentence, parsePointer, phaseOf, placeFor, PROBE_MAX_MS, PROBE_WAIT_MS, readSummary, safeUrl, short, start, type Env } from './review.ts'
 
 class FNode {
   childNodes: FNode[] = []
@@ -163,7 +163,7 @@ const settle = async () => {
 
 // What would let host text act: an element outside the tab's own set, an svg that is not one of our icons,
 // or an attribute that runs script, loads or links. Empty means safe.
-const ALLOWED = new Set(['div', 'section', 'header', 'h1', 'h2', 'h3', 'p', 'span', 'b', 'button', 'details', 'summary', 'nav', 'ul', 'li', 'article', 'table', 'tbody', 'tr', 'td', 'svg', 'path', 'form', 'label', 'textarea', 'pre', 'fieldset', 'legend', 'input', 'aside', 'dl', 'dt', 'dd', 'select', 'option'])
+const ALLOWED = new Set(['div', 'section', 'header', 'h1', 'h2', 'h3', 'p', 'span', 'b', 'button', 'details', 'summary', 'nav', 'ul', 'li', 'article', 'table', 'tbody', 'tr', 'td', 'svg', 'path', 'form', 'label', 'textarea', 'pre', 'fieldset', 'legend', 'input', 'aside', 'dl', 'dt', 'dd', 'select', 'option', 'strong'])
 function unsafe(root: FNode): string[] {
   const out: string[] = []
   for (const e of els(root)) {
@@ -222,7 +222,9 @@ async function open(answers: Answers = {}, opts: { pointer?: string; noWait?: bo
       calls.push({ name, input, ...(options ? { options } : {}) })
       const a = all[name]
       if (a instanceof Error) throw a
-      return typeof a === 'function' ? a(input) : a
+      const got = await (typeof a === 'function' ? a(input) : a)
+      // A repository the person can write to, unless the test says otherwise: the worker always says.
+      return name === 'pr.get' && got && !('mayWrite' in got) ? { ...got, mayWrite: true } : got
     },
     openExternal: async (url) => void opened.push(url),
     now: () => Date.parse('2026-12-14T12:00:00Z'),
@@ -2162,7 +2164,7 @@ test('should-fix, small: a draft on a file left out is told why; the narrow bar 
   assert.equal(byTag(t.root, 'textarea').find((a) => a.value === 'about line 15')!.value, 'about line 15')
   const css = readFileSync(new URL('./review.css', import.meta.url), 'utf8')
   const pads = [...css.matchAll(/scroll-padding-bottom:\s*(\d+)px/g)].map((m) => Number(m[1]))
-  assert.deepEqual(pads, [120, 230], 'wide, then narrow: the bar is 212px high at 400px with a reason beside the buttons')
+  assert.deepEqual(pads, [170, 285], 'wide, then narrow: the bar is 155px high, and 270px at 400px with a repository you cannot write to and a reason beside the buttons')
 })
 
 // ---- Follow-ups after #15 ----
@@ -2373,8 +2375,8 @@ test("the tab's cut note is the worker's, word for word", () => {
 })
 
 // ---- Your own pull request: Merge and Ask the agent for changes (task 16). Made-up data only.
-const ONE = { ways: [{ id: 'squash', words: 'one squashed commit' }], checks: { failed: 0, running: 0, passed: 8 } }
-const SEVERAL = { ways: [{ id: 'merge', words: 'a merge commit' }, { id: 'squash', words: 'one squashed commit' }, { id: 'rebase', words: 'a rebase' }], checks: { failed: 0, running: 0, passed: 8 } }
+const ONE = { conflicts: 'none', ways: [{ id: 'squash', words: 'one squashed commit' }], checks: { failed: 0, running: 0, passed: 8 } }
+const SEVERAL = { conflicts: 'none', ways: [{ id: 'merge', words: 'a merge commit' }, { id: 'squash', words: 'one squashed commit' }, { id: 'rebase', words: 'a rebase' }], checks: { failed: 0, running: 0, passed: 8 } }
 const mine = (merging: Record<string, unknown> = ONE, over: Record<string, unknown> = {}) => get({ pr: pr({ author: 'sample-reviewer' }), merging, requests: [], ...over })
 const merges = (t: { calls: { name: string; input: any; options?: any }[] }) => t.calls.filter((c) => c.name === 'merge.post')
 const asks = (t: { calls: { name: string; input: any }[] }) => t.calls.filter((c) => c.name === 'changes.ask')
@@ -2915,4 +2917,149 @@ test('the host said merged, a Refresh still reads it open at a newer commit: "De
   assert.ok(note.includes(`Merge and Ask the agent for changes stay off: GitHub said it merged ${short(H)}. Refresh again.`), note)
   assert.ok(!note.includes('are on for'))
   assert.equal(mergeBtn(t).disabled, true)
+})
+
+// ---- Before the decision (0.1.1): conflicts on your own pull request, and a repository you cannot write to. Made-up data only.
+const KINDS = [['github', 'github.com', 'GitHub'], ['gitlab', 'gitlab.com', 'GitLab'], ['bitbucket', 'bitbucket.org', 'Bitbucket']] as const
+const on = (kind: string, host: string) => ({ pointer: JSON.stringify({ v: 1, host, repo: ref.path, number: 214 }), r: { ...ref, kind, host } })
+const inBar = (t: { root: FNode }) => texts(bar(t)).join(' ')
+
+test('a known conflict, on each host: the bar says it and what to do before the press, and Merge is off and sends nothing', async () => {
+  for (const [kind, host, name] of KINDS) {
+    const { pointer, r } = on(kind, host)
+    const t = await open({ 'pr.get': mine({ ...ONE, conflicts: 'conflicts' }, { pr: pr({ ref: r, author: 'sample-reviewer' }) }) }, { pointer })
+    await settle()
+    assert.ok(texts(bar(t)).includes(`This conflicts with main, so ${name} cannot merge it. Ask the agent to rebase it onto main, then press Refresh.`), inBar(t))
+    assert.ok(texts(bar(t)).includes('It conflicts with main.'), 'the reason beside the button')
+    assert.equal(mergeBtn(t).disabled, true)
+    await mergeBtn(t).fire('click')
+    assert.equal(merges(t).length, 0)
+    assert.equal(button(bar(t), 'Ask the agent for changes').disabled, false, 'the way on stays on')
+  }
+})
+
+test('conflicts not worked out yet, and not to be found out, on each host: said in the bar, and Merge stays on for the host to answer', async () => {
+  for (const [kind, host, name] of KINDS) {
+    const { pointer, r } = on(kind, host)
+    for (const [conflicts, said] of [['not_yet', `${name} has not worked out yet whether this conflicts with main. Refresh in a moment to see.`], [{ problem: `${name} did not say.` }, `Tandem could not find out whether this conflicts with main: ${name} did not say.`], [undefined, `Tandem could not find out whether this conflicts with main: ${name} did not say.`]] as const) {
+      const t = await open({ 'pr.get': mine({ ...ONE, conflicts }, { pr: pr({ ref: r, author: 'sample-reviewer' }) }) }, { pointer })
+      await settle()
+      assert.ok(texts(bar(t)).includes(said), inBar(t))
+      assert.equal(mergeBtn(t).disabled, false)
+    }
+  }
+})
+
+test('no conflict: nothing is said about one; a queue keeps its own reason, with the conflict beside it', async () => {
+  let t = await open({ 'pr.get': mine() })
+  await settle()
+  assert.ok(!/conflict/.test(inBar(t)))
+  t = await open({ 'pr.get': mine({ ...ONE, conflicts: 'conflicts', off: 'main merges through a queue.' }) })
+  await settle()
+  assert.ok(texts(bar(t)).includes('main merges through a queue.'))
+  assert.match(inBar(t), /This conflicts with main/)
+})
+
+test('a conflict gone after a rebase: Refresh, "Decide on", and Merge is on', async () => {
+  let conflicts = 'conflicts'
+  const w = live(() => ({ pr: pr({ author: 'sample-reviewer', head: { sha: w.state.head, branch: 'share-rate-limit' } }), merging: { ...ONE, conflicts }, requests: [] }))
+  const t = await open(w.answers)
+  await settle()
+  assert.equal(mergeBtn(t).disabled, true)
+  conflicts = 'none'
+  w.state.head = 'n'.repeat(40)
+  await button(byClass(t.root, 'meta')[0]!, 'Refresh').fire('click')
+  await settle()
+  await button(t.root, /^Decide on/).fire('click')
+  assert.equal(mergeBtn(t).disabled, false)
+  assert.ok(!/conflict/.test(inBar(t)))
+})
+
+const readOnly = (mayWrite: unknown = false, over: Record<string, unknown> = {}) => get({ mayWrite, ...over })
+const topNote = (t: { root: FNode }) => byClass(t.root, 'notice').find((n) => (n.getAttribute('class') ?? '').includes('changed'))!
+
+test('a repository you cannot write to, on each host: named at the top and in the bar, and no verdict leaves before "Decide on"', async () => {
+  for (const [kind, host] of KINDS) {
+    const { pointer, r } = on(kind, host)
+    const t = await open({ 'pr.get': readOnly(false, { pr: pr({ ref: r }) }), 'verdict.post': { ok: true } }, { pointer })
+    await settle()
+    assert.ok(topNote(t).textContent.startsWith('You cannot write to acme-kitchen/kettle.'), topNote(t).textContent)
+    assert.equal(byClass(bar(t), 'outside')[0]!.textContent, "You cannot write to acme-kitchen/kettle: it is someone else's repository, or you may only read it. What you post there, an approval too, shows under your name to everyone who can see it.")
+    for (const b of ['Approve', 'Ask for changes', 'Let an agent approve this head once']) {
+      assert.equal(button(bar(t), b).disabled, true, b)
+      await button(bar(t), b).fire('click')
+    }
+    assert.deepEqual(t.calls.filter((c) => /^(verdict|approval)/.test(c.name)), [])
+    await button(topNote(t), `Decide on ${short(H)}`).fire('click', { detail: 2 }) // the second click of a double-click is not a press
+    assert.equal(button(bar(t), 'Approve').disabled, true)
+    await button(topNote(t), `Decide on ${short(H)}`).fire('click', { detail: 1 })
+    assert.equal(byClass(bar(t), 'outside').length, 1, 'the bar still says it')
+    await button(bar(t), 'Approve').fire('click')
+    await settle()
+    assert.deepEqual(verdicts(t).map((c) => c.input.verdict), ['approve'])
+  }
+})
+
+test('Tandem cannot find out whether you can write there: it says so with the reason, and takes the same step', async () => {
+  for (const [mayWrite, why] of [[{ problem: 'Bitbucket answered 403.' }, 'Bitbucket answered 403'], [null, 'no reason was given']] as const) {
+    const t = await open({ 'pr.get': readOnly(mayWrite) })
+    await settle()
+    assert.ok(topNote(t).textContent.startsWith('Tandem could not find out whether you can write to acme-kitchen/kettle.'))
+    assert.equal(byClass(bar(t), 'outside')[0]!.textContent, `Tandem could not find out whether you can write to acme-kitchen/kettle (${why}). If it is someone else's, what you post there, an approval too, shows under your name to everyone who can see it.`)
+    assert.equal(button(bar(t), 'Approve').disabled, true)
+  }
+})
+
+test('the look at the head after a pr.changed says that it is one; an open and a Refresh do not', async () => {
+  const w = live()
+  const t = await open(w.answers)
+  await settle()
+  prChanged(t.env, ref)
+  await probed()
+  await button(header(t), 'Refresh').fire('click')
+  await settle()
+  assert.deepEqual(t.calls.filter((c) => c.name === 'pr.get').map((c) => c.input.look), [undefined, true, undefined])
+})
+
+test('a repository you can write to, your own pull request and a closed one say nothing and take no extra step', async () => {
+  for (const answer of [readOnly(true), mine(), readOnly(undefined, { pr: pr({ state: 'merged' }) })]) {
+    const t = await open({ 'pr.get': answer })
+    await settle()
+    assert.equal(byClass(t.root, 'outside').length, 0)
+    assert.ok(!byTag(t.root, 'button').some((b) => /^Decide on/.test(b.textContent)))
+  }
+})
+
+test('a Refresh at the same head: the step is not asked again, unless it is the first to say you cannot write there', async () => {
+  let mayWrite: unknown = false
+  const w = live(() => ({ mayWrite }))
+  const t = await open(w.answers)
+  await settle()
+  const refreshNow = async () => {
+    await button(byClass(t.root, 'meta')[0]!, 'Refresh').fire('click')
+    await settle()
+  }
+  await button(t.root, /^Decide on/).fire('click')
+  await refreshNow()
+  assert.equal(button(bar(t), 'Approve').disabled, false)
+  assert.equal(byClass(bar(t), 'outside').length, 1)
+  mayWrite = true
+  await refreshNow()
+  assert.equal(byClass(bar(t), 'outside').length, 0)
+  mayWrite = { problem: 'timed out' }
+  await refreshNow()
+  assert.equal(button(bar(t), 'Approve').disabled, true)
+})
+
+test('a branch name, a repository name and a reason from the host stay text, and a long branch is cut', async () => {
+  const branch = `${HOSTILE}`
+  let t = await open({ 'pr.get': mine({ ...ONE, conflicts: 'conflicts' }, { pr: pr({ author: 'sample-reviewer', base: { sha: 'b'.repeat(40), branch } }) }) })
+  await settle()
+  assert.deepEqual(unsafe(t.root), [])
+  t = await open({ 'pr.get': readOnly({ problem: HOSTILE }) })
+  await settle()
+  assert.deepEqual(unsafe(t.root), [])
+  assert.ok(byClass(bar(t), 'outside')[0]!.textContent.includes(HOSTILE))
+  assert.ok(conflictSentence('conflicts', 'GitHub', 'b'.repeat(200))!.length < 220)
+  assert.equal(outsideSentence(true, 'a/b'), null)
 })

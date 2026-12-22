@@ -5,6 +5,7 @@ import './temp.fixture.ts' // first: review-run folders and temp files go to a f
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
 import { test } from 'node:test'
+import type { Conflicts } from './model.ts'
 import { forTab, createPulls } from '../handlers/pulls.ts'
 import { createTools, refFromUrl } from '../handlers/tools.ts'
 import { createVerdicts, pasteLine } from '../handlers/verdicts.ts'
@@ -46,7 +47,7 @@ function setup(over: Partial<Host> = {}, ws: { id?: string; branchNow?: string; 
     fromFork: false,
     branch: 'feature',
     complete: true,
-    merging: { ways: [{ id: 'merge', words: 'a merge commit' }, { id: 'squash', words: 'one squashed commit' }], suggested: 'squash', checks: { failed: 0, running: 0, passed: 3 } },
+    merging: { ways: [{ id: 'merge', words: 'a merge commit' }, { id: 'squash', words: 'one squashed commit' }], suggested: 'squash', checks: { failed: 0, running: 0, passed: 3 }, conflicts: 'none' },
     merge: async () => ({ outcome: 'merged', head: host.head }),
     ...over
   }
@@ -132,7 +133,7 @@ test('Merge is refused, and the host never asked to merge, for another head, a c
     [{ author: '' }, (s) => s.mergeAt(), /only pull requests you opened/],
     [{}, (s) => s.mergeAt(H1, 'rebase'), /no longer allows that way/],
     [{}, (s) => s.verdicts.merge({ ref: s.ref, headSha: H1 }), /no longer allows that way/],
-    [{ merging: { ways: [{ id: 'merge', words: 'a merge commit' }], checks: { failed: 0, running: 0, passed: 0 }, off: "main merges through GitHub's merge queue. Tandem does not add to a queue: merge on GitHub." } }, (s) => s.mergeAt(H1, 'merge'), /merge queue/]
+    [{ merging: { ways: [{ id: 'merge', words: 'a merge commit' }], checks: { failed: 0, running: 0, passed: 0 }, conflicts: 'none', off: "main merges through GitHub's merge queue. Tandem does not add to a queue: merge on GitHub." } }, (s) => s.mergeAt(H1, 'merge'), /merge queue/]
   ]
   for (const [over, act, why] of cases) {
     const s = setup(over)
@@ -210,7 +211,7 @@ test('the remembered way: written only by a merge that went through, and chosen 
   assert.equal(((await s.tab({ ref: s.ref })) as any).merging.chosen, 'merge', 'the last way, over the suggestion')
   s.host.merging = { ...s.host.merging, ways: [{ id: 'squash', words: 'one squashed commit' }] }
   assert.equal(((await s.tab({ ref: s.ref })) as any).merging.chosen, 'squash', 'no longer allowed: the suggestion')
-  s.host.merging = { ways: [{ id: 'rebase', words: 'a rebase' }], checks: { failed: 0, running: 0, passed: 0 } }
+  s.host.merging = { ways: [{ id: 'rebase', words: 'a rebase' }], checks: { failed: 0, running: 0, passed: 0 }, conflicts: 'none' }
   assert.equal(((await s.tab({ ref: s.ref })) as any).merging.chosen, undefined, 'neither allowed: nothing chosen')
 })
 
@@ -536,4 +537,76 @@ test('pending forgets shown also when the host answered 502 after the merge was 
   assert.deepEqual(await s.mergeAt(), { outcome: 'pending' })
   await assert.rejects(s.mergeAt(), /nothing to merge yet. Refresh/)
   assert.equal(s.merged.length, 1)
+})
+
+// ---- Before the decision (0.1.1): conflicts, and a repository the person cannot write to ----
+
+test('Merge on a known conflict is refused by the worker too, and nothing is sent; "not yet" and "could not find out" are left to the host', async () => {
+  const s = setup()
+  const say = (conflicts: Conflicts) => (s.host.merging = { ...s.host.merging, conflicts })
+  await s.tab({ ref: s.ref })
+  say('conflicts')
+  await assert.rejects(s.mergeAt(), /conflicts with its target branch. Ask the agent to rebase it, then press Refresh/)
+  assert.equal(s.merged.length, 0)
+  for (const conflicts of ['not_yet', { problem: 'Bitbucket did not answer in time.' }] as const) {
+    say(conflicts)
+    await s.tab({ ref: s.ref })
+    assert.equal((await s.mergeAt()).outcome, 'merged')
+  }
+  assert.equal(s.merged.length, 2)
+})
+
+test('ways that could not be read: conflicts are not known either, never "none"', async () => {
+  const s = setup()
+  s.adapter.merging = async () => Promise.reject(new HostError('GitHub answered 502', 502))
+  assert.deepEqual(((await s.tab({ ref: s.ref })) as any).merging.conflicts, { problem: 'GitHub answered 502' })
+})
+
+test("someone else's open pull request: the tab is told whether the person can write there, or why that is not known", async () => {
+  const asked: unknown[] = []
+  const read = async (mayWrite: HostAdapter['mayWrite'], over: Partial<Host> = {}) => {
+    const s = setup({ author: 'someone-else', ...over })
+    s.adapter.mayWrite = (repo) => (asked.push(repo), mayWrite(repo))
+    return (await forTab(s.deps, createPulls(s.deps, async () => s.adapter), async () => s.adapter, 20)({ ref: s.ref })) as any
+  }
+  assert.equal((await read(async () => true)).mayWrite, true)
+  assert.equal((await read(async () => false)).mayWrite, false)
+  assert.deepEqual(asked[0], { kind: 'github', host: 'github.com', path: 'o/r' })
+  assert.deepEqual((await read(async () => Promise.reject(new HostError('GitHub answered 502', 502)))).mayWrite, { problem: 'GitHub answered 502' })
+  assert.deepEqual((await read(async () => Promise.reject(new Error('secret detail')))).mayWrite, { problem: 'GitHub gave no reason' })
+  assert.deepEqual((await read(() => new Promise(() => {}))).mayWrite, { problem: 'timed out' }, 'a host that does not answer does not hold the tab')
+  assert.equal((await read(async () => false, { author: '' })).mayWrite, false, 'authorship not known: Approve is offered, so it is asked')
+  const before = asked.length
+  assert.equal('mayWrite' in (await read(async () => false, { state: 'merged' })), false, 'nothing to decide')
+  assert.equal('mayWrite' in (await read(async () => false, { author: 'me' })), false, 'your own')
+  assert.equal(asked.length, before, 'and no call for either')
+})
+
+test('a repository the person cannot write to: information only, the verdict is not refused for it', async () => {
+  const s = setup({ author: 'someone-else' })
+  const approved: string[] = []
+  s.adapter.mayWrite = async () => false
+  s.adapter.approve = async (_r, head) => void approved.push(head)
+  await s.tab({ ref: s.ref })
+  await s.verdicts.post({ ref: s.ref, verdict: 'approve', headSha: H1 })
+  assert.deepEqual(approved, [H1])
+})
+
+test("the tab's look at the head asks the host neither about merging nor about writing, and still notes what ended", async () => {
+  for (const author of ['me', 'someone-else']) {
+    const s = setup({ author })
+    let asked = 0
+    s.adapter.mayWrite = async () => (asked++, true)
+    if (author === 'me') await s.ask('x')
+    s.calls.length = 0
+    const answer: any = await s.tab({ ref: s.ref, look: true })
+    assert.equal(answer.pr.head.sha, H1)
+    assert.deepEqual([asked, s.calls.includes('merging'), 'mayWrite' in answer, 'merging' in answer], [0, false, false, false], author)
+    s.host.state = 'closed'
+    await s.tab({ ref: s.ref, look: true })
+    assert.equal(s.store.has(`request:github.com/o/r#${s.ref.number}`), false)
+    s.host.state = 'open'
+    await s.tab({ ref: s.ref })
+    assert.equal(asked, author === 'me' ? 0 : 1, 'an open or a Refresh asks, once')
+  }
 })
