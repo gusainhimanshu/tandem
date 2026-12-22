@@ -478,7 +478,7 @@ test('the line to paste is the fixed one, within its alphabet, for each host; an
     assert.equal(line, WORDS(address))
     assert.match(line, /^Tandem:[A-Za-z0-9 :/._,#-]+$/, 'in a shell it is one failed command')
     assert.ok(!/(^|\s)#/.test(line), 'no word starts with #')
-    assert.ok(!/tandem_|fromThePerson|tool/i.test(line), 'a chat that calls a Tandem tool turns the tools off for every agent')
+    assert.ok(!/tandem_|fromThePerson|tool/i.test(line), 'a chat that calls a Tandem tool is refused')
     assert.deepEqual(refFromUrl(address, ['gitlab.example.com']), ref, "Tandem's tools take the comment's address as its pull request")
   }
   for (const path of ['o/r;rm -rf', 'o/r$(x)', 'o/r`x`', "o/r'x", 'o/r&x'])

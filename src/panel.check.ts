@@ -73,6 +73,7 @@ export default defineCheck({
   'some workspaces not checked': { requests: { 'auth.status': signedIn, 'prs.list': { ...list, unchecked: 41 } } },
   'tools off (port)': { requests: { 'auth.status': signedIn, 'prs.list': { ...list, toolsOff: 'port' as const } } },
   'tools off (tripwire)': { requests: { 'auth.status': signedIn, 'prs.list': { ...list, toolsOff: 'tripwire' as const } } },
+  'calls refused by themselves': { requests: { 'auth.status': signedIn, 'prs.list': { ...list, unannounced: { count: 3, lastAt: T } } } },
   // Signed in with a token, so the row has "Forget token".
   'token kept in memory only': {
     requests: {
