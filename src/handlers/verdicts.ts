@@ -32,8 +32,7 @@ declare module 'orca' {
 // The line the person pastes into the agent's chat or terminal: Tandem's words and the address of the one comment just
 // posted (or of a kept request, for pr.get), built from the checked ref and the id the host gave that post, never from an address the host sent. Letters,
 // digits, spaces and : / . _ - , # only, so pasted into a shell by mistake it is one failed command. null: an address
-// outside that. It names no Tandem tool: a chat's call to one trips the wire and turns the tools off for every agent
-// (docs/platform.md, 11). So every agent reads that comment on the host, and an edit is caught by the agent's own check.
+// outside that. It names no Tandem tool: a chat's call to one is refused (docs/platform.md, 11 and 12). So every agent reads that comment on the host, and an edit is caught by the agent's own check.
 const MARK: Record<HostKind, string> = { github: 'issuecomment-', gitlab: 'note_', bitbucket: 'comment-' }
 export function pasteLine(ref: PullRequestRef, commentId: string): string | null {
   const address = `https://${ref.host}/${ref.path}/${STYLE[ref.kind]}/${ref.number}`

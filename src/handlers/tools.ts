@@ -13,6 +13,7 @@ import { repoFromRemote } from '../core/repos.ts'
 import { runKey } from '../core/review.ts'
 import type { HostAdapter } from '../hosts/adapter.ts'
 import { authFor } from '../hosts/auth.ts'
+import { HostError } from '../hosts/transport.ts'
 import type { Server as HttpServer } from 'node:http'
 import { createListener, listen, PORT } from '../mcp/http.ts'
 import { createServer, isUsedList, type RunTool, type Server, type Ticket, type ToolResult, type Used } from '../mcp/server.ts'
@@ -209,7 +210,7 @@ export async function register(orca: OrcaWorkerApi, deps: Deps, port = PORT): Pr
   }
   // Read before the listener takes anything. A store that cannot be read counts as tripped: the person resumes.
   let tripped = true
-  let used: Used[] = []
+  let used: Used[] | undefined // undefined: not read, or not a list. Resume looks again.
   try {
     const [wire, stored] = await Promise.all([deps.storage.get(TRIPWIRE_KEY), deps.storage.get(USED_KEY)])
     if (stored === null || isUsedList(stored)) {
@@ -230,8 +231,18 @@ export async function register(orca: OrcaWorkerApi, deps: Deps, port = PORT): Pr
   const server = createServer({ now: deps.now, runTool: tools.runTool, onTrip, onUnannounced, tripped, used, saveUsed })
   state = { server, port: 'starting' }
   orca.panels.handle('tools.resume', async () => {
+    let list: Used[] | undefined
+    if (!used) {
+      // Real used callIds may be there, and the next served call writes the whole list: never over one that was not read.
+      const stored = await deps.storage.get(USED_KEY).catch(() => {
+        throw new HostError('Tandem still cannot read its own record of past calls, so its agent tools stay off. Restart Orca and try again.')
+      })
+      list = isUsedList(stored) ? stored : []
+      if (stored !== null && !isUsedList(stored)) await saveUsed(list)
+    }
     await deps.storage.delete(TRIPWIRE_KEY)
-    server.resume()
+    server.resume(list)
+    used ??= list
     show()
     return { ok: true as const }
   })

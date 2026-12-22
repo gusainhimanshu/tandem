@@ -18,9 +18,9 @@ export const WAIT_MS = 2_000 // how long a call with an unknown callId waits for
 export type Ticket = { agent: string; terminalId?: string; workspaceId: string | null; callId: string; tool: string; input: Json; canonical: string; at: number }
 
 let open: Ticket[] = []
-let late: string[] = [] // callIds of tickets that ran out of time: their call is a late approval, not an intruder
+let late: string[] = [] // callIds of tickets that ran out of time: their call is a late approval, and is told so
 let denied = new Map<string, string>() // callIds the guard denied, with the reason: an agent may send the call all the same
-let waiting: (() => void)[] = []
+const waiting = new Set<() => void>() // calls inside their WAIT_MS; each takes itself out, woken or timed out
 
 // callIds whose ticket a call took: a second call on one trips the wire. `until` is set by the call's agent.tool.after,
 // TICKET_MS later; without an after (the agent's own call never came back) it stays until MAX_USED newer ones came.
@@ -57,16 +57,14 @@ export function addTicket(event: ToolEvent, callId: string, at: number): void {
   open.push({ agent: event.agent, terminalId: event.terminalId, workspaceId: event.workspaceId, callId, tool: event.tool, input: JSON.parse(text) as Json, canonical: text, at })
   if (open.length > MAX_TICKETS) open = open.slice(-MAX_TICKETS)
   for (const wake of waiting) wake()
-  waiting = []
 }
 
 // The guard denied this call, so it gets no ticket. Orca 1.4.309 does not hold Claude Code to a deny (task 9 probe):
-// the call still comes, and is refused as denied, not taken for an intruder's.
+// the call still comes, and is refused with the guard's reason.
 export function denyCall(callId: string, reason: string): void {
   denied.set(callId, reason)
   if (denied.size > MAX_TICKETS) denied.delete(denied.keys().next().value!)
   for (const wake of waiting) wake()
-  waiting = []
 }
 
 // The agent's call ended. A used callId is still remembered for TICKET_MS: the after is not proven to come last.
@@ -105,11 +103,18 @@ export function take(callId: unknown, name: string, args: unknown, now: number):
   return ticket.tool === `mcp__tandem__${name}` && ticket.canonical === canonical(args ?? {}) ? { ticket } : { refused: 'mismatch' }
 }
 
+export const waitingCalls = (): number => waiting.size // for the test that refused calls leave nothing behind
+
 // Resolves when a ticket is added, or after ms.
 function nextTicket(ms: number): Promise<void> {
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms)
-    waiting.push(() => (clearTimeout(timer), resolve()))
+    const wake = () => {
+      clearTimeout(timer)
+      waiting.delete(wake)
+      resolve()
+    }
+    const timer = setTimeout(wake, ms)
+    waiting.add(wake)
   })
 }
 
@@ -121,7 +126,7 @@ export const NOT_ANNOUNCED =
 export const TRIPPED_NOW =
   "Tandem did not run this call and has turned its agent tools off for every agent. The call's id was already used by another call, or its tool or input are not the ones Orca announced. Tell the person: only they can turn the tools back on, in Tandem's panel, which says what to check first."
 export const TRIPPED = "Tandem's agent tools are off. The person can turn them back on in Tandem's panel, which says why."
-export const NOT_RECORDED = 'Tandem could not record this call, so it did not run it. Make the call again.'
+export const NOT_RECORDED = 'Tandem could not record this call, so it did not run it. Make the call once more. If it is refused again, stop and tell the person: Tandem cannot write to its storage in Orca.'
 export const LATE = 'Tandem refused this call: it was approved more than 10 minutes after it was asked. Make the call again.'
 export const NOT_FINITE = 'Tandem refused this call: every number in its input must be finite.'
 
@@ -195,7 +200,9 @@ export function createServer(opts: Options) {
     get unannounced() {
       return unannounced
     },
-    resume() {
+    // list: the used callIds, when they could not be taken over at the start.
+    resume(list?: Used[]) {
+      if (list) used = list
       tripped = false
     },
     // One parsed JSON-RPC message in; the answer, or null for a notification (HTTP 202).

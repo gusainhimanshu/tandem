@@ -205,8 +205,8 @@ function ToolsOff({ why }: { why: 'port' | 'tripwire' }) {
         <Stack gap="xs">
           <Text>
             Tandem got a call that used an agent's call id a second time, or that named another tool or input than Orca
-            announced, so it turned its agent tools off. A program on this computer that copies an agent's calls causes
-            this, and so does a call that is sent twice.
+            announced, or it could not read its own record of past calls. So it turned its agent tools off. A program on this
+            computer that copies an agent's calls causes such a call, and so does a call that is sent twice.
           </Text>
           <Text>
             If the tools went off before you updated to Tandem 0.1.2, an agent in an Orca chat may have been the cause. Such

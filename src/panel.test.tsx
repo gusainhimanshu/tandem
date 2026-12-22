@@ -189,6 +189,7 @@ test('Resume calls tools.resume and nothing else, once even on a double press', 
     host: host({ 'auth.status': signedIn, 'prs.list': { ...list, toolsOff: 'tripwire' }, 'tools.resume': () => later(30, { ok: true }) }, calls),
   })
   assert.ok(panel.find({ text: /used an agent's call id a second time, or that named another tool or input than Orca\s+announced/ }), 'the tripwire notice names its cause')
+  assert.ok(panel.find({ text: /or it could not read its own\s+record of past calls/ }), 'nor names a call when there may have been none')
   assert.ok(panel.find({ text: /and so does a call that is sent twice/ }), 'it does not blame an intruder for every trip')
   const before = calls.length
   const press = () => panel!.press({ role: 'button', text: /Resume agent tools|Resuming/ })
