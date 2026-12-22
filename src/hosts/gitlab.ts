@@ -156,13 +156,17 @@ const WHY_NOT: Record<string, string> = {
 // which detailed_merge_status then names; and false while GitLab has not looked. detailed_merge_status says checking,
 // unchecked or preparing before any other reason, so with has_conflicts false a later reason (need_rebase, not_approved)
 // means that GitLab looked and found no conflict. It names one reason only: a draft hides a conflict, and hides a missing
-// branch, which then still reads as a conflict here.
+// branch, which then still reads as a conflict here. A reason that is not one of these says nothing: not known.
+const LOOKED = new Set(
+  ('mergeable need_rebase draft_status ci_must_pass ci_still_running not_approved approvals_syncing requested_changes discussions_not_resolved merge_request_blocked merge_time ' +
+    'jira_association_missing security_policy_pipeline_check security_policy_violations status_checks_must_pass locked_paths locked_lfs_files title_regex').split(' ')
+)
 function conflictsOf(mr: any): Conflicts {
   const [detailed, status] = [str(mr?.detailed_merge_status), str(mr?.merge_status)]
   if (detailed === 'commits_status') return { problem: 'its source branch is missing or has no commits.' }
   if (mr?.has_conflicts === true || detailed === 'conflict') return 'conflicts'
   if (['unchecked', 'checking', 'cannot_be_merged_recheck'].includes(status) || ['unchecked', 'checking', 'preparing'].includes(detailed)) return 'not_yet'
-  if (status === 'can_be_merged' || (mr?.has_conflicts === false && detailed !== '' && detailed !== 'not_open')) return 'none'
+  if (status === 'can_be_merged' || (mr?.has_conflicts === false && LOOKED.has(detailed))) return 'none'
   return { problem: 'GitLab did not say.' }
 }
 export function whyNotMerged(status: unknown): string {

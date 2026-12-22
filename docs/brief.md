@@ -19,6 +19,8 @@ On GitLab it posts only to version 19.3 or newer; an older GitLab is read-only (
 2. **Review screen in Orca:** see the changed files and their diff, leave line comments, and approve or ask for changes. The review opens as a full tab; the sidebar lists the PRs.
 
    _Note, 15 Dec 2026: on a pull request you opened yourself, which is how your agents open them, the host refuses your approval or change request. There the screen offers **Merge** and **Ask the agent for changes** instead: your text is posted as your comment and kept for the agent on that branch, which gets it through Tandem's tools the next time it reads the pull request, so it can fix and push. You tell the agent to read it; Tandem gives you one line to paste. See the decision of that date in docs/decisions.md._
+
+   _Note, 22 Dec 2026: from 0.1.1 the line also works pasted into an agent that runs as a chat. Such an agent cannot use Tandem's tools; the line sends it to your one comment on the host. Tandem itself sends nothing to an agent._
 3. **Agent connection:** AI agents in Orca (Claude Code, Codex and others) can read the PR, comment and recommend through the same actions.
 4. **Who left it:** each comment shows whether a person or an agent wrote it.
 5. **Approvals:** only people approve, unless the user allows agents to, with a per-repository switch in Tandem's own panel (off by default) or a one-off "let the agent approve this PR" button.

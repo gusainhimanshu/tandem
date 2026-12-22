@@ -152,7 +152,6 @@ export type Tab = {
   merge?: { head: string; outcome: 'pending' | 'merged'; actual?: string; hold: boolean }
   decided?: boolean // "Decide on" was pressed for the head on screen: its note is drawn again when what it says changes
   mergeOff?: () => string // why Merge is off beyond the phase and the files (a queue, no way chosen…), '' when it is not: the notice says it
-  sentBack?: { head: string; line?: string } // the last send-back, for its line to paste while its request is open
 }
 const tabs = new WeakMap<Env, Tab>()
 const tabOf = (env: Env) => tabs.get(env) ?? (tabs.set(env, { changed: false, ready: false, busy: 0, refreshing: false, sending: false, look: false, seen: 0, seq: 0 }), tabs.get(env)!)
@@ -367,10 +366,22 @@ export function mergedSentence(named: string, actual: string, branch: string): s
   return same ? `Merged ${short(named)} into ${branchText(branch)}.` : `Merged ${short(actual)}, not ${short(named)}: a push came in during the merge.`
 }
 // The send-back's answer, always starting with what is certain.
-export function sentBackSentence(a: { kept: boolean; why?: string }, fork: boolean, host: string): string {
-  if (a.kept) return "Posted as your comment. No agent has read it yet: one on this branch gets it the next time it reads this pull request with Tandem's tools. To tell it now, paste this into its terminal:"
-  if (fork) return "Posted as your comment. This pull request comes from a fork, so Tandem's tools do not give it to an agent: tell the agent yourself."
-  return `Posted as your comment, but Tandem could not keep it for the agent's tools: ${(a.why ?? 'no reason was given').replace(/\.$/, '')}. Do not post it again; tell the agent to read your comment on ${host}.`
+// Tandem cannot see an agent read the comment on the host, so nothing here says that none has.
+export function sentBackSentence(a: { kept: boolean; why?: string; dropped?: true; line?: string }, host: string): string {
+  const failed = a.why === undefined ? '' : `, but Tandem could not keep it for its own tools: ${a.why.replace(/\.$/, '')}. Do not post it again`
+  const dropped = a.dropped ? ` Your oldest waiting request is no longer kept for Tandem's tools; its comment stays on ${host}.` : ''
+  const how = !a.line ? `Tandem could not build its address, so there is no line to paste: tell the agent to read your comment on ${host}.`
+    : failed ? `The line still works, because the agent reads your comment on ${host}:`
+    : 'To tell your agent, paste this line into its chat or its terminal:'
+  return `Posted as your comment${failed}.${dropped} ${how}`
+}
+// The newest open request, as after a Refresh or in a reopened tab. Tandem cannot see an agent read the comment on the
+// host, nor that the work is done, so it says neither.
+export function requestSentence(r: { headSha: string; read: boolean; line?: string }, moved: boolean, host: string): string {
+  const asked = `Asked the agent for changes at ${short(r.headSha)}.${moved ? ' Newer commits came since, so it may already be done.' : ''}`
+  if (r.read) return `${asked} An agent read it through Tandem's tools.`
+  const how = r.line ? 'paste this line into its chat or its terminal' : `tell it to read your comment on ${host}`
+  return `${asked} Tandem cannot see whether your agent read your comment on ${host}. If you have not told it yet, ${how}${r.line ? ':' : '.'}`
 }
 const timedOut = (x: unknown) => (x as { code?: unknown } | null)?.code === 'timeout'
 export function agentParts(body: string): { kind: 'text' | 'code' | 'suggestion'; text: string }[] {
@@ -703,7 +714,7 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
     form = h('form', { class: 'box ask', onsubmit: (e) => void send(e) },
       h('label', { for: id }, mine ? `What should the agent change in #${ref.number}?` : `What needs to change in #${ref.number}`), area, err,
       h('div', { class: 'acts' }, sendBtn, h('button', { class: 'btn btn-ghost', type: 'button', onclick: close }, 'Cancel')),
-      mine ? h('p', { class: 'muted hint' }, "Posted as your comment. An agent on this branch gets it from Tandem's tools the next time it reads this pull request.") : null)
+      mine ? h('p', { class: 'muted hint' }, 'Posted as your comment. Tandem then gives you one line to paste to your agent, in its chat or its terminal.') : null)
     bar.insertBefore(form, bar.childNodes[0] ?? null)
     ask.setAttribute('aria-expanded', 'true')
     gate()
@@ -810,7 +821,7 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
   // timed-out comment is; a refusal is the host's words, and the text stays in its box.
   const pasteBox = (line: string) => {
     // Wraps, so the whole line can be read; copied, it is still one line.
-    const box = h('textarea', { class: 'paste', rows: 4, readonly: true, 'aria-label': 'The line to paste into the agent\'s terminal', 'data-k': 'paste', onfocus: () => (box as HTMLTextAreaElement).select?.() }) as HTMLTextAreaElement
+    const box = h('textarea', { class: 'paste', rows: 4, readonly: true, 'aria-label': 'The line to paste to your agent', 'data-k': 'paste', onfocus: () => (box as HTMLTextAreaElement).select?.() }) as HTMLTextAreaElement
     box.value = line
     box.readOnly = true
     return box
@@ -821,18 +832,17 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
   }
   const sendBack = (text: string) =>
     act(async () => {
-      let a: { kept: boolean; why?: string; line?: string }
+      let a: { kept: boolean; why?: string; dropped?: true; line?: string }
       say('Sending your request…')
       try {
         a = (await env.request('changes.ask', { ref, headSha: head, body: text }, { timeoutMs: COMMENT_WAIT_MS })) as typeof a
       } catch (x) {
-        if (timedOut(x)) throw new Error('No answer in time. It may have been posted: look on the host before you send it again. Your text is kept.')
+        if (timedOut(x)) throw new Error(`No answer in time. It may have been posted: look on ${HOST_NAME[ref.kind]} before you send it again. If it is there, press Refresh for the line to paste, or tell your agent to read that comment. Your text is kept.`)
         throw x
       }
       tab.asks = undefined
       closeForm()
-      tab.sentBack = a.kept ? { head, ...(a.line ? { line: a.line } : {}) } : undefined
-      sayRequest(sentBackSentence(a, pr.fromFork, HOST_NAME[ref.kind]), a.kept ? a.line : undefined)
+      sayRequest(sentBackSentence(a, HOST_NAME[ref.kind]), a.line)
     })
 
   ready = true
@@ -847,9 +857,8 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
       : sent.outcome === 'merged' ? `${host} said it merged ${short(sent.head)} but still shows it open. Refresh again.`
       : `${host} has not merged ${short(sent.head)} yet. It may still go through.`
     const last = data.requests?.at(-1)
-    if (!last) tab.sentBack = undefined
-    const asked = last ? `Asked the agent for changes at ${short(last.headSha)}. ${last.read ? 'An agent has read it.' : 'No agent has read it yet.'}` : ''
-    const line = last && !last.read && tab.sentBack?.head === last.headSha ? tab.sentBack.line : undefined
+    const line = last && !last.read ? last.line : undefined
+    const asked = last ? requestSentence(last, last.headSha !== head, host) : ''
     if (merging || asked) sayRequest([merging, asked].filter(Boolean).join(' '), line)
   }
   gate()

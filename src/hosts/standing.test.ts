@@ -98,6 +98,12 @@ test('GitLab conflicts: a branch that needs a rebase with has_conflicts false ha
   assert.equal((await glConflicts({ has_conflicts: false, merge_status: 'unchecked', detailed_merge_status: 'need_rebase' })).conflicts, 'not_yet')
 })
 
+test('GitLab conflicts: a reason Tandem does not know is not known, never "none", unless GitLab says it can be merged', async () => {
+  for (const detailed_merge_status of ['something_new', 'not_open', 'constructor'])
+    assert.match(problem((await glConflicts({ has_conflicts: false, detailed_merge_status })).conflicts), /GitLab did not say/, detailed_merge_status)
+  assert.equal((await glConflicts({ has_conflicts: false, merge_status: 'can_be_merged', detailed_merge_status: 'something_new' })).conflicts, 'none')
+})
+
 test('GitLab conflicts: no status at all is not known, never "none"', async () => {
   assert.match(problem((await glConflicts({})).conflicts), /GitLab did not say/)
 })
