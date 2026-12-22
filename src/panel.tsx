@@ -204,12 +204,13 @@ function ToolsOff({ why }: { why: 'port' | 'tripwire' }) {
       ) : (
         <Stack gap="xs">
           <Text>
-            Tandem got a call with no Orca announcement, so it turned its agent tools off. Another program on this computer
-            can cause this, and so can an agent's call that was waiting while Tandem or Orca restarted.
+            Tandem got a call that used an agent's call id a second time, or that named another tool or input than Orca
+            announced, so it turned its agent tools off. A program on this computer that copies an agent's calls causes
+            this, and so does a call that is sent twice.
           </Text>
           <Text>
-            An agent in an Orca chat session or on an SSH or WSL host also causes this: Tandem's tools work only for Claude
-            Code and Codex in a local Orca terminal.
+            If the tools went off before you updated to Tandem 0.1.2, an agent in an Orca chat may have been the cause. Such
+            a call is now refused by itself.
           </Text>
           <Text>Check what was running at the time before you resume.</Text>
           <Row gap="sm">
@@ -219,6 +220,14 @@ function ToolsOff({ why }: { why: 'port' | 'tripwire' }) {
       )}
     </Box>
   )
+}
+
+// Calls refused by themselves since Tandem started. There is nothing for the person to do, so: muted, and no button.
+function Unannounced({ count, lastAt }: { count: number; lastAt: number }) {
+  const t = new Date(lastAt)
+  const time = `${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`
+  const day = t.toDateString() === new Date().toDateString() ? '' : `on ${t.toDateString().slice(4, 10)} ` // "Dec 21"
+  return <Text muted size="xs">{`Refused ${count} ${count === 1 ? 'call' : 'calls'} that Orca did not announce, last ${day}at ${time}. Usually an agent in a chat.`}</Text>
 }
 
 function Failed({ what, why }: { what: string; why: string }) {
@@ -505,6 +514,7 @@ export default function Panel() {
       <Pulls anySignedIn={anySignedIn || a.state !== 'ok'} />
       {signedOut ? null : <Separator />}
       {signedOut ? null : <Hosts />}
+      {p.state === 'ok' && p.value.unannounced ? <Unannounced {...p.value.unannounced} /> : null}
     </Stack>
   )
 }

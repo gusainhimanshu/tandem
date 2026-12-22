@@ -15,7 +15,7 @@ import { BRANCHES, type HostAdapter, type OpenPull } from '../hosts/adapter.ts'
 import { authFor } from '../hosts/auth.ts'
 import { HostError } from '../hosts/transport.ts'
 import { reviewsOf } from './review.ts'
-import { toolsOff } from './tools.ts'
+import { toolsState } from './tools.ts'
 import { pasteLine } from './verdicts.ts'
 
 declare module 'orca' {
@@ -26,7 +26,7 @@ declare module 'orca' {
     // hiddenUnknown: some hidden ones may be listed, because Orca did not say which projects are hidden ('orca'), or git did
     // not say in time which repository a hidden project is ('git').
     // repos: one per distinct repository among the rows, and every repository whose switch is on (filled by task 7); absent = no switch shown.
-    'prs.list': { output: { mine: Row[]; waiting: Row[]; nextCheckAt: number; toolsOff?: 'port' | 'tripwire'; unchecked?: number; waitingIncomplete?: true; hiddenWaiting?: number; hiddenUnknown?: 'orca' | 'git'; repos?: { repo: Repo; agentsMayApprove: boolean }[] } }
+    'prs.list': { output: { mine: Row[]; waiting: Row[]; nextCheckAt: number; toolsOff?: 'port' | 'tripwire'; unannounced?: { count: number; lastAt: number }; unchecked?: number; waitingIncomplete?: true; hiddenWaiting?: number; hiddenUnknown?: 'orca' | 'git'; repos?: { repo: Repo; agentsMayApprove: boolean }[] } }
     'review.open': { input: { ref: PullRequestRef }; output: { opened: true } }
     'pr.get': {
       // look: the tab only wants the head, after a pr.changed. Nothing it would not draw is asked of the host then: no
@@ -620,7 +620,7 @@ export function forTab(deps: Deps, pulls: Pick<ReturnType<typeof createPulls>, '
 export function register(orca: OrcaWorkerApi, deps: Deps): void {
   const focused = async () => (await orca.host.call('workspace.readContext', {}))?.workspaceId
   const pulls = createPulls(deps, (repo) => authFor(deps).adapter(repo), focused, undefined, (workspaceId) => orca.host.call('workspace.open', { workspaceId }))
-  orca.panels.handle('prs.list', async () => ({ ...(await pulls.list()), ...toolsOff() }))
+  orca.panels.handle('prs.list', async () => ({ ...(await pulls.list()), ...toolsState() }))
   orca.panels.handle('review.open', (input) => pulls.open(input))
   orca.panels.handle('pr.get', forTab(deps, pulls, (repo) => authFor(deps).adapter(repo)))
   orca.panels.handle('pr.file', async (input) => {

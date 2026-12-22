@@ -83,6 +83,7 @@ function world() {
   return w
 }
 
+let n = 0 // never the same callId twice, also not from a worker started again
 async function worker(w: World, opts: { noDeny?: boolean; load?: boolean; notReady?: boolean } = {}) {
   clearTickets()
   const write = () => {
@@ -181,7 +182,6 @@ async function worker(w: World, opts: { noDeny?: boolean; load?: boolean; notRea
     await guard.load(deps)
     await reviews.resume()
   }
-  let n = 0
   // One tool call by the agent in a terminal: the hook first; a deny means no call is made.
   async function call(terminalId: string, tool: string, input: Record<string, unknown>) {
     const callId = `toolu_${++n}`
@@ -1199,7 +1199,7 @@ test('a call denied while the guard is not ready is refused, and does not turn t
   assert.match((await send(callId)).result.content[0].text, /not ready/)
   assert.equal(s.server.tripped, false)
   await send('never-announced')
-  assert.equal(s.server.tripped, true, 'a call Orca never announced still trips it')
+  assert.equal(s.server.tripped, false, 'nor does a call Orca never announced')
 })
 
 test('a terminal is forgotten only when Orca lists others in its workspace and not it', async () => {

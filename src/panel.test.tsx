@@ -188,8 +188,8 @@ test('Resume calls tools.resume and nothing else, once even on a double press', 
   panel = await mount(panelModule, {
     host: host({ 'auth.status': signedIn, 'prs.list': { ...list, toolsOff: 'tripwire' }, 'tools.resume': () => later(30, { ok: true }) }, calls),
   })
-  assert.ok(panel.find({ text: /a call with no Orca announcement/ }), 'the tripwire notice names its cause')
-  assert.ok(panel.find({ text: /waiting while Tandem or Orca restarted/ }), 'it does not blame an intruder for every trip')
+  assert.ok(panel.find({ text: /used an agent's call id a second time, or that named another tool or input than Orca\s+announced/ }), 'the tripwire notice names its cause')
+  assert.ok(panel.find({ text: /and so does a call that is sent twice/ }), 'it does not blame an intruder for every trip')
   const before = calls.length
   const press = () => panel!.press({ role: 'button', text: /Resume agent tools|Resuming/ })
   await Promise.all([press(), press()])
@@ -199,11 +199,32 @@ test('Resume calls tools.resume and nothing else, once even on a double press', 
   assert.equal(panel.find({ text: 'Agent tools are off' }), null)
 })
 
-test('the tripwire notice names the ordinary cause: an agent in an Orca chat session or on an SSH or WSL host', async () => {
+test('the tripwire notice says what else may have been the cause before 0.1.2, and what to check', async () => {
   panel = await mount(panelModule, { host: host({ 'auth.status': signedIn, 'prs.list': { ...list, toolsOff: 'tripwire' } }, []) })
-  assert.ok(panel.find({ text: /An agent in an Orca chat session or on an SSH or WSL host also causes this/ }))
-  assert.ok(panel.find({ text: /work only for Claude\s+Code and Codex in a local Orca terminal/ }))
+  assert.ok(panel.find({ text: /before you updated to Tandem 0\.1\.2, an agent in an Orca chat may have been the cause\. Such\s+a call is now refused by itself/ }))
+  assert.ok(panel.find({ text: /Check what was running at the time before you resume/ }))
   assert.equal(panel.find({ text: /Most often/ }), null) // no frequency nobody measured
+})
+
+test('calls refused by themselves: one muted line with a count and a time, no button, nothing at zero', async () => {
+  const at = new Date()
+  at.setHours(16, 10, 0, 0)
+  const lines = async (unannounced?: { count: number; lastAt: number }) => {
+    panel = await mount(panelModule, { host: host({ 'auth.status': signedIn, 'prs.list': { ...list, ...(unannounced ? { unannounced } : {}) } }, []) })
+    return { found: panel.findAll({ text: /Orca did not announce/ }), focus: focusables(panel.tree()) }
+  }
+  const zero = await lines()
+  assert.equal(zero.found.length, 0)
+  panel!.unmount()
+  const three = await lines({ count: 3, lastAt: at.getTime() })
+  assert.deepEqual(three.found.map((n) => n.text), ['Refused 3 calls that Orca did not announce, last at 16:10. Usually an agent in a chat.'])
+  const props = three.found[0]!.props as { muted?: boolean; tone?: string }
+  assert.deepEqual([props.muted, props.tone], [true, undefined])
+  assert.deepEqual(three.focus, zero.focus, 'no button')
+  assert.equal(panel!.find({ text: 'Agent tools are off' }), null)
+  panel!.unmount()
+  const one = await lines({ count: 1, lastAt: new Date(2026, 0, 5, 9, 5).getTime() })
+  assert.deepEqual(one.found.map((n) => n.text), ['Refused 1 call that Orca did not announce, last on Jan 05 at 09:05. Usually an agent in a chat.'])
 })
 
 test('the port notice has no Resume button', async () => {

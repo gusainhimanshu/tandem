@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "tandem",
   "name": "Tandem",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "People and AI agents review pull requests together: an AI summary, line comments and approvals on GitHub, GitLab and Bitbucket.",
   "license": "MIT",
   "engines": {

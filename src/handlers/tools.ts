@@ -15,7 +15,7 @@ import type { HostAdapter } from '../hosts/adapter.ts'
 import { authFor } from '../hosts/auth.ts'
 import type { Server as HttpServer } from 'node:http'
 import { createListener, listen, PORT } from '../mcp/http.ts'
-import { createServer, type RunTool, type Server, type Ticket, type ToolResult } from '../mcp/server.ts'
+import { createServer, isUsedList, type RunTool, type Server, type Ticket, type ToolResult, type Used } from '../mcp/server.ts'
 import { checkRef, createPulls, gitlabHosts, LIST_LIMITS } from './pulls.ts'
 import { reviewsOf } from './review.ts'
 
@@ -164,8 +164,13 @@ function anchorOf(i: Record<string, unknown>): Anchor | null {
   return { path: i.path, side, [side === 'new' ? 'newLine' : 'oldLine']: i.line as number, headSha: i.headSha, baseSha: '' }
 }
 
-// Why the tools are off, for prs.list: the port could not be had, or the wire tripped.
+// Why the tools are off: the port could not be had, or the wire tripped.
 let state: { server?: Server; port: string } = { port: 'starting' }
+// For prs.list: also the calls refused by themselves since this worker started. Read when the panel loads its list, never pushed.
+export function toolsState(): ReturnType<typeof toolsOff> & { unannounced?: { count: number; lastAt: number } } {
+  const unannounced = state.server?.unannounced
+  return { ...toolsOff(), ...(unannounced?.count ? { unannounced } : {}) }
+}
 export function toolsOff(): { toolsOff?: 'port' | 'tripwire' } {
   if (state.server?.tripped) return { toolsOff: 'tripwire' }
   return state.port === 'listening' || state.port === 'starting' ? {} : { toolsOff: 'port' }
@@ -181,6 +186,7 @@ export function endpointOff(): string | null {
 // The tripped wire is kept in storage, so a crash or a restart (which any agent can ask Orca for) does not
 // clear it: only tools.resume from the person's panel does.
 export const TRIPWIRE_KEY = 'tripwire'
+export const USED_KEY = 'usedCalls' // so that a restart does not hide a second call on a used callId
 
 // Resolves once the listener has its first state, with the server (tests listen on port 0).
 export async function register(orca: OrcaWorkerApi, deps: Deps, port = PORT): Promise<HttpServer> {
@@ -191,7 +197,7 @@ export async function register(orca: OrcaWorkerApi, deps: Deps, port = PORT): Pr
       .setStatus({
         part: 'tools',
         ...(off === 'tripwire'
-          ? { text: 'Tandem: agent tools off', tone: 'danger', tooltip: 'A call came with no Orca announcement. See the Tandem panel.' }
+          ? { text: 'Tandem: agent tools off', tone: 'danger', tooltip: 'Tandem turned its agent tools off. The Tandem panel says why.' }
           : off === 'port'
             ? state.port === 'EADDRINUSE'
               ? { text: 'Tandem: port taken', tone: 'danger', tooltip: 'Another program holds port 47811. Do not use agents with Tandem until it is gone.' }
@@ -202,15 +208,26 @@ export async function register(orca: OrcaWorkerApi, deps: Deps, port = PORT): Pr
     deps.post('prs.changed', null)
   }
   // Read before the listener takes anything. A store that cannot be read counts as tripped: the person resumes.
-  const tripped = await Promise.resolve().then(() => deps.storage.get(TRIPWIRE_KEY)).then(
-    (value) => value !== null,
-    () => true
-  )
+  let tripped = true
+  let used: Used[] = []
+  try {
+    const [wire, stored] = await Promise.all([deps.storage.get(TRIPWIRE_KEY), deps.storage.get(USED_KEY)])
+    if (stored === null || isUsedList(stored)) {
+      used = stored ?? []
+      tripped = wire !== null
+    }
+  } catch {}
+  // One write after another, so an older list never lands on a newer one.
+  let writing: Promise<void> = Promise.resolve()
+  const saveUsed = (list: Used[]) => (writing = writing.catch(() => {}).then(() => deps.storage.set(USED_KEY, list)))
+  const onUnannounced = (count: number) => {
+    if (count === 1 || count % 100 === 0) deps.log(`agent endpoint: calls Orca did not announce, each refused by itself, since Tandem started: ${count}`)
+  }
   const onTrip = () => {
     Promise.resolve().then(() => deps.storage.set(TRIPWIRE_KEY, { at: deps.now() })).catch((error) => deps.log(`agent endpoint: could not store the tripwire: ${String(error)}`))
     show()
   }
-  const server = createServer({ now: deps.now, runTool: tools.runTool, onTrip, tripped })
+  const server = createServer({ now: deps.now, runTool: tools.runTool, onTrip, onUnannounced, tripped, used, saveUsed })
   state = { server, port: 'starting' }
   orca.panels.handle('tools.resume', async () => {
     await deps.storage.delete(TRIPWIRE_KEY)
