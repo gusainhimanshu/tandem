@@ -965,7 +965,7 @@ function withHidden(n: number, hidden: string[] | null | Error, opts: { waiting?
     if (repo.kind !== 'github') throw new HostError('Not signed in', 401)
     return fakeAdapter({ awaitingMyReview: async () => ({ rows: (opts.waiting ?? []).map((path) => ({ ref: { ...ref, path, number: 9 }, title: path, updatedAt: 0 })), complete: true }) })
   }
-  return { pulls: createPulls(deps, adapterFor as never, async () => undefined, { ...LIST_LIMITS, GIT_MS: 100, ALL_MS: opts.allMs ?? 2_000 }), asked, logs }
+  return { pulls: createPulls(deps, adapterFor as never, async () => undefined, { ...LIST_LIMITS, GIT_MS: 500, ALL_MS: opts.allMs ?? 4_000 }), asked, logs }
 }
 const paths = (rows: { ref: PullRequestRef }[]) => rows.map((r) => r.ref.path).sort()
 
@@ -1016,14 +1016,14 @@ test('prs.list: a waiting pull request in a hidden project is left out and count
 })
 
 test("prs.list: a hidden project's git may take longer than a shown one's before it is given up, so the filter holds", async () => {
-  const slow = () => 300 // over GIT_MS (100 here), within the time the list has
+  const slow = () => 800 // over GIT_MS (500 here), within the time the list has
   const out = await withHidden(2, ['p1'], { waiting: ['o/r1'], delayOf: slow }).pulls.list()
   assert.equal(out.unchecked, 1, 'the shown one was given up')
   assert.deepEqual([out.waiting, out.hiddenWaiting, out.hiddenUnknown], [[], 1, undefined])
 })
 
 test('prs.list on a full, slow computer: the hidden projects are read before the shown ones, so what is cut is "not checked", never the filter', async () => {
-  const w = withHidden(60, ['p59'], { waiting: ['o/r59'], delayMs: 60, allMs: 400 })
+  const w = withHidden(200, ['p199'], { waiting: ['o/r199'], delayMs: 100, allMs: 2_000 })
   const out = await w.pulls.list()
   assert.ok((out.unchecked ?? 0) > 0, 'time did run out')
   assert.deepEqual([out.waiting, out.hiddenWaiting, out.hiddenUnknown], [[], 1, undefined])

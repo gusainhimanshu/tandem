@@ -16,6 +16,7 @@ import { authFor } from '../hosts/auth.ts'
 import { HostError } from '../hosts/transport.ts'
 import { reviewsOf } from './review.ts'
 import { toolsOff } from './tools.ts'
+import { pasteLine } from './verdicts.ts'
 
 declare module 'orca' {
   interface PluginRequests {
@@ -49,7 +50,8 @@ declare module 'orca' {
         // Only on someone else's open pull request, and only in the answer to the tab: whether you can write to its
         // repository, as the host says. A problem: Tandem could not find out.
         mayWrite?: boolean | { problem: string }
-        requests?: { headSha: string; at: number; read: boolean }[]
+        // line: the line to paste for it, while no agent read it through Tandem's tools; absent when its comment's id is not known.
+        requests?: { headSha: string; at: number; read: boolean; line?: string }[]
       }
     }
     'pr.file': {
@@ -606,7 +608,11 @@ export function forTab(deps: Deps, pulls: Pick<ReturnType<typeof createPulls>, '
     const last = await deps.storage.get(wayKey(ref)).catch(() => null)
     const chosen = [last, merging.suggested].find((way) => typeof way === 'string' && merging.ways.some((w) => w.id === way))
     if (typeof chosen === 'string') merging.chosen = chosen
-    const requests = (await openRequests(deps, ref, pr, false)).map((r) => ({ headSha: r.headSha, at: r.at, read: r.readAtHead !== undefined }))
+    const requests = (await openRequests(deps, ref, pr, false)).map((r) => {
+      const read = r.readAtHead !== undefined
+      const line = read || typeof r.commentId !== 'string' ? null : pasteLine(ref, r.commentId)
+      return { headSha: r.headSha, at: r.at, read, ...(line === null ? {} : { line }) }
+    })
     return { ...answer, merging, requests }
   }
 }

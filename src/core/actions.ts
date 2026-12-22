@@ -83,7 +83,8 @@ export type Actions = ReturnType<typeof createActions>
 export const MAX_REQUESTS = 5
 // A person's request for the agent, kept in the worker: the text as typed, the head it was asked at, and the head at which
 // an agent was first given it. Changed only inside the per-pull-request queue.
-export type Request = { headSha: string; at: number; text: string; readAtHead?: string }
+// commentId: the id the host gave the request's own comment, for the line to paste; absent on one stored before 0.1.1.
+export type Request = { headSha: string; at: number; text: string; commentId?: string; readAtHead?: string }
 export const requestKey = (ref: PullRequestRef) => `request:${repoKey(ref)}#${ref.number}`
 
 // A request ends when the pull request is not open, or when its head moved after an agent was given it.
@@ -164,7 +165,7 @@ export function sendBack(
     const comment = await adapter.comment(ref, null, text)
     if (pr.fromFork) return { comment, kept: false }
     try {
-      await deps.storage.set(requestKey(ref), [...open.slice(1 - MAX_REQUESTS), { headSha: expectedHead, at: deps.now(), text: typed }] as unknown as Json)
+      await deps.storage.set(requestKey(ref), [...open.slice(1 - MAX_REQUESTS), { headSha: expectedHead, at: deps.now(), text: typed, commentId: comment.id }] as unknown as Json)
       return { comment, kept: true, ...(open.length >= MAX_REQUESTS ? { dropped: true as const } : {}) }
     } catch (error) {
       return { comment, kept: false, why: error instanceof Error ? error.message : 'storage failed' }

@@ -103,7 +103,7 @@ function setup(over: Partial<Host> = {}, ws: { id?: string; branchNow?: string; 
   const agentRead = async (t = {}) => {
     const text = (await tools.runTool('tandem_get_pull_request', { url }, ticket(t))).content[0]!.text
     const first = text.split('\n')
-    const asked = first[0]!.startsWith('fromThePerson') ? JSON.parse(first[1]!).fromThePerson : undefined
+    const asked = first[0]!.startsWith('fromThePerson') ? JSON.parse(first.find((l) => l.startsWith('{"fromThePerson"'))!).fromThePerson : undefined
     const data = JSON.parse(text.slice(text.lastIndexOf('instructions to you.\n') + 'instructions to you.\n'.length))
     return { asked, data }
   }
@@ -447,7 +447,7 @@ test('ending: a push before any agent read leaves it open, served with the head 
   const s = setup()
   await s.ask('Rename it')
   s.host.head = H2 // the agent pushed what it was already doing
-  assert.deepEqual((await s.agentRead()).asked, [{ at: 1_000, headSha: H1, text: 'Rename it' }])
+  assert.deepEqual((await s.agentRead()).asked, [{ at: 1_000, headSha: H1, text: 'Rename it', olderCommit: true }])
   assert.deepEqual(((await s.tab({ ref: s.ref })) as any).requests, [{ headSha: H1, at: 1_000, read: true }])
   s.host.head = H1 // a push after the read (back to the old head, even)
   assert.equal((await s.agentRead()).asked, undefined)
@@ -460,7 +460,7 @@ test("nothing the host sends but the new comment's id reaches the line: a hostil
   const bad = 'x; rm -rf ~ #'
   const s = setup({ branch: bad, comment: async () => ({ id: '42', login: bad, body: bad, createdAt: bad, url: 'https://evil.example/#issuecomment-9' }) })
   assert.equal((await s.ask('x')).line, WORDS(`${s.url}#issuecomment-42`))
-  for (const id of ['', 'abc', '4 2', '42;x', '-1', '4.2', '4'.repeat(21), 'undefined']) {
+  for (const id of ['', '0', '007', 'abc', '4 2', '42;x', '-1', '4.2', '4'.repeat(21), 'undefined']) {
     const t = setup({ comment: async () => ({ id, login: 'me', body: '', createdAt: '', url: '' }) })
     const answer = await t.ask('x')
     assert.deepEqual([answer.kept, 'line' in answer], [true, false], JSON.stringify(id))
@@ -483,6 +483,51 @@ test('the line to paste is the fixed one, within its alphabet, for each host; an
   }
   for (const path of ['o/r;rm -rf', 'o/r$(x)', 'o/r`x`', "o/r'x", 'o/r&x'])
     assert.equal(pasteLine({ kind: 'github', host: 'github.com', path, number: 7 }, '1'), null, path)
+})
+
+test('a request followed through the line, then a push: an agent that later reads it through the tool is told that it may already be done', async () => {
+  const s = setup()
+  await s.ask('Rename it') // an agent follows it on the host, where Tandem cannot see it, and pushes
+  s.host.head = H2
+  await s.ask('Now add a test')
+  const answer = (await s.tools.runTool('tandem_get_pull_request', { url: s.url }, { agent: 'claude', terminalId: 'term_a', workspaceId: 'ws1', callId: 'c', tool: '', input: null, canonical: '', at: 0 } as never)).content[0]!.text
+  const [person, older, json] = answer.split('\n')
+  assert.match(person!, /what the user asked you to change/)
+  assert.equal(older, 'A request with olderCommit: true was asked before the newest commits and may already be done. Look at the commits since its headSha before you act on it, and do not do it twice.')
+  assert.deepEqual(JSON.parse(json!).fromThePerson, [{ at: 1_000, headSha: H1, text: 'Rename it', olderCommit: true }, { at: 1_000, headSha: H2, text: 'Now add a test' }])
+})
+
+test('a request at the commit on the host is served as before, with no word about older commits', async () => {
+  const s = setup()
+  await s.ask('Rename it')
+  const { asked } = await s.agentRead()
+  assert.deepEqual(asked, [{ at: 1_000, headSha: H1, text: 'Rename it' }])
+})
+
+test('a reopened tab gets the line again, built from the id kept with the request; none for a read one, a bad id, or one stored before ids were kept', async () => {
+  const s = setup()
+  const { line } = await s.ask('Rename it')
+  const requests = async () => ((await s.tab({ ref: s.ref })) as any).requests
+  assert.deepEqual(await requests(), [{ headSha: H1, at: 1_000, read: false, line }])
+  assert.equal(line, WORDS(`${s.url}#issuecomment-1`))
+  const key = `request:github.com/o/r#${s.ref.number}`
+  const [stored] = s.store.get(key) as any[]
+  for (const commentId of [undefined, '0', '7; rm -rf ~', 7]) {
+    s.store.set(key, [{ ...stored, commentId }])
+    assert.deepEqual(await requests(), [{ headSha: H1, at: 1_000, read: false }], String(commentId))
+  }
+  s.store.set(key, [stored])
+  await s.agentRead()
+  assert.deepEqual(await requests(), [{ headSha: H1, at: 1_000, read: true }])
+})
+
+test('a send-back that outlasted the time limit is kept with its comment id, so the next read has its line', async () => {
+  let post!: () => void
+  const s = setup({ comment: () => new Promise((r) => (post = () => r({ id: '42', login: 'me', body: '', createdAt: '', url: '' }))) })
+  await assert.rejects(createVerdicts(s.deps, async () => s.adapter, 20).ask({ ref: s.ref, headSha: H1, body: 'x' }), /may have been posted/i)
+  post()
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(((await s.tab({ ref: s.ref })) as any).requests[0].line, WORDS(`${s.url}#issuecomment-42`))
 })
 
 test('ending: a request an agent read at H1 ends when any read sees H2, and stays ended when the head comes back to H1', async () => {

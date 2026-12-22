@@ -152,7 +152,6 @@ export type Tab = {
   merge?: { head: string; outcome: 'pending' | 'merged'; actual?: string; hold: boolean }
   decided?: boolean // "Decide on" was pressed for the head on screen: its note is drawn again when what it says changes
   mergeOff?: () => string // why Merge is off beyond the phase and the files (a queue, no way chosen…), '' when it is not: the notice says it
-  sentBack?: { head: string; line?: string } // the last send-back, for its line to paste while its request is open
 }
 const tabs = new WeakMap<Env, Tab>()
 const tabOf = (env: Env) => tabs.get(env) ?? (tabs.set(env, { changed: false, ready: false, busy: 0, refreshing: false, sending: false, look: false, seen: 0, seq: 0 }), tabs.get(env)!)
@@ -375,6 +374,14 @@ export function sentBackSentence(a: { kept: boolean; why?: string; dropped?: tru
     : failed ? `The line still works, because the agent reads your comment on ${host}:`
     : 'To tell your agent, paste this line into its chat or its terminal:'
   return `Posted as your comment${failed}.${dropped} ${how}`
+}
+// The newest open request, as after a Refresh or in a reopened tab. Tandem cannot see an agent read the comment on the
+// host, nor that the work is done, so it says neither.
+export function requestSentence(r: { headSha: string; read: boolean; line?: string }, moved: boolean, host: string): string {
+  const asked = `Asked the agent for changes at ${short(r.headSha)}.${moved ? ' Newer commits came since, so it may already be done.' : ''}`
+  if (r.read) return `${asked} An agent read it through Tandem's tools.`
+  const how = r.line ? 'paste this line into its chat or its terminal' : `tell it to read your comment on ${host}`
+  return `${asked} Tandem cannot see whether your agent read your comment on ${host}. If you have not told it yet, ${how}${r.line ? ':' : '.'}`
 }
 const timedOut = (x: unknown) => (x as { code?: unknown } | null)?.code === 'timeout'
 export function agentParts(body: string): { kind: 'text' | 'code' | 'suggestion'; text: string }[] {
@@ -830,12 +837,11 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
       try {
         a = (await env.request('changes.ask', { ref, headSha: head, body: text }, { timeoutMs: COMMENT_WAIT_MS })) as typeof a
       } catch (x) {
-        if (timedOut(x)) throw new Error('No answer in time. It may have been posted: look on the host before you send it again. Your text is kept.')
+        if (timedOut(x)) throw new Error(`No answer in time. It may have been posted: look on ${HOST_NAME[ref.kind]} before you send it again. If it is there, press Refresh for the line to paste, or tell your agent to read that comment. Your text is kept.`)
         throw x
       }
       tab.asks = undefined
       closeForm()
-      tab.sentBack = a.kept ? { head, ...(a.line ? { line: a.line } : {}) } : undefined
       sayRequest(sentBackSentence(a, HOST_NAME[ref.kind]), a.line)
     })
 
@@ -851,9 +857,8 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
       : sent.outcome === 'merged' ? `${host} said it merged ${short(sent.head)} but still shows it open. Refresh again.`
       : `${host} has not merged ${short(sent.head)} yet. It may still go through.`
     const last = data.requests?.at(-1)
-    if (!last) tab.sentBack = undefined
-    const asked = last ? `Asked the agent for changes at ${short(last.headSha)}. ${last.read ? "An agent read it through Tandem's tools." : `Your agent reads the comment on ${host}, where Tandem cannot see it.`}` : ''
-    const line = last && !last.read && tab.sentBack?.head === last.headSha ? tab.sentBack.line : undefined
+    const line = last && !last.read ? last.line : undefined
+    const asked = last ? requestSentence(last, last.headSha !== head, host) : ''
     if (merging || asked) sayRequest([merging, asked].filter(Boolean).join(' '), line)
   }
   gate()

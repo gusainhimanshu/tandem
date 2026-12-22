@@ -2636,20 +2636,36 @@ test('after a Refresh: whether an agent has read the request, and its line while
   let read = false
   let sent = false
   const t = await open({
-    'pr.get': () => mine(ONE, { requests: sent ? [{ headSha: H, at: 1, read }] : [] }),
+    'pr.get': () => mine(ONE, { requests: sent ? [{ headSha: H, at: 1, read, ...(read ? {} : { line: LINE }) }] : [] }),
     'changes.ask': () => ((sent = true), { comment: comment('c1', 'sample-reviewer', 'x'), kept: true, line: LINE }),
   })
   await settle()
   await sendBack(t, 'Count per visitor.')
   await button(header(t), 'Refresh').fire('click')
   await settle()
-  assert.equal(saidIn(t), `Asked the agent for changes at ${short(H)}. Your agent reads the comment on GitHub, where Tandem cannot see it.`)
+  assert.equal(saidIn(t), `Asked the agent for changes at ${short(H)}. Tandem cannot see whether your agent read your comment on GitHub. If you have not told it yet, paste this line into its chat or its terminal:`)
   assert.equal(byClass(bar(t), 'paste')[0]!.value, LINE)
   read = true
   await button(header(t), 'Refresh').fire('click')
   await settle()
   assert.equal(saidIn(t), `Asked the agent for changes at ${short(H)}. An agent read it through Tandem's tools.`)
   assert.equal(byClass(bar(t), 'paste').length, 0)
+})
+
+test('a tab opened again shows the open request with its line; with no line it says what to do; after newer commits, that it may be done', async () => {
+  const LINE = 'Tandem: a line'
+  const asked = `Asked the agent for changes at ${short(H)}.`
+  const unseen = 'Tandem cannot see whether your agent read your comment on GitHub. If you have not told it yet,'
+  const at = async (request: object, sha = H) => {
+    const t = await open({ 'pr.get': mine(ONE, { pr: pr({ author: 'sample-reviewer', head: { sha, branch: 'share-rate-limit' } }), requests: [{ headSha: H, at: 1, read: false, ...request }] }) })
+    await settle()
+    return { said: saidIn(t), lines: byClass(bar(t), 'paste').map((b) => b.value) }
+  }
+  assert.deepEqual(await at({ line: LINE }), { said: `${asked} ${unseen} paste this line into its chat or its terminal:`, lines: [LINE] })
+  assert.deepEqual(await at({}), { said: `${asked} ${unseen} tell it to read your comment on GitHub.`, lines: [] })
+  const newer = ' Newer commits came since, so it may already be done.'
+  assert.deepEqual(await at({ line: LINE }, 'n'.repeat(40)), { said: `${asked}${newer} ${unseen} paste this line into its chat or its terminal:`, lines: [LINE] })
+  assert.deepEqual(await at({ read: true }), { said: `${asked} An agent read it through Tandem's tools.`, lines: [] })
 })
 
 test('the send-back text is never lost: a refusal keeps it in its box, a timeout is told as a comment is, a Refresh and a pull request that closed keep it', async () => {
@@ -2664,7 +2680,7 @@ test('the send-back text is never lost: a refusal keeps it in its box, a timeout
   answer = Object.assign(new Error('The request timed out.'), { code: 'timeout' })
   await byTag(bar(t), 'form')[0]!.fire('submit')
   await settle()
-  assert.equal(saidIn(t), 'No answer in time. It may have been posted: look on the host before you send it again. Your text is kept.')
+  assert.equal(saidIn(t), 'No answer in time. It may have been posted: look on GitHub before you send it again. If it is there, press Refresh for the line to paste, or tell your agent to read that comment. Your text is kept.')
   assert.equal(byTag(bar(t), 'textarea')[0]!.value, 'Keep this text.')
   await button(header(t), 'Refresh').fire('click')
   await settle()
