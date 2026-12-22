@@ -3,8 +3,8 @@
 import type { Json } from '../core/deps.ts'
 import { parsePatch } from '../core/diff.ts'
 import { readMarker } from '../core/marker.ts'
-import type { ChangedFile, Checks, Comment, PullRequestRef, Repo, Row, Thread, Verdict } from '../core/model.ts'
-import { countChecks, ownWords, refusedByHost, type HostAdapter, type MakeAdapter, type OpenPull } from './adapter.ts'
+import type { ChangedFile, Checks, Comment, Conflicts, PullRequestRef, Repo, Row, Thread, Verdict } from '../core/model.ts'
+import { countChecks, onceMore, ownWords, refusedByHost, type HostAdapter, type MakeAdapter, type OpenPull } from './adapter.ts'
 import { CONTEXT, THREAD_PAGES } from './github.ts'
 import { HostError, type Request, type Response, type Transport } from './transport.ts'
 
@@ -151,6 +151,16 @@ const WHY_NOT: Record<string, string> = {
   preparing: 'GitLab is still working out whether it can merge. Try again shortly.',
   approvals_syncing: 'GitLab is still working out whether it can merge. Try again shortly.',
   mergeable: 'GitLab says it can be merged, but refused. Try again.'
+}
+// has_conflicts is false also while GitLab has not looked ("Returns false unless merge_status is cannot_be_merged"), so
+// "none" needs GitLab to say it can be merged. detailed_merge_status names one reason only (a draft hides a conflict), so
+// it is read for what it does say, and merge_status for the rest.
+function conflictsOf(mr: any): Conflicts {
+  const [detailed, status] = [str(mr?.detailed_merge_status), str(mr?.merge_status)]
+  if (mr?.has_conflicts === true || detailed === 'conflict') return 'conflicts'
+  if (['unchecked', 'checking', 'cannot_be_merged_recheck'].includes(status) || ['unchecked', 'checking', 'preparing'].includes(detailed)) return 'not_yet'
+  if (status === 'can_be_merged' || detailed === 'mergeable') return 'none'
+  return { problem: 'GitLab did not say.' }
 }
 export function whyNotMerged(status: unknown): string {
   const value = typeof status === 'string' && /^[a-z_]{1,60}$/.test(status) ? status : 'unknown'
@@ -517,7 +527,17 @@ export const gitlab: MakeAdapter = (transport: Transport): HostAdapter => {
       const off = project?.merge_trains_enabled === true
         ? `${pr.base.branch} merges through GitLab's merge queue. Tandem does not add to a queue: merge on GitLab.`
         : ways.length === 0 ? `GitLab names a way to merge that Tandem does not know (${/^[a-z_]{1,40}$/.test(method) ? method : 'none'}). Merge on GitLab.` : undefined
-      return { ways, checks, ...(off ? { off } : {}) }
+      const conflicts = await onceMore(conflictsOf(mr), async () => conflictsOf(await get(mrPath(ref))))
+      return { ways, checks, conflicts, ...(off ? { off } : {}) }
+    },
+
+    // push_code, GitLab's own rule: a role from a group or a shared group counts, which the project's REST answer can miss.
+    async mayWrite(repo) {
+      projectPath(repo)
+      const { json } = await send({ method: 'POST', path: GRAPHQL, body: { query: 'query($path:ID!){project(fullPath:$path){userPermissions{pushCode}}}', variables: { path: repo.path } } })
+      const may = json?.data?.project?.userPermissions?.pushCode
+      if (typeof may !== 'boolean') throw new HostError('GitLab did not say')
+      return may
     },
 
     // Only the head goes with it (409 if it moved): the project's method and the merge request's squash setting apply, and

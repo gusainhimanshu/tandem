@@ -21,8 +21,10 @@ declare module 'orca' {
   interface PluginRequests {
     // unchecked: workspaces not looked at before the answer was due; the panel can say the list may be incomplete.
     // waitingIncomplete: some host's waiting list was not read whole, so more may be waiting.
+    // hiddenWaiting: pull requests waiting for your review left out because their project is hidden in Orca.
+    // hiddenUnknown: Orca did not say which projects are hidden, so some of them may be listed.
     // repos: one per distinct repository among the rows, and every repository whose switch is on (filled by task 7); absent = no switch shown.
-    'prs.list': { output: { mine: Row[]; waiting: Row[]; nextCheckAt: number; toolsOff?: 'port' | 'tripwire'; unchecked?: number; waitingIncomplete?: true; repos?: { repo: Repo; agentsMayApprove: boolean }[] } }
+    'prs.list': { output: { mine: Row[]; waiting: Row[]; nextCheckAt: number; toolsOff?: 'port' | 'tripwire'; unchecked?: number; waitingIncomplete?: true; hiddenWaiting?: number; hiddenUnknown?: true; repos?: { repo: Repo; agentsMayApprove: boolean }[] } }
     'review.open': { input: { ref: PullRequestRef }; output: { opened: true } }
     'pr.get': {
       input: { ref: PullRequestRef }
@@ -41,6 +43,9 @@ declare module 'orca' {
         // Only on your own open pull request, and only in the answer to the tab (task 15). chosen: the way last used here
         // through Tandem if still allowed, else the host's suggestion. requests: the open send-backs, newest last.
         merging?: Merging & { chosen?: string }
+        // Only on someone else's open pull request, and only in the answer to the tab: whether you can write to its
+        // repository, as the host says. A problem: Tandem could not find out.
+        mayWrite?: boolean | { problem: string }
         requests?: { headSha: string; at: number; read: boolean }[]
       }
     }
@@ -68,6 +73,7 @@ export function checkRef(input: unknown): PullRequestRef {
   return { kind: r.kind as HostKind, host: r.host, path: r.path, number: r.number as number }
 }
 
+const hostRepo = (repo: Repo) => `${repo.kind}:${repoKey(repo)}`
 const sameRepo = (a: Repo, b: Repo) => a.kind === b.kind && repoKey(a) === repoKey(b)
 
 // The pointer file's name: host, repository and number, with every character outside [a-z0-9.-]
@@ -136,17 +142,35 @@ export function createPulls(
   const limits = { ...LIST_LIMITS, ...given }
   // Local workspaces, `first` in front, with the repository their origin remote points at: null for none on a host Tandem
   // knows, undefined when git did not say in time.
-  async function localRepos(first?: string, allMs = limits.ALL_MS): Promise<{ ws: Workspace; repo: Repo | null | undefined }[]> {
+  // Of a project in `hidden` only one workspace is read, last: its repository is the same in all of them.
+  async function localRepos(first?: string, allMs = limits.ALL_MS, hidden = new Set<string>()): Promise<{ ws: Workspace; repo: Repo | null | undefined; hidden: boolean }[]> {
     const added = await gitlabHosts(deps)
     // On this machine: 'local' for a worktree, null for a project-group folder. Not SSH or a remote runtime.
-    const local = (await deps.workspaces()).filter((w) => w.hostId === null || w.hostId === 'local').sort((x, y) => Number(y.id === first) - Number(x.id === first))
+    const isHidden = (ws: Workspace) => !!ws.projectId && hidden.has(ws.projectId)
+    const seen = new Set<string>()
+    const local = (await deps.workspaces())
+      .filter((w) => (w.hostId === null || w.hostId === 'local') && !(isHidden(w) && (seen.has(w.projectId!) || !seen.add(w.projectId!))))
+      .sort((x, y) => Number(isHidden(x)) - Number(isHidden(y)) || Number(y.id === first) - Number(x.id === first))
     const msOf = (ws: Workspace) => (ws.id === first ? limits.ALL_MS : Math.min(limits.GIT_MS, limits.EACH_MS)) // the focused workspace may use all there is
     const repos = await each(local, 'a workspace', msOf, async (ws, ms) => {
       const remote = await deps.run('git', ['remote', 'get-url', 'origin'], { cwd: ws.path, timeoutMs: ms })
       if (remote.code === null) throw new HostError('timed out')
       return remote.code === 0 ? repoFromRemote(remote.stdout.trim(), added) : null
     }, allMs)
-    return local.map((ws, i) => ({ ws, repo: repos[i] }))
+    return local.map((ws, i) => ({ ws, repo: repos[i], hidden: isHidden(ws) }))
+  }
+
+  // What the lists are made from: the workspaces of projects shown in Orca, and the repositories that are only in hidden
+  // ones. unknown: Orca did not say which are hidden, or a hidden one's repository could not be read.
+  type Shown = { local: { ws: Workspace; repo: Repo | null | undefined }[]; hidden: Set<string>; unknown: boolean }
+  async function shownRepos(first?: string, allMs?: number): Promise<Shown> {
+    const ids = await within(limits.SOON_MS, (async () => (deps.hiddenProjects ? deps.hiddenProjects() : []))()).catch(() => null)
+    if (ids === null) deps.log('prs.list: Orca did not say which projects are hidden')
+    const all = await localRepos(first, allMs, new Set(ids))
+    const local = all.filter((r) => !r.hidden)
+    const shown = new Set(local.flatMap(({ repo }) => (repo ? [hostRepo(repo)] : [])))
+    const away = all.filter((r) => r.hidden)
+    return { local, hidden: new Set(away.flatMap(({ repo }) => (repo && !shown.has(hostRepo(repo)) ? [hostRepo(repo)] : []))), unknown: ids === null || away.some((r) => r.repo === undefined) }
   }
 
   async function filesOf(ref: PullRequestRef) {
@@ -192,8 +216,9 @@ export function createPulls(
   }
 
   // The pull requests waiting for the user's review, on every host that is signed in and supported. Each host has its own
-  // EACH_MS, its sign-in check included, so a slow one costs the others nothing.
-  async function awaiting(local: () => ReturnType<typeof localRepos> = localRepos): Promise<{ rows: Row[]; complete: boolean }> {
+  // EACH_MS, its sign-in check included, so a slow one costs the others nothing. A project hidden in Orca is left out here
+  // too, also for the hourly check: `hidden` says how many rows that was.
+  async function awaiting(reading: Promise<Shown> = shownRepos()): Promise<{ rows: Row[]; complete: boolean; hidden: number }> {
     const hosts: Repo[] = [
       { kind: 'github', host: 'github.com', path: '' },
       { kind: 'gitlab', host: 'gitlab.com', path: '' },
@@ -213,14 +238,17 @@ export function createPulls(
       hosts.map(async (host) => {
         // Bitbucket alone has no list across repositories: it gets those open in Orca. The others get the host that is asked.
         // A workspace whose git did not answer may be one of them.
-        const read = host.kind === 'bitbucket' ? (await local()).map(({ repo }) => repo) : [host]
+        const read = host.kind === 'bitbucket' ? (await reading).local.map(({ repo }) => repo) : [host]
         return within(limits.EACH_MS, ask(host, read.flatMap((repo) => (repo?.kind === host.kind ? [repo] : [])), !read.includes(undefined))).catch((error) => {
           deps.log(`waiting list: ${host.host} not read: ${error instanceof HostError ? error.message : 'error'}`)
           return { rows: [], complete: false }
         })
       })
     )
-    return { rows: lists.flatMap((l) => l.rows), complete: lists.every((l) => l.complete) }
+    const { hidden } = await reading
+    const all = lists.flatMap((l) => l.rows)
+    const rows = all.filter(({ ref }) => !hidden.has(hostRepo(ref)))
+    return { rows, complete: lists.every((l) => l.complete), hidden: all.length - rows.length }
   }
 
   // The rows with the state of each review. The pull request is read only when a finished review has to be matched with a
@@ -319,15 +347,15 @@ export function createPulls(
     awaiting,
 
     // The open pull request of each local workspace's branch, and the ones waiting for the user's review.
-    async list(): Promise<{ mine: Row[]; waiting: Row[]; nextCheckAt: number; unchecked?: number; waitingIncomplete?: true; repos: { repo: Repo; agentsMayApprove: boolean }[] }> {
+    async list(): Promise<{ mine: Row[]; waiting: Row[]; nextCheckAt: number; unchecked?: number; waitingIncomplete?: true; hiddenWaiting?: number; hiddenUnknown?: true; repos: { repo: Repo; agentsMayApprove: boolean }[] }> {
       const started = Date.now()
       const first = await focused().catch(() => undefined)
-      const reading = localRepos(first, limits.ALL_MS / 2)
+      const reading = shownRepos(first, limits.ALL_MS / 2)
       const own = async () => {
-        const local = (await reading).filter(({ ws }) => ws.branch)
+        const local = (await reading).local.filter(({ ws }) => ws.branch)
         return ownPulls(local, first, () => Math.max(0, limits.ALL_MS - (Date.now() - started)))
       }
-      const [found, waiting] = await Promise.all([own(), awaiting(() => reading).then(async ({ rows, complete }) => ({ rows: await withReviews(rows), complete }))])
+      const [found, waiting] = await Promise.all([own(), awaiting(reading).then(async ({ rows, ...rest }) => ({ rows: await withReviews(rows), ...rest }))])
 
       const listed = new Map<string, OpenPull>()
       for (const row of found) {
@@ -341,7 +369,7 @@ export function createPulls(
       for (const repo of await switchesOn(deps)) repos.set(repoKey(repo), repo)
       for (const { ref: { kind, host, path } } of mine) if (!repos.has(repoKey({ kind, host, path }))) repos.set(repoKey({ kind, host, path }), { kind, host, path })
       const switches = await Promise.all([...repos.values()].map(async (repo) => ({ repo, agentsMayApprove: await switchOn(deps, repo) })))
-      return { mine, waiting: waiting.rows, nextCheckAt: await nextCheckAt(deps), ...(unchecked > 0 ? { unchecked } : {}), ...(waiting.complete ? {} : { waitingIncomplete: true as const }), repos: switches }
+      return { mine, waiting: waiting.rows, nextCheckAt: await nextCheckAt(deps), ...(unchecked > 0 ? { unchecked } : {}), ...(waiting.complete ? {} : { waitingIncomplete: true as const }), ...(waiting.hidden > 0 ? { hiddenWaiting: waiting.hidden } : {}), ...((await reading).unknown ? { hiddenUnknown: true as const } : {}), repos: switches }
     },
 
     // A host that limits requests is waited for as it says, once, then read again; still limited, the tab is told when.
@@ -540,7 +568,7 @@ const HOST_NAMES: Record<HostKind, string> = { github: 'GitHub', gitlab: 'GitLab
 
 // pr.get as the person's tab asks it: notes what it was served, and on your own open pull request adds how it may be
 // merged and the open send-backs.
-export function forTab(deps: Deps, pulls: Pick<ReturnType<typeof createPulls>, 'get'>, adapterFor: (repo: Repo) => Promise<HostAdapter>) {
+export function forTab(deps: Deps, pulls: Pick<ReturnType<typeof createPulls>, 'get'>, adapterFor: (repo: Repo) => Promise<HostAdapter>, ms = LIST_LIMITS.EACH_MS) {
   return async (input: unknown) => {
     const answer = await pulls.get(input)
     const { pr } = answer
@@ -549,12 +577,17 @@ export function forTab(deps: Deps, pulls: Pick<ReturnType<typeof createPulls>, '
     if (whole) shown.add(shownKey(ref, pr.head.sha))
     if (pr.state !== 'open' || pr.author === '' || pr.author !== answer.me) {
       await openRequests(deps, ref, pr, false) // every read ends what has ended, here a closed pull request's requests
-      return answer
+      if (pr.state !== 'open') return answer
+      // Known, or known to be unknown, before the tab can draw Approve. Only information: no verdict is refused for it.
+      const mayWrite = await within(ms, adapterFor(ref).then((adapter) => adapter.mayWrite({ kind: ref.kind, host: ref.host, path: ref.path }))).catch((error) => ({
+        problem: error instanceof HostError ? error.message : `${HOST_NAMES[ref.kind]} gave no reason`
+      }))
+      return { ...answer, mayWrite }
     }
     const host = HOST_NAMES[ref.kind]
     const merging: Merging & { chosen?: string } = await (await adapterFor(ref)).merging(ref, pr).catch((error) => {
       const why = error instanceof HostError ? error.message : `${host} gave no reason.`
-      return { ways: [], checks: { problem: why }, off: `Tandem could not read how this pull request may be merged: ${why}` }
+      return { ways: [], checks: { problem: why }, conflicts: { problem: why }, off: `Tandem could not read how this pull request may be merged: ${why}` }
     })
     if (!whole && !merging.off)
       merging.off = answer.filesProblem === undefined

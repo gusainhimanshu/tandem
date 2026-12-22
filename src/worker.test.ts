@@ -293,3 +293,13 @@ test('run() hands a child process the environment without the variables it names
     delete process.env.TANDEM_TEST_KEEP
   }
 })
+
+test("hiddenProjects: this computer's hidden projects by id; another host's are not taken for ours; a list cut short gives null", async () => {
+  let answer: unknown
+  const deps = makeDeps({ host: { call: async (name: string) => (assert.equal(name, 'project.list'), answer) } } as never)
+  const projects = [{ id: 'a', hostId: 'local', hidden: true }, { id: 'b', hostId: 'local', hidden: false }, { id: 'c', hostId: 'ssh:box', hidden: true }, { id: 'd', hostId: 'local' }]
+  answer = { projects, truncated: false }
+  assert.deepEqual(await deps.hiddenProjects!(), ['a'])
+  answer = { projects, truncated: true }
+  assert.equal(await deps.hiddenProjects!(), null)
+})

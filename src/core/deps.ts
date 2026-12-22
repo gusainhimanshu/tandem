@@ -8,7 +8,7 @@ export type RunResult = { code: number | string | null; stdout: string; stderr: 
 // withoutEnv: variables of the worker's environment the program must not get (names compared without case, as Windows does).
 export type Run = (cmd: string, args: string[], options?: { cwd?: string; input?: string; timeoutMs?: number; withoutEnv?: string[] }) => Promise<RunResult>
 
-export type Workspace = { id: string; kind: 'worktree' | 'folder'; path: string; branch: string | null; hostId: string | null }
+export type Workspace = { id: string; kind: 'worktree' | 'folder'; path: string; branch: string | null; hostId: string | null; projectId?: string | null }
 
 export type Deps = {
   now(): number
@@ -31,6 +31,9 @@ export type Deps = {
   workspaces(): Promise<Workspace[]>
   // Every workspace id Orca has, or null when its answer was cut short: only a whole list says which workspaces to ask about.
   workspaceIds?(): Promise<string[] | null>
+  // The ids of this computer's projects that are hidden in Orca's sidebar, or null when Orca did not say for all of them.
+  // Absent: a fake with nothing hidden.
+  hiddenProjects?(): Promise<string[] | null>
   terminals(workspaceId: string): Promise<{ id: string; title?: string }[]>
   launchAgent(params: { workspaceId: string; agent: string; prompt?: string }): Promise<{ terminalId: string }>
   openEditor(params: { workspaceId: string; path: string }): Promise<void>

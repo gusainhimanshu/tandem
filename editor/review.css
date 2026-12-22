@@ -20,7 +20,7 @@ html.dark { color-scheme: dark; }
 
 * { box-sizing: border-box; }
 html, body { margin: 0; }
-html { scroll-padding-bottom: 120px; } /* a row moved to by keyboard is never hidden behind the decision bar */
+html { scroll-padding-bottom: 170px; } /* a row moved to by keyboard is never hidden behind the decision bar */
 body {
   font: 13px/1.5 var(--orca-font-sans, system-ui);
   background: var(--orca-background);
@@ -110,7 +110,11 @@ button.where { text-decoration: underline; text-underline-offset: 3px; }
 
 /* The decision bar stays on screen at the bottom of the tab. */
 .decide { position: sticky; bottom: 0; z-index: 2; margin: auto -24px -32px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 12px 24px; background: var(--orca-card); color: var(--orca-card-foreground); border-top: 1px solid var(--orca-border); box-shadow: 0 -6px 18px -12px rgb(0 0 0 / .4); }
-.decide .ask { flex-basis: 100%; }
+.decide .ask, .decide > .outside { flex-basis: 100%; }
+/* A repository you cannot write to, or that is not known: at the top with "Decide on", and in the bar for as long as it is open. */
+.outside { display: flex; gap: 8px; align-items: flex-start; overflow-wrap: anywhere; min-width: 0; }
+.outside .ico { flex: none; margin-top: 2px; color: var(--risk); }
+.decide > .outside { font-weight: 600; background: var(--risk-bg); color: var(--risk-ink); border-radius: var(--r); padding: 8px 12px; }
 .rec { display: flex; gap: 8px; align-items: flex-start; min-width: 0; flex: 1 1 260px; overflow-wrap: anywhere; }
 .rec > .ico { color: var(--agent); margin-top: 2px; }
 .rec .sub { display: block; color: var(--orca-muted-foreground); font-size: 12px; }
@@ -220,7 +224,7 @@ html:has(.notice.changed.moved, .notice.changed:not(.none):not(.done)) { scroll-
   .grid { grid-template-columns: minmax(0, 1fr); }
   .decide { margin: auto -12px -24px; padding: 10px 12px; }
   .decide > .acts { margin-left: 0; }
-  html { scroll-padding-bottom: 230px; } /* the bar wraps to more lines here: 212px at 400px wide with a reason beside the buttons */
+  html { scroll-padding-bottom: 285px; } /* the bar wraps to more lines here: 270px at 400px wide with a repository you cannot write to and a reason beside the buttons */
   html:has(.notice.changed.moved, .notice.changed:not(.none):not(.done)) { scroll-padding-top: 150px; } /* and so does the notice: 117px at 400px wide */
   .result { text-align: left; }
 }

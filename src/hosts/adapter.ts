@@ -1,6 +1,6 @@
 // The HostAdapter interface (docs/architecture.md, "One model, three hosts"). Every call is the one
 // named for that host in docs/domain.md; host quirks stay inside the adapter that has them.
-import type { Anchor, ChangedFile, Comment, Merging, MergeOutcome, PullRequest, PullRequestRef, Repo, Row, Thread } from '../core/model.ts'
+import type { Anchor, ChangedFile, Comment, Conflicts, Merging, MergeOutcome, PullRequest, PullRequestRef, Repo, Row, Thread } from '../core/model.ts'
 import { STATUS_CODES } from 'node:http'
 import { HostError, type Transport } from './transport.ts'
 
@@ -40,6 +40,9 @@ export interface HostAdapter {
   // Called only by actions.merge, right after it re-read everything. The host is given the head where it takes one. Never
   // sends anything about the branch, waiting for checks or an override. A write with no answer is { outcome: 'pending' }.
   merge(ref: PullRequestRef, headSha: string, way: string): Promise<MergeOutcome>
+  // Whether the signed-in person can write to (push to) this repository, from the host's own answer about them, never from
+  // comparing names. Throws when the host did not say: unknown is neither yes nor no.
+  mayWrite(repo: Repo): Promise<boolean>
   // Throws the refusal every write would meet on this host, so that a review is not run for nothing. Absent: nothing to ask.
   canWrite?(): Promise<void>
   context(ref: PullRequestRef): Promise<{
@@ -48,6 +51,15 @@ export interface HostAdapter {
     merged: { number: number; title: string }[]
     issues: { title: string; body: string; url: string }[] // issues of this repository only
   }>
+}
+
+// A host that works conflicts out on request says "not yet" at first (GitHub: under 2 s, seen live on a small repository).
+// Asked once more after this long, and never again: then the bar says it is not known yet.
+export const AGAIN = { MS: 2_000 }
+export async function onceMore(first: Conflicts, read: () => Promise<Conflicts>): Promise<Conflicts> {
+  if (first !== 'not_yet') return first
+  await new Promise((r) => setTimeout(r, AGAIN.MS))
+  return read().catch(() => first)
 }
 
 export type MakeAdapter = (transport: Transport) => HostAdapter

@@ -335,14 +335,14 @@ function Pulls({ anySignedIn }: { anySignedIn: boolean }) {
   const p = read(prs)
   if (p.state === 'loading') return <Skeleton lines={4} label="Loading pull requests" />
   if (p.state === 'error') return <Failed what="Could not load pull requests" why={p.message} />
-  const { mine, waiting, nextCheckAt, unchecked, waitingIncomplete, repos } = p.value
+  const { mine, waiting, nextCheckAt, unchecked, waitingIncomplete, hiddenWaiting, hiddenUnknown, repos } = p.value
   const sorted = [...waiting].sort((a, b) => rank(b) - rank(a))
   // Signed in nowhere, every workspace counts as not checked: then the sign-in text is what is true, not "not checked".
   const partial = !!unchecked && anySignedIn
   return (
     <Stack gap="md">
       {mine.length + waiting.length === 0 ? (
-        waitingIncomplete || partial ? null : anySignedIn ? ( // "none" is not known while some were not checked
+        waitingIncomplete || partial || hiddenWaiting ? null : anySignedIn ? ( // "none" is not known while some were not checked
           <EmptyState icon="branch" title="No pull requests" description="None of your open workspaces has a pull request, and none is waiting for your review. Tandem looks only in the repository your origin remote points at, so a pull request from your fork to another project is not found." />
         ) : (
           <EmptyState icon="branch" title="Sign in to see pull requests" description="Connect a git host above, or sign in to gh or glab." />
@@ -355,6 +355,10 @@ function Pulls({ anySignedIn }: { anySignedIn: boolean }) {
         </Stack>
       )}
       {waitingIncomplete ? <Text size="xs">Could not read all the pull requests waiting for your review. Check now tries again.</Text> : null}
+      {hiddenWaiting ? (
+        <Text size="xs">{`${hiddenWaiting} more ${hiddenWaiting === 1 ? 'waits' : 'wait'} for your review in a project hidden in Orca. Show the project in Orca to list ${hiddenWaiting === 1 ? 'it' : 'them'}.`}</Text>
+      ) : null}
+      {hiddenUnknown && anySignedIn ? <Text size="xs">Could not find out which projects are hidden in Orca, so pull requests of hidden ones may be listed. Check now tries again.</Text> : null}
       {partial ? (
         <Text size="xs">{`${unchecked} ${unchecked === 1 ? 'workspace was' : 'workspaces were'} not checked in time, so the list may be incomplete. Check now tries again.`}</Text>
       ) : null}
