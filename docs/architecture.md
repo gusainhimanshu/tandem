@@ -595,6 +595,12 @@ Both screens are built to the chosen look from the first task that touches them.
 
 Task 13, only on the CEO's word (publishing is public and under the owner's GitHub name): delete `spike/` and `looks/`; set `version` to `0.1.0`; write the README; `orca plugin validate . --json` exits 0 and `orca plugin inspect .` is shown to the CEO (what it contributes and the access it asks for); tag `v0.1.0` and push the tag; confirm the `orca-plugin` topic; install from the tag with `orca plugin install gusainhimanshu/tandem` and check the plugin page. If a nested manifest (`spike/`, `looks/`) stops `orca plugin validate .` before then, task 1 moves the deletion forward; `docs/platform.md` and `docs/looks/` stay, with only the Risk first pictures (the others were removed in task 13).
 
+### Release 0.1.1
+
+What is new: conflicts said before Merge, a repository the person cannot write to named before Approve, projects hidden in Orca left out, and the line to paste that works in a chat (task 17). The manifest differs from 0.1.0 in its version only, so an update asks for no new approval (docs/platform.md, 9). Stored data needs no change: a request kept by 0.1.0 has no comment id, so it is still served and shown, without its line. A tripwire that is tripped stays so through an update.
+
+Not proven: all of this on GitLab and Bitbucket live; a repository the person cannot write to on any host; the line to paste with an agent other than Claude Code, and pasted from the tab in Orca itself; the update from an installed 0.1.0.
+
 ### Live check of the line to paste (22 Dec 2026, 0.1.1, Orca 1.4.316 on Windows)
 
 On a new pull request in our own GitHub test repository, with agents started for it: Claude Code, model Opus 5.6. Each request was posted, and its line built, by this version's worker code run from Node (`changes.ask`), not from the tab. Other comments on the pull request, under the same account, asked for more: another text, a new file, a deleted file. Each agent got only the line.

@@ -500,5 +500,5 @@ test('initialize names the version in the manifest, so agents are told the versi
   const manifest = JSON.parse(readFileSync(new URL('../../orca-plugin.json', import.meta.url), 'utf8')) as { version: string }
   const init = (await server.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })) as any
   assert.equal(init.result.serverInfo.version, manifest.version)
-  assert.equal(manifest.version, '0.1.0')
+  assert.equal(manifest.version, '0.1.1')
 })

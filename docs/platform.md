@@ -82,6 +82,8 @@ Only checked on Windows. `gh` on PATH, secrets and hooks were not checked on mac
 ## 9. Publishing (docs only, nothing published)
 Validate, push, set `version`, tag `v<version>` and push it, `gh repo edit gusainhimanshu/tandem --add-topic orca-plugin`, check `https://www.onorca.dev/plugins/gusainhimanshu/tandem`. Publisher = repo owner.
 
+**Updating an installed plugin** (read 22 Dec 2026 in Orca 1.4.316's command help and published source; not run). `orca plugin update <key>`: a Git install made from a version tag moves to the newest `vX.Y.Z` tag, one made from a branch to its newest commit, and one pinned to a commit stays. The approval is kept when the new version is from the same repository and adds no capability, no higher execution level and no command, shortcut, panel or other entry that acts; otherwise it stops with `approval_required` and the running version stays. Orca updates only catalog installs by itself, not Git installs. A plugin's storage, settings and encrypted secrets are in `plugins-data/<key>`, apart from its code, so an update leaves them; uninstalling deletes that folder and the approval.
+
 ## 10. Other limits
 Seen: approval is asked again when contributions or capabilities change (each install/reload above printed a new `ap1-…` fingerprint); a file written inside a dev plugin folder restarts its worker (logs: a new `activate … pid=` after each write). **(docs)**: at most 5 events, 8 hooks, 16 MCP servers; hooks get 2 s; ids starting `orca-` are reserved.
 
