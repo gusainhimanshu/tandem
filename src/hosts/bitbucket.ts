@@ -1,7 +1,7 @@
 // The Bitbucket Cloud adapter (task 12). Calls are the ones docs/domain.md names. A person is their account_id
 // everywhere (me, a comment's author, a reviewer): nicknames are neither unique nor fixed.
 import type { Json } from '../core/deps.ts'
-import type { Anchor, ChangedFile, Checks, Comment, PullRequest, PullRequestRef, Repo, Row, Verdict } from '../core/model.ts'
+import type { Anchor, ChangedFile, Checks, Comment, Conflicts, PullRequest, PullRequestRef, Repo, Row, Verdict } from '../core/model.ts'
 import { countChecks, ownWords, type HostAdapter, type MakeAdapter, type OpenPull } from './adapter.ts'
 import { CONTEXT } from './github.ts'
 import { HostError, type Request, type Transport } from './transport.ts'
@@ -212,6 +212,22 @@ export const bitbucket: MakeAdapter = (transport: Transport): HostAdapter => {
     if (now.length < 12 || !headSha.startsWith(now)) throw new HostError('refused: the pull request changed since it was read. Read it again.')
   }
 
+  // Bitbucket's git check among its merge checks, worked out while it answers: no second read. The whole answer fails (500)
+  // when the workspace's own merge checks cannot be read, and the git check is UNKNOWN when it ran out of time.
+  async function conflictsOf(ref: PullRequestRef): Promise<Conflicts> {
+    try {
+      const answer = await inTime(get(`${prPath(ref)}/mergeability/checks`))
+      if (answer === null) return { problem: 'Bitbucket did not answer in time.' }
+      const git = (Array.isArray(answer.values) ? answer.values : []).find((c: any) => c?.type === 'git_mergeability_check')
+      if (git?.reason === 'conflicts') return 'conflicts'
+      if (git?.reason === 'clean') return 'none'
+      if (git?.reason === 'merge_impossible') return { problem: 'Bitbucket says a merge is not possible, and not why.' }
+      return git?.status === 'PENDING' ? 'not_yet' : { problem: 'Bitbucket could not work it out.' }
+    } catch (error) {
+      return { problem: error instanceof HostError ? error.message : 'Bitbucket gave no reason.' }
+    }
+  }
+
   const toComment = (c: any): Comment => {
     const comment: Comment = { id: String(c?.id), login: who(c?.user), body: hosted(str(c?.content?.raw), false), createdAt: str(c?.created_on), url: str(c?.links?.html?.href) }
     // Bitbucket says when a comment last changed, not who changed it: only one that never changed is known to be its author's alone.
@@ -392,7 +408,7 @@ export const bitbucket: MakeAdapter = (transport: Transport): HostAdapter => {
 
     // The target branch's strategies and its default, and the pull request's build statuses. A queue cannot be seen here.
     async merging(ref, pr) {
-      const branch = await get(`${repoPath(ref)}/refs/branches/${pr.base.branch.split('/').map(encodeURIComponent).join('/')}`)
+      const [branch, conflicts] = await Promise.all([get(`${repoPath(ref)}/refs/branches/${pr.base.branch.split('/').map(encodeURIComponent).join('/')}`), conflictsOf(ref)])
       const listed = Array.isArray(branch?.merge_strategies) ? branch.merge_strategies : []
       const ways = Object.keys(STRATEGIES).filter((id) => listed.includes(id)).map((id) => ({ id, words: STRATEGIES[id]! }))
       const suggested = str(branch?.default_merge_strategy)
@@ -401,7 +417,22 @@ export const bitbucket: MakeAdapter = (transport: Transport): HostAdapter => {
         (error) => ({ problem: error instanceof HostError ? error.message : 'Bitbucket gave no reason.' })
       )
       const off = ways.length === 0 ? `Bitbucket lists no way to merge into ${pr.base.branch} that Tandem knows. Merge on Bitbucket.` : undefined
-      return { ways, ...(ways.some((w) => w.id === suggested) ? { suggested } : {}), checks, ...(off ? { off } : {}) }
+      return { ways, ...(ways.some((w) => w.id === suggested) ? { suggested } : {}), checks, conflicts, ...(off ? { off } : {}) }
+    },
+
+    // The person's own list of repositories they were given access to in this workspace, which leaves out a public one they
+    // were given none in. So "not listed" means they cannot write, but only when the whole answer was seen. The filter is
+    // Bitbucket's "contains", which takes any letter case (an address may be typed in another one); the whole name is compared
+    // here. A person outside the workspace gets a 403, as a token with too few scopes does: that says nothing, so it is thrown.
+    async mayWrite(repo) {
+      repoPath(repo)
+      const q = encodeURIComponent(`repository.full_name~"${repo.path}"`)
+      const { items, done } = await pages(`/user/workspaces/${repo.path.split('/')[0]}/permissions/repositories?q=${q}&pagelen=100`, 1)
+      const mine = items.find((p) => str(p?.repository?.full_name).toLowerCase() === repo.path.toLowerCase())
+      if (!mine && done) return false
+      const permission = str(mine?.permission)
+      if (!['admin', 'write', 'read', 'none'].includes(permission)) throw new HostError('Bitbucket did not say')
+      return permission === 'admin' || permission === 'write'
     },
 
     // Bitbucket takes no commit: the answer names what it merged, by 12 characters, made whole where it can be. 202 (slow

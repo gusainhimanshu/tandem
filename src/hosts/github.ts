@@ -1,8 +1,8 @@
 // The GitHub adapter (tasks 2, 7, 9, 10). Built here: me, pullRequestForBranch, pullRequest, files,
 // threads, comment, editComment, context, approve, requestChanges, awaitingMyReview. Calls are the ones docs/domain.md names.
 import type { Json } from '../core/deps.ts'
-import type { Anchor, ChangedFile, Checks, Comment, PullRequest, PullRequestRef, Repo, Row, Thread, Verdict } from '../core/model.ts'
-import { countChecks, ownWords, refusedByHost, type HostAdapter, type MakeAdapter, type OpenPull } from './adapter.ts'
+import type { Anchor, ChangedFile, Checks, Comment, Conflicts, PullRequest, PullRequestRef, Repo, Row, Thread, Verdict } from '../core/model.ts'
+import { countChecks, onceMore, ownWords, refusedByHost, type HostAdapter, type MakeAdapter, type OpenPull } from './adapter.ts'
 import { HostError, type Request, type Response, type Transport } from './transport.ts'
 
 const API = 'https://api.github.com'
@@ -102,7 +102,13 @@ const WAYS = [
   { id: 'rebase', allowed: 'rebaseMergeAllowed', words: 'a rebase' }
 ] as const
 const MERGING_QUERY = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){
-  mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed viewerDefaultMergeMethod pullRequest(number:$number){isMergeQueueEnabled}}}`
+  mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed viewerDefaultMergeMethod pullRequest(number:$number){isMergeQueueEnabled mergeable}}}`
+const CONFLICTS_QUERY = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){mergeable}}}`
+const WRITE_QUERY = `query($owner:String!,$name:String!){repository(owner:$owner,name:$name){viewerPermission}}`
+// GitHub's MergeableState is about conflicts alone; checks, reviews and drafts are in another field Tandem does not read.
+const CONFLICTS: Record<string, Conflicts> = { MERGEABLE: 'none', CONFLICTING: 'conflicts', UNKNOWN: 'not_yet' }
+const conflictsOf = (pr: any): Conflicts => CONFLICTS[str(pr?.mergeable)] ?? { problem: 'GitHub did not say.' }
+const MAY_WRITE: Record<string, boolean> = { ADMIN: true, MAINTAIN: true, WRITE: true, MODERATE: false, TRIAGE: false, READ: false }
 const CHECKS_QUERY = `query($owner:String!,$name:String!,$head:GitObjectID!){repository(owner:$owner,name:$name){object(oid:$head){...on Commit{
   statusCheckRollup{contexts(first:1){checkRunCountsByState{state count} statusContextCountsByState{state count}}}}}}}`
 
@@ -409,7 +415,17 @@ export const github: MakeAdapter = (transport: Transport): HostAdapter => {
       const off = repo.pullRequest.isMergeQueueEnabled === true
         ? `${branch} merges through GitHub's merge queue. Tandem does not add to a queue: merge on GitHub.`
         : ways.length === 0 ? `The settings and rules of this repository allow no way to merge into ${branch} that Tandem can read. Merge on GitHub.` : undefined
-      return { ways, ...(ways.some((w) => w.id === suggested) ? { suggested } : {}), checks, ...(off ? { off } : {}) }
+      const conflicts = await onceMore(conflictsOf(repo.pullRequest), async () =>
+        conflictsOf((await graphql(CONFLICTS_QUERY, { owner: owner!, name: name!, number: ref.number })).repository?.pullRequest))
+      return { ways, ...(ways.some((w) => w.id === suggested) ? { suggested } : {}), checks, conflicts, ...(off ? { off } : {}) }
+    },
+
+    async mayWrite(repo) {
+      repoPath(repo)
+      const [owner, name] = repo.path.split('/')
+      const may = MAY_WRITE[str((await graphql(WRITE_QUERY, { owner: owner!, name: name! })).repository?.viewerPermission)]
+      if (may === undefined) throw new HostError('GitHub did not say')
+      return may
     },
 
     // The head goes with the merge: GitHub refuses a moved one itself (409). Nothing about the branch, checks or an override.

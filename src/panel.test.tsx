@@ -609,3 +609,23 @@ test('"No pull requests" says that a pull request from a fork to another project
   panel = await mount(panelModule, { host: host({ 'auth.status': signedIn, 'prs.list': { mine: [], waiting: [], nextCheckAt: 0 } }, []) })
   assert.ok(panel.find({ text: /a pull request from your fork to another project is not found/ }))
 })
+
+test('projects hidden in Orca: a waiting pull request left out is counted, and "No pull requests" is not said', async () => {
+  const some = { mine: [], waiting: [], nextCheckAt: 0, hiddenWaiting: 1 }
+  panel = await mount(panelModule, { host: host({ 'auth.status': signedIn, 'prs.list': some }, []) })
+  await panel.settled()
+  assert.ok(panel.find({ text: '1 more waits for your review in a project hidden in Orca. Show the project in Orca to list it.' }), JSON.stringify(panel.summary()))
+  assert.equal(panel.find({ type: 'EmptyState' }), null)
+})
+
+test('hidden projects may be listed: the panel says who did not answer, Orca or git; with an answer it says nothing', async () => {
+  for (const [hiddenUnknown, why] of [['orca', 'Orca did not say which projects are hidden'], ['git', 'Git did not answer in time for a project hidden in Orca']]) {
+    panel = await mount(panelModule, { host: host({ 'auth.status': signedIn, 'prs.list': { ...list, hiddenUnknown } }, []) })
+    await panel.settled()
+    assert.ok(panel.find({ text: `${why}, so pull requests of hidden projects may be listed. Check now tries again.` }), JSON.stringify(panel.summary()))
+    panel.unmount()
+  }
+  panel = await mount(panelModule, { host: host({ 'auth.status': signedIn }, []) })
+  await panel.settled()
+  assert.equal(panel.find({ text: /hidden/ }), null)
+})

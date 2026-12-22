@@ -65,6 +65,9 @@ export type Row = { ref: PullRequestRef; title: string; updatedAt: number; revie
 // allows for this target branch (one on GitLab); suggested: the host's own pick among them; off: why Tandem does not
 // merge this one at all (a merge queue or train, ways that could not be read).
 export type Checks = { failed: number; running: number; passed: number } | { problem: string }
-export type Merging = { ways: { id: string; words: string }[]; suggested?: string; checks: Checks; off?: string }
+// conflicts: with the target branch, as the host says. not_yet: it is still working it out. A host's other reasons to
+// refuse a merge (checks, reviews, a draft, behind the target) are never told as a conflict.
+export type Conflicts = 'none' | 'conflicts' | 'not_yet' | { problem: string }
+export type Merging = { ways: { id: string; words: string }[]; suggested?: string; checks: Checks; conflicts: Conflicts; off?: string }
 // merged: only when the host's answer says so; head is the commit it names as merged. pending: the host has not said.
 export type MergeOutcome = { outcome: 'merged'; head: string } | { outcome: 'pending' }
