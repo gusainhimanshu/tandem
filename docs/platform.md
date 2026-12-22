@@ -98,7 +98,7 @@ Asked for 0.1.1: can Tandem itself tell the agent on a branch that changes were 
 - **What this means for Tandem:** a request reaches a chat agent only as the person's comment on the host, read with the agent's own means, and Tandem cannot see that read. 0.1.1 changes the line to paste accordingly and sends nothing (docs/architecture.md, Ask the agent for changes; docs/decisions.md, 22 Dec 2026).
 
 ## 12. Telling a chat's call from any other call with no announcement (Orca 1.4.316, Windows, 22 Dec 2026)
-Asked for 0.1.2: could Tandem refuse a chat agent's call by itself because it knows the call is a chat's? Read from `orca skills get orca-plugin-authoring --full` on 1.4.316, from Tandem's own listener, and from the environment of a chat agent. No Tandem tool was called from a chat and no plugin was loaded, so nothing here was run against the worker. **The answer is no: nothing a call carries, and nothing Orca tells a plugin, proves that a call came from a chat.**
+Asked for 0.1.2: could Tandem refuse a chat agent's call by itself because it knows the call is a chat's? Read from `orca skills get orca-plugin-authoring --full` on 1.4.316, from Tandem's own listener, and from the environment of a chat agent. No Tandem tool was called from a chat and no plugin was loaded for it, so nothing in this table was run against the worker (the built rule was: docs/architecture.md, Release 0.1.2). **The answer is no: nothing a call carries, and nothing Orca tells a plugin, proves that a call came from a chat.**
 
 | Signal | What it would say | Why it is no proof |
 |---|---|---|
@@ -113,7 +113,7 @@ Asked for 0.1.2: could Tandem refuse a chat agent's call by itself because it kn
 
 - So the 0.1.2 rule asks what a call could have gained, not who sent it (docs/architecture.md, The agent endpoint).
 - **Every surface shares the plugin's storage** (the reference's words; not run): the panel and the review tab could write the keys the worker reads, `tripwire` and `usedCalls` included. Tandem's do not, and the tab builds no markup from host text (T8). `storage.get` gives `null` for a key that is absent.
-- `agent.tool.after`: "An agent in an Orca terminal finished a tool call (successfully or not). Observe only: Orca does not wait for it." 0.1.2 forgets a used `callId` at this hook, so it relies on the hook not firing before the agent's own call has come back; that order was not probed.
+- `agent.tool.after`: "An agent in an Orca terminal finished a tool call (successfully or not). Observe only: Orca does not wait for it." Whether it can fire before the agent's own call has come back was not probed, so 0.1.2 does not rely on it: a used `callId` is kept for 10 minutes after this hook.
 
 ## Blocks the brief (against docs/brief.md as changed on 14 Dec)
 - **3 "agents … through the same actions"** (new): a stdio MCP server cannot be shipped (§4). Closest: the worker serves MCP over HTTP on a fixed localhost port (works for Claude Code and Codex); caller terminal by matching `agent.tool.before`; other agents untested. The server must refuse `Origin`, foreign `Host` and non-JSON requests and run only calls announced by `agent.tool.before` (all proven in §4); a port squatter and a racing local program are still not stopped, and the manifest cannot carry a secret.

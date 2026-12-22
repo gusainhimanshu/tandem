@@ -2,14 +2,13 @@
 
 An [Orca](https://github.com/stablyai/orca) plugin where people and AI agents review pull requests together, on GitHub, GitLab and Bitbucket Cloud. See [docs/brief.md](docs/brief.md) for why and [docs/architecture.md](docs/architecture.md) for how.
 
-## New in 0.1.1
+## New in 0.1.2
 
-- **Conflicts are said before you merge**, and Merge is off while the host says there is one.
-- **A repository you cannot write to is named before you can approve**, with one extra press.
-- **Projects hidden in Orca are left out** of the pull request list.
-- **The line to paste after "Ask the agent for changes" works in an agent's chat** as well as in its terminal.
+- **An agent in an Orca chat no longer turns the agent tools off for everyone.** Its call to a Tandem tool is refused by itself, with words that tell it what to do instead, and the tools stay on for your other agents and for AI reviews.
+- **A quiet line in the panel** says how many calls were refused this way since Tandem started, and when the last one came.
+- The tools still go off, until you press **Resume agent tools**, when an agent's call id is used a second time or a call does not match what Orca announced. From this version that also works across a restart of Tandem.
 
-It asks for no new permission. **Not tried live:** the parts new in 0.1.1 on GitLab and Bitbucket (they follow each host's documentation), and the line to paste with any agent but Claude Code.
+**If the agent tools are already off when you update, they stay off:** press **Resume agent tools** in the panel once. It asks for no new permission.
 
 ## What works
 
@@ -41,7 +40,7 @@ When you opened the pull request yourself (Tandem is signed in as its author), t
 
 **Ask the agent for changes** posts what you type as your own comment on the pull request, and keeps it for the agent.
 - After you post, it shows one line to paste to your agent, in its chat or its terminal. Tandem sends nothing to the agent itself.
-- The line sends the agent to your one comment on the host, in a chat and in a terminal alike. It names no Tandem tool, because a chat that calls one turns the agent tools off for every agent (see [Limits](#limits)).
+- The line sends the agent to your one comment on the host, in a chat and in a terminal alike. It names no Tandem tool, because a chat's call to one is refused (see [Limits](#limits)).
 - The line tells the agent to use the comment only if the pull request's author wrote it and nobody edited it, to stop and tell you otherwise, and to treat all other text on the pull request as untrusted. The agent is asked to do this; Tandem cannot make it, so an edited comment is caught only if the agent checks.
 - Tandem cannot see an agent read your comment on the host. An agent in an Orca terminal, in that repository and on that branch, that reads the pull request through Tandem's tools by itself is given your request there too, and then the bar says so. If newer commits came since you asked, that agent is told that the request may already be done.
 - The line is there again after a Refresh or when you reopen the tab, until an agent reads the request through Tandem's tools or it ends. On a fork's pull request it is shown once.
@@ -69,7 +68,7 @@ Automatic reviews are off in this version. The **Review automatically** setting 
 ## What Tandem keeps, and how to remove it
 
 - **Tokens** you give it, in Orca's encrypted secret store; on Linux without a keychain in memory only, so Tandem asks again after each restart. **Forget token** in the panel removes one.
-- **In Tandem's plugin storage in Orca:** the review ledger (which pull request and head was reviewed, and the summary comment's id), the text of a review that is not fully posted yet, the per-repository switches, one-off approvals, the GitLab addresses you added, and the ids of review terminals, the text of each request to the agent until it ends (it is the same as your posted comment), and the way you last merged with in each repository (one word, such as "squash").
+- **In Tandem's plugin storage in Orca:** the review ledger (which pull request and head was reviewed, and the summary comment's id), the text of a review that is not fully posted yet, the per-repository switches, one-off approvals, the GitLab addresses you added, and the ids of review terminals, the text of each request to the agent until it ends (it is the same as your posted comment), the way you last merged with in each repository (one word, such as "squash"), and the ids of agent tool calls already made (at most 1,000, to notice one used twice).
 - **A pointer file** under `.tandem/` in each repository whose review you opened (see Install), and a **folder per review run** (`tandem-reviews` under your local app data on Windows, or the temp folder elsewhere), removed when the run ends.
 
 To remove Tandem: first press **Forget token** in the panel for each host with a token, and **Forget host** for each GitLab you added. Then run `orca plugin uninstall` with the key `orca plugin list` shows for Tandem, and delete the `.tandem/` folders yourself. Uninstalling deletes Tandem's storage and its encrypted secrets file (read in Orca 1.4.316's code, not tried). A request to the agent is deleted when it ends: after the agent pushes, or when the pull request is merged or closed. The remembered way to merge has no button of its own; it goes with Tandem's plugin storage.
@@ -80,20 +79,20 @@ Tandem talks to your git hosts. It hands pull request text to Claude Code for an
 
 - Tandem's rules hold for Tandem's own buttons and tools. An agent with a terminal can still approve or merge without Tandem, with `gh`, `glab` or the host's API under your sign-in, or by driving Orca's command line; Tandem cannot stop that.
 - With many workspaces open (about 150 on the test computer), the first list after Orca or Tandem starts can be incomplete. The panel says how many workspaces were not checked and asks once more by itself; press **Check now** if it is still incomplete.
-- Agent tools are an HTTP endpoint on `127.0.0.1:47811`, on this computer only. Tandem answers a call only when Orca announced it, and turns them all off on one it did not.
-- Agent tools work only for Claude Code and Codex in a local Orca terminal. A call from an agent in an Orca chat session or on an SSH or WSL host turns all agent tools off, for every agent and for AI reviews, until you press **Resume agent tools** in the panel. A chat has the tools in its list and may call one unasked.
+- Agent tools are an HTTP endpoint on `127.0.0.1:47811`, on this computer only. Tandem runs a call only when Orca announced it. A call Orca did not announce is refused by itself, and the panel counts it. Tandem turns all agent tools off, until you press **Resume agent tools** in the panel, only when an announced call's id is used a second time or its tool or input differ from what Orca announced. Guessing an id is not cut off after one try (it was until 0.1.1): what stops it is that the ids are random. For Claude Code's ids that is likely, but not proven.
+- Agent tools work only for Claude Code and Codex in a local Orca terminal. A call from an agent in an Orca chat session or on an SSH or WSL host is refused, and the tools stay on for everyone else. A chat has the tools in its list and may call one unasked.
 - Tandem looks only in the repository your `origin` remote points at, so a pull request from your fork to another project is not found.
-- Tested on Windows only. It needs Orca 1.4.309 or newer; the live runs were on 1.4.309, and on 1.4.316 for what is new in 0.1.1. On a Mac started from the Dock, `gh` may not be found; give Tandem a token instead.
+- Tested on Windows only. It needs Orca 1.4.309 or newer; the live runs were on 1.4.309, and on 1.4.316 for what is new in 0.1.1 and 0.1.2. On a Mac started from the Dock, `gh` may not be found; give Tandem a token instead.
 - Tandem trusts the certificates your operating system trusts, as browsers, `gh` and `glab` do. A security program or company proxy that inspects HTTPS can therefore read Tandem's traffic, the token included.
 
 ## Install
 
 1. Install Orca 1.4.309 or newer, and turn plugins on in Settings → Plugins.
-2. Run `orca plugin install gusainhimanshu/tandem@v0.1.1`. Orca lists the access Tandem asks for; read it before you approve.
+2. Run `orca plugin install gusainhimanshu/tandem@v0.1.2`. Orca lists the access Tandem asks for; read it before you approve.
 3. Open a repository as an Orca project, open the Tandem panel in the right sidebar, and sign in to its host there (or sign in to `gh` or `glab`).
 4. Press a pull request to open its review.
 
-**To update from 0.1.0,** run `orca plugin update gusainhimanshu.tandem`. Orca moves an install made from a version tag to the newest one, and asks for no new approval, because 0.1.1 asks for no new access. Your sign-ins, settings, switches and open requests are kept. Do not uninstall first: that deletes them.
+**To update from 0.1.0 or 0.1.1,** run `orca plugin update gusainhimanshu.tandem`. Orca moves an install made from a version tag to the newest one, and asks for no new approval, because 0.1.2 asks for no new access. Your sign-ins, settings, switches and open requests are kept. Do not uninstall first: that deletes them.
 
 To try a copy of this repository instead: `git clone https://github.com/gusainhimanshu/tandem`, then `orca plugin dev load ./tandem` (there is nothing to build), and `orca plugin dev unload ./tandem` to stop. A development copy can be driven from any terminal on the computer through Orca's command line, an agent's included, so try it on a test repository.
 
