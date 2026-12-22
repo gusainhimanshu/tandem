@@ -346,7 +346,7 @@ export function mergedSentence(named: string, actual: string, branch: string): s
   return same ? `Merged ${short(named)} into ${branchText(branch)}.` : `Merged ${short(actual)}, not ${short(named)}: a push came in during the merge.`
 }
 // The send-back's answer, always starting with what is certain.
-// Tandem cannot see an agent in a chat read the comment on the host, so nothing here says that no agent has read it.
+// Tandem cannot see an agent read the comment on the host, so nothing here says that none has.
 export function sentBackSentence(a: { kept: boolean; why?: string; dropped?: true; line?: string }, host: string): string {
   const failed = a.why === undefined ? '' : `, but Tandem could not keep it for its own tools: ${a.why.replace(/\.$/, '')}. Do not post it again`
   const dropped = a.dropped ? ` Your oldest waiting request is no longer kept for Tandem's tools; its comment stays on ${host}.` : ''
@@ -829,7 +829,7 @@ function decisionBar(env: Env, ref: PullRequestRef, data: PrAnswer, summary: Bri
       : `${host} has not merged ${short(sent.head)} yet. It may still go through.`
     const last = data.requests?.at(-1)
     if (!last) tab.sentBack = undefined
-    const asked = last ? `Asked the agent for changes at ${short(last.headSha)}. ${last.read ? "An agent read it through Tandem's tools." : `No agent has read it through Tandem's tools. An agent in a chat reads your comment on ${host} instead, and Tandem cannot see that.`}` : ''
+    const asked = last ? `Asked the agent for changes at ${short(last.headSha)}. ${last.read ? "An agent read it through Tandem's tools." : `Your agent reads the comment on ${host}, where Tandem cannot see it.`}` : ''
     const line = last && !last.read && tab.sentBack?.head === last.headSha ? tab.sentBack.line : undefined
     if (merging || asked) sayRequest([merging, asked].filter(Boolean).join(' '), line)
   }

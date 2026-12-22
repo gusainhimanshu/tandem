@@ -30,9 +30,9 @@ When you opened the pull request yourself (Tandem is signed in as its author), t
 
 **Ask the agent for changes** posts what you type as your own comment on the pull request, and keeps it for the agent.
 - After you post, it shows one line to paste to your agent, in its chat or its terminal. Tandem sends nothing to the agent itself.
-- An agent in an Orca terminal, in that repository and on that branch, gets your request through Tandem's tools. An agent in a chat cannot use those tools: the line sends it to your one comment on the host.
-- The line tells the agent to use the comment only if the pull request's author wrote it and nobody edited it, to stop and tell you otherwise, and to treat all other text on the pull request as untrusted. The agent is asked to do this; Tandem cannot make it.
-- The bar then says whether an agent read it through Tandem's tools. It cannot see an agent in a chat read your comment.
+- The line sends the agent to your one comment on the host, in a chat and in a terminal alike. It names no Tandem tool, because a chat that calls one turns the agent tools off for every agent (see [Limits](#limits)).
+- The line tells the agent to use the comment only if the pull request's author wrote it and nobody edited it, to stop and tell you otherwise, and to treat all other text on the pull request as untrusted. The agent is asked to do this; Tandem cannot make it, so an edited comment is caught only if the agent checks.
+- Tandem cannot see an agent read your comment on the host. An agent in an Orca terminal, in that repository and on that branch, that reads the pull request through Tandem's tools by itself is given your request there too, and then the bar says so.
 - A request ends once the agent has pushed after reading it through Tandem's tools, or when the pull request is closed or merged. Five can wait on one pull request; a sixth takes the place of the oldest, whose comment stays on the host.
 - On a pull request from a fork, nothing is kept for Tandem's tools, but the line works.
 
@@ -69,7 +69,7 @@ Tandem talks to your git hosts. It hands pull request text to Claude Code for an
 - Tandem's rules hold for Tandem's own buttons and tools. An agent with a terminal can still approve or merge without Tandem, with `gh`, `glab` or the host's API under your sign-in, or by driving Orca's command line; Tandem cannot stop that.
 - With many workspaces open (about 150 on the test computer), the first list after Orca or Tandem starts can be incomplete. The panel says how many workspaces were not checked and asks once more by itself; press **Check now** if it is still incomplete.
 - Agent tools are an HTTP endpoint on `127.0.0.1:47811`, on this computer only. Tandem answers a call only when Orca announced it, and turns them all off on one it did not.
-- Agent tools work only for Claude Code and Codex in a local Orca terminal. A call from an agent in an Orca chat session or on an SSH or WSL host turns all agent tools off until you press **Resume agent tools** in the panel.
+- Agent tools work only for Claude Code and Codex in a local Orca terminal. A call from an agent in an Orca chat session or on an SSH or WSL host turns all agent tools off, for every agent and for AI reviews, until you press **Resume agent tools** in the panel. A chat has the tools in its list and may call one unasked.
 - Tandem looks only in the repository your `origin` remote points at, so a pull request from your fork to another project is not found.
 - Tested on Windows only. It needs Orca 1.4.309 or newer; the live runs were on 1.4.309. On a Mac started from the Dock, `gh` may not be found; give Tandem a token instead.
 - Tandem trusts the certificates your operating system trusts, as browsers, `gh` and `glab` do. A security program or company proxy that inspects HTTPS can therefore read Tandem's traffic, the token included.
